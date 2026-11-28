@@ -6,7 +6,7 @@ resource: /design/reader/file-watch0-syn0.gpt62a.md
 status: proposed
 generated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-28 }
 sources:
-  - { resource: 'opencode://ses_ddc30b371ffesZEEOfrEh1ShHN', title: Reconcile the publication question, watcher design and GLM review into an implementation sequence }
+  - { resource: 'opencode://ses_ddc30b371ffesZEEOfrEh1ShHN', title: Reconcile the design, commission both stages and measure the implemented polling policies }
   - { resource: /design/reader/file-watch0.gpt62a.md, title: Last-wake ordering and Linux backend qualification }
   - { resource: /design/reader/file-watch-review0.gpt61t.md, title: Recovered GLM 5.4 measurements and recommendations }
   - { resource: /design/reader/handoff0.gpt62s.md, title: Consumer acceptance and archive growth experiments }
@@ -19,6 +19,8 @@ sources:
 ---
 
 # Follow the sealed tip without reopening Lance on every wake
+
+**Implementation update:** stages 1 and 2 landed at `c1f206b5` and `76d37acc`. The [timer-probe trial](probe-trial0.gpt62a.md) compares the two running CLI modes on the same sparse seals and reports the different idle cost with strict validation. Stage 3 remains a decision for a real consumer budget.
 
 **Build the reader's cheap idle check first, use it with a timer, then try the same check behind inotify.** The reader decides what is readable; the timer or directory watch only decides when to ask. This lets us test the publication rule before introducing event ordering, and gives the watcher a fair baseline. At `e38b0009` only ordinary polling ships. This plan selects a path through the [watch proposal](file-watch0.gpt62a.md) and [GLM review](file-watch-review0.gpt61t.md); the [reader guide](../../reader/README.md) remains the contract for shipped behavior.
 
