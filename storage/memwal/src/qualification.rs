@@ -434,7 +434,7 @@ fn admission_and_stored_object_bounds() {
     let max_row = &row[..MAX_ROW_BYTES];
     assert_eq!(writer.append(&[]).err(), Some(Error::EmptyBatch));
     assert_eq!(writer.append(&[&row]).err(), Some(Error::LimitExceeded));
-    assert_eq!(writer.append(&vec![&[]; MAX_BATCH_ROWS + 1]).err(), Some(Error::LimitExceeded));
+    assert_eq!(writer.append(&[b"".as_slice(); MAX_BATCH_ROWS + 1]).err(), Some(Error::LimitExceeded));
     assert_eq!(writer.append(&[max_row, max_row, max_row, max_row, &[1]]).err(), Some(Error::LimitExceeded));
     assert_eq!(writer.head().unwrap().ordinal(), 0);
     assert!(fs::read_dir(wal_dir(&root)).unwrap().next().is_none());
