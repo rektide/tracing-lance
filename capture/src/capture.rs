@@ -1,5 +1,4 @@
 use crate::{Uuid, now_us, worker::Sink};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fmt,
@@ -13,24 +12,12 @@ use tracing::{
     field::{Field, Visit},
     span::{Attributes, Id},
 };
+use tracing_lance_history::{TraceRow, encode_row};
 use tracing_subscriber::{
     Layer,
     layer::Context,
     registry::{LookupSpan, SpanRef},
 };
-
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
-pub struct TraceRow {
-    pub capture_id: String,
-    pub captured_us: u64,
-    pub kind: String,
-    pub level: String,
-    pub target: String,
-    pub name: String,
-    pub span_id: Option<u64>,
-    pub parent_id: Option<u64>,
-    pub fields_json: String,
-}
 
 #[derive(Default)]
 struct Fields {
@@ -128,11 +115,9 @@ impl CaptureLayer {
             parent_id: parent,
             fields_json: serde_json::to_string(&f.pairs).expect("JSON primitives"),
         };
-        let bytes = serde_json::to_vec(&row).expect("fixed trace row");
-        if bytes.len() > 64 * 1024 {
-            self.sink.reject();
-        } else {
-            self.sink.offer(bytes);
+        match encode_row(&row) {
+            Ok(bytes) => self.sink.offer(bytes),
+            Err(_) => self.sink.reject(),
         }
     }
     fn key<'a, S: LookupSpan<'a>>(&self, s: Option<SpanRef<'a, S>>) -> Option<u64> {

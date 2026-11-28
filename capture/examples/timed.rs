@@ -4,8 +4,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tracing_lance::{Config, Error, Uuid, initialize, read_hot, start};
+use tracing_lance::{Config, Error, initialize, start};
+use tracing_lance_history::{Error as HistoryError, read_hot};
 use tracing_subscriber::prelude::*;
+use uuid::Uuid;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = PathBuf::from(std::env::args_os().nth(1).ok_or("supply a new absolute root under an owned directory")?);
@@ -44,7 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("table_events={count}");
     assert_eq!(count, 1);
     wait(&|| control.progress().retired_segment >= hot.segment)?;
-    assert!(matches!(read_hot(&path, id, 0), Err(Error::Gap(_))));
+    assert!(matches!(read_hot(&path, id, 0), Err(HistoryError::Gap(_))));
     println!("{:?}", control.shutdown()?);
     Ok(())
 }

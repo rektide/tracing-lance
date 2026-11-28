@@ -1,0 +1,376 @@
+//! Blocking, read-only replay and follow of a local tracing-lance generation.
+//! Keep acceptance checkpoints in the consumer, not in this reader.
+
+mod archive;
+mod token;
+
+use crate::archive::{Archive, View};
+use std::path::Path;
+use tracing_lance_history::{Error as HistoryError, GateRead, Point, Root, Seal, decode_rows};
+use uuid::Uuid;
+
+pub use token::Token;
+pub use tracing_lance_history::TraceRow;
+
+/// Safe classifications only. Display gives a short code, without a path,
+/// original argument, token, payload, or backend error chain.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReadError {
+    #[error("invalid_root")]
+    InvalidRoot,
+    #[error("invalid_token")]
+    InvalidToken,
+    #[error("invalid_runtime")]
+    InvalidRuntime,
+    #[error("source_missing")]
+    SourceMissing,
+    #[error("wrong_generation")]
+    WrongGeneration,
+    #[error("root_binding")]
+    RootBinding,
+    #[error("ahead_of_tip")]
+    AheadOfTip,
+    #[error("invalid_history")]
+    InconsistentHistory,
+    #[error("invalid_archive")]
+    InvalidArchive,
+    #[error("invalid_wal")]
+    InvalidWal,
+    #[error("source_io")]
+    SourceIo,
+    #[error("source_busy")]
+    SourceBusy,
+}
+
+impl From<HistoryError> for ReadError {
+    fn from(error: HistoryError) -> Self {
+        match error {
+            HistoryError::InvalidRoot => Self::InvalidRoot,
+            HistoryError::Missing => Self::SourceMissing,
+            HistoryError::Generation => Self::WrongGeneration,
+            HistoryError::Binding => Self::RootBinding,
+            HistoryError::Io => Self::SourceIo,
+            HistoryError::History | HistoryError::Gap(_) => Self::InconsistentHistory,
+            HistoryError::Archive => Self::InvalidArchive,
+            HistoryError::Wal(_) => Self::InvalidWal,
+        }
+    }
+}
+type Result<T> = std::result::Result<T, ReadError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    Beginning,
+    After(Token),
+    /// Include the first ordinal with this captured epoch time or later;
+    /// then include every later ordinal regardless of its time.
+    SinceUs(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Follow,
+    /// Stop at the sealed tip validated on open.
+    Once,
+}
+
+pub struct Record {
+    pub segment: u64,
+    pub row: TraceRow,
+    address: Token,
+}
+impl Record {
+    pub fn token(&self) -> Token {
+        self.address
+    }
+    pub fn ordinal(&self) -> u64 {
+        self.address.ordinal()
+    }
+    pub fn generation(&self) -> Uuid {
+        self.address.generation()
+    }
+}
+
+pub enum Step {
+    /// A nonempty owned page of up to 64 records. The in-memory scan position
+    /// has advanced over it; this does not acknowledge downstream acceptance.
+    Rows(Vec<Record>),
+    /// Advanced a seek without returning any record. Poll again without waiting.
+    Progress,
+    /// Follow is at a validated tip (last sealed ordinal), not EOF.
+    AtTip(u64),
+    /// Once has reached the frozen opening cut (last sealed ordinal).
+    Done(u64),
+    /// Gate contention or retirement racing this attempt. Wait, then poll again.
+    Contended,
+}
+
+/// One ordinal cursor over verified cold and sealed hot capture history.
+/// Open, poll and drop on a blocking thread outside a Tokio runtime.
+pub struct Reader {
+    root: Root,
+    archive: Archive,
+    window: Option<Window>,
+    seen_floor: Point,
+    seen_head: Point,
+    seen_table: Option<Seal>,
+    endpoint: Option<Seal>,
+    boundary: Option<Point>,
+    walk: Option<Point>,
+    examined: u64,
+    seeking: Option<u64>,
+    once: Option<u64>,
+    failed: Option<ReadError>,
+}
+
+struct Window {
+    view: View,
+    head: Point,
+}
+
+fn outside_runtime() -> Result<()> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Err(ReadError::InvalidRuntime);
+    }
+    Ok(())
+}
+
+/// The order of two supplied points may depend on which version was sampled
+/// first; either way the coordinates must admit both points on one chain.
+fn compatible(a: Point, b: Point) -> Result<()> {
+    if a.seq <= b.seq {
+        a.through(b)?
+    } else {
+        b.through(a)?
+    }
+    Ok(())
+}
+
+impl Reader {
+    /// The canonical absolute root and expected generation are independently
+    /// supplied, even for `Start::After`. Opening never initializes a source.
+    /// On `SourceBusy`, wait briefly and retry the open.
+    pub fn open(path: &Path, expected_generation: Uuid, start: Start, mode: Mode) -> Result<Self> {
+        outside_runtime()?;
+        let (examined, seeking) = match start {
+            Start::Beginning => (0, None),
+            Start::SinceUs(t) => (0, Some(t)),
+            Start::After(token) => {
+                if token.generation() != expected_generation {
+                    return Err(ReadError::WrongGeneration);
+                }
+                (token.ordinal(), None)
+            }
+        };
+        let root = Root::open(path, expected_generation)?;
+        let archive = Archive::new(&root)?;
+        let mut this = Self {
+            root,
+            archive,
+            window: None,
+            seen_floor: Point::ZERO,
+            seen_head: Point::ZERO,
+            seen_table: None,
+            endpoint: None,
+            boundary: None,
+            walk: None,
+            examined,
+            seeking,
+            once: None,
+            failed: None,
+        };
+        if !this.refresh(true)? {
+            return Err(ReadError::SourceBusy);
+        }
+        let cut = this.window.as_ref().unwrap().head.end;
+        if examined > cut {
+            return Err(ReadError::AheadOfTip);
+        }
+        if mode == Mode::Once {
+            this.once = Some(cut);
+        }
+        Ok(this)
+    }
+
+    fn refresh(&mut self, opening: bool) -> Result<bool> {
+        // Only the writer's proved retirement floor moves the cold/hot cut.
+        // F → L → H is ordered even though these files are not read atomically.
+        self.root.recheck()?;
+        let floor = self.root.floor()?.point;
+        self.seen_floor.through(floor)?;
+        self.seen_floor = floor;
+        let view = self.archive.observe(floor, opening)?;
+        if let Some(s) = self.seen_table {
+            s.point().through(view.latest.point())?;
+            if s.seq == view.latest.seq && s != view.latest {
+                return Err(ReadError::InvalidArchive);
+            }
+        }
+        self.seen_table = Some(view.latest);
+        let head = self.root.head()?.tip;
+        view.latest.point().through(head)?;
+        self.seen_head.through(head)?;
+        self.seen_head = head;
+        if let Some(prior) = self.boundary {
+            compatible(prior, floor)?;
+            prior.through(head)?;
+        }
+        if head.seq > floor.seq {
+            match self.root.try_hot(head.seq, None)? {
+                GateRead::Contended => return Ok(false),
+                GateRead::Observed { floor: f, head: h, seal, .. } => {
+                    self.observe_gate(f, h)?;
+                    if let Some(s) = seal {
+                        if s.point() != head {
+                            return Err(ReadError::InconsistentHistory);
+                        }
+                        Self::check_seal(&view, head, s)?;
+                        self.remember_endpoint(s)?;
+                    } else if head.seq <= view.latest.seq {
+                        self.archive.visible_point(&view, head)?;
+                    } else {
+                        // Retired between sampling L and taking the shared
+                        // gate. Try a fresh ordered sample on the next call.
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        self.root.recheck()?;
+        self.archive.recheck()?;
+        self.window = Some(Window { view, head });
+        Ok(true)
+    }
+
+    fn remember_endpoint(&mut self, s: Seal) -> Result<()> {
+        if self.endpoint.is_some_and(|old| old.seq == s.seq && old != s) {
+            return Err(ReadError::InconsistentHistory);
+        }
+        self.endpoint = Some(s);
+        Ok(())
+    }
+
+    fn check_seal(view: &View, head: Point, seal: Seal) -> Result<()> {
+        let previous = seal.predecessor()?;
+        view.floor.through(previous)?;
+        seal.point().through(head)?;
+        compatible(view.latest.point(), previous)?;
+        compatible(view.latest.point(), seal.point())?;
+        if seal.seq == view.latest.seq && seal != view.latest {
+            return Err(ReadError::InvalidArchive);
+        }
+        Ok(())
+    }
+
+    fn observe_gate(&mut self, floor: Point, head: Point) -> Result<()> {
+        self.seen_floor.through(floor)?;
+        self.seen_head.through(head)?;
+        compatible(self.seen_table.unwrap().point(), floor)?;
+        self.seen_floor = floor;
+        self.seen_head = head;
+        Ok(())
+    }
+
+    /// Do bounded read work, without deliberate waits or downstream callbacks.
+    /// An error stops this handle; previously returned pages remain valid.
+    /// OS and dataset metadata/I/O costs are not bounded by the page size.
+    pub fn poll(&mut self) -> Result<Step> {
+        outside_runtime()?;
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        let step = self.poll_inner();
+        if let Err(error) = step {
+            self.failed = Some(error);
+        }
+        step
+    }
+
+    fn poll_inner(&mut self) -> Result<Step> {
+        if self.once == Some(self.examined) {
+            return Ok(Step::Done(self.examined));
+        }
+        self.root.recheck()?;
+        self.archive.recheck()?;
+        if self.window.as_ref().is_none_or(|w| w.head.end == self.examined) {
+            // Refresh does at most one gate observation for its endpoint.
+            // A new cut is useful work; leave its copy attempt to the next poll.
+            if !self.refresh(false)? {
+                return Ok(Step::Contended);
+            }
+            return Ok(if self.window.as_ref().unwrap().head.end == self.examined {
+                Step::AtTip(self.examined)
+            } else {
+                Step::Progress
+            });
+        }
+        let first = self.examined.checked_add(1).ok_or(ReadError::InconsistentHistory)?;
+        let w = self.window.as_ref().unwrap();
+        let cut = self.once.unwrap_or(w.head.end);
+        if first <= w.view.floor.end {
+            let (seal, rows) = self.archive.cold_page(&w.view, first, cut, self.boundary)?;
+            return self.accept(seal, first, rows);
+        }
+
+        let mut prior = w.view.floor;
+        if let Some(hint) = self.walk.or(self.boundary) {
+            compatible(prior, hint)?;
+            if hint.seq > prior.seq {
+                prior = hint;
+            }
+        }
+        let seq = prior.seq.checked_add(1).ok_or(ReadError::InconsistentHistory)?;
+        let GateRead::Observed { floor, head, seal, payloads } = self.root.try_hot(seq, Some(first))? else {
+            return Ok(Step::Contended);
+        };
+        self.observe_gate(floor, head)?;
+        let Some(s) = seal else {
+            // Re-plan the same next ordinal against a newly proven floor.
+            self.window = None;
+            return Ok(Step::Contended);
+        };
+        let w = self.window.as_ref().unwrap();
+        Self::check_seal(&w.view, w.head, s)?;
+        if s.predecessor()? != prior || first <= s.previous || self.endpoint.is_some_and(|e| e.seq == s.seq && e != s) {
+            return Err(ReadError::InconsistentHistory);
+        }
+        if first > s.end {
+            self.walk = Some(s.point());
+            return Ok(Step::Progress);
+        }
+        let rows = decode_rows(&payloads.ok_or(ReadError::InvalidWal)?).map_err(|_| ReadError::InvalidWal)?;
+        // The copy is owned and the gate is already closed. A concurrent
+        // retire cannot invalidate it or be held up by the table take or sink.
+        if s.seq <= w.view.latest.seq {
+            self.archive.compare_overlap(&w.view, s, &rows)?;
+        }
+        let skip = (first - 1 - s.previous) as usize;
+        let count = (s.end.min(cut) - (first - 1)) as usize;
+        self.accept(s, first, rows.into_iter().skip(skip).take(count).collect())
+    }
+
+    fn accept(&mut self, seal: Seal, first: u64, rows: Vec<TraceRow>) -> Result<Step> {
+        let cut = self.once.unwrap_or(self.window.as_ref().unwrap().head.end);
+        let end = seal.end.min(cut);
+        if Some(rows.len() as u64) != end.checked_sub(first - 1).filter(|&n| n != 0) {
+            return Err(ReadError::InconsistentHistory);
+        }
+        let mut records = Vec::new();
+        for (i, row) in rows.into_iter().enumerate() {
+            if self.seeking.is_some_and(|since| row.captured_us < since) {
+                continue;
+            }
+            self.seeking = None;
+            records.push(Record {
+                segment: seal.seq,
+                row,
+                address: Token::new(seal.generation, first + i as u64)?,
+            });
+        }
+        self.examined = end;
+        self.boundary = Some(seal.point());
+        self.walk = None;
+        Ok(if records.is_empty() { Step::Progress } else { Step::Rows(records) })
+    }
+}

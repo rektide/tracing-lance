@@ -154,8 +154,22 @@ impl Reader {
         self.scan_with(&rt, store, on_entry)
     }
 
-    fn scan_with(&self, rt: &Runtime, store: Arc<ObjectStore>, mut on_entry: impl FnMut(&Entry)) -> Result<Head> {
+    /// Verify exactly one observed final entry, refusing any other slot tip
+    /// before decoding or calling `on_entry`. For immutable, sealed shards.
+    pub fn scan_single(&self, on_entry: impl FnMut(&Entry)) -> Result<Head> {
+        let rt = runtime()?;
+        if self.root.tip(self.feed)? != 1 {
+            return Err(Error::WalGap);
+        }
+        self.scan_through(&rt, self.root.store(&rt)?, 1, on_entry)
+    }
+
+    fn scan_with(&self, rt: &Runtime, store: Arc<ObjectStore>, on_entry: impl FnMut(&Entry)) -> Result<Head> {
         let tip = self.root.tip(self.feed)?;
+        self.scan_through(rt, store, tip, on_entry)
+    }
+
+    fn scan_through(&self, rt: &Runtime, store: Arc<ObjectStore>, tip: u64, mut on_entry: impl FnMut(&Entry)) -> Result<Head> {
         let tailer = WalTailer::new(store, ObjectPath::default(), self.feed.segment);
         let mut head = Head::default();
         for position in 1..=tip {

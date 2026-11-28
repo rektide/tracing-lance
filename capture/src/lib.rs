@@ -6,10 +6,10 @@ mod lifecycle;
 mod qualification;
 mod worker;
 
-pub use capture::{CaptureLayer, TraceRow};
-pub use lifecycle::{HotBatch, initialize, read_hot};
+pub use capture::CaptureLayer;
+pub use lifecycle::initialize;
 use std::time::{SystemTime, UNIX_EPOCH};
-pub use uuid::Uuid;
+use uuid::Uuid;
 pub use worker::{Config, Control, Progress, start};
 
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,10 +26,20 @@ pub enum Error {
     Archive,
     #[error("worker stopped; verify durable prefix")]
     Stopped,
-    #[error("WAL gap: sealed segments through {0} have retired")]
-    Gap(u64),
     #[error("MemWAL: {0}")]
     Wal(#[from] tracing_lance_memwal::Error),
+}
+impl From<tracing_lance_history::Error> for Error {
+    fn from(error: tracing_lance_history::Error) -> Self {
+        use tracing_lance_history::Error as H;
+        match error {
+            H::InvalidRoot => Self::Invalid,
+            H::Missing | H::Io => Self::Io,
+            H::Archive => Self::Archive,
+            H::Wal(e) => Self::Wal(e),
+            H::Generation | H::Binding | H::History | H::Gap(_) => Self::History,
+        }
+    }
 }
 impl From<std::io::Error> for Error {
     fn from(_: std::io::Error) -> Self {

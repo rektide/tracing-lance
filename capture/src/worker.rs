@@ -1,9 +1,4 @@
-use crate::{
-    CaptureLayer, Error, Result, Uuid,
-    archive::Table,
-    lifecycle::{Head, Point, Root},
-    now_us,
-};
+use crate::{CaptureLayer, Error, Result, Uuid, archive::Table, lifecycle::Root, now_us};
 use std::{
     path::Path,
     sync::{
@@ -14,6 +9,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+use tracing_lance_history::{Head, MAX_SEGMENT_ROWS, Point};
 
 #[derive(Clone)]
 pub struct Config {
@@ -34,7 +30,7 @@ impl Config {
         Self {
             target: application_target.into(),
             queue_capacity: 256,
-            batch_rows: 64,
+            batch_rows: MAX_SEGMENT_ROWS,
             wal_flush_interval: Duration::from_millis(100),
             table_write_interval: Duration::from_secs(300),
             table_write_bytes: Some(64 * 1024 * 1024),
@@ -50,7 +46,7 @@ impl Config {
             || ["tracing_lance", "lance", "datafusion", "object_store", "tokio", "arrow"]
                 .iter()
                 .any(|p| t == p || t.strip_prefix(p).is_some_and(|s| s.starts_with('_')))
-            || !(1..=64).contains(&self.batch_rows)
+            || !(1..=MAX_SEGMENT_ROWS).contains(&self.batch_rows)
             || !(1..=4096).contains(&self.queue_capacity)
             || self.table_write_bytes == Some(0)
             || [self.wal_flush_interval, self.table_write_interval, self.cleanup_interval]
@@ -347,7 +343,7 @@ pub fn start(path: &Path, id: Uuid, cfg: Config) -> Result<(CaptureLayer, Contro
     let root = Root::open(path, id)?;
     let guard = Arc::new(root.owner()?);
     let h = root.recover_active()?;
-    let table = Table::new(&root)?;
+    let table = Table::new(root.path(), root.generation())?;
     let archived = table.checked_head(&root)?;
     let bytes = root.verify_retained(h.tip, archived)?;
     let floor = root.floor()?;

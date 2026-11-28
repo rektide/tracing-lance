@@ -8,6 +8,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use tracing_lance_history::{Error as HistoryError, Point, encode_row, read_hot};
+use tracing_lance_reader::{Mode, ReadError, Reader, Record, Start, Step, Token, TraceRow};
 use tracing_subscriber::prelude::*;
 
 const TEN: Duration = Duration::from_millis(10);
@@ -54,6 +56,34 @@ fn value(b: &RecordBatch, col: &str, i: usize) -> String {
 }
 fn uint(b: &RecordBatch, col: &str, i: usize) -> u64 {
     b.column_by_name(col).unwrap().as_primitive::<UInt64Type>().value(i)
+}
+
+fn drain(reader: &mut Reader, end: u64) -> Vec<Record> {
+    let mut rows = Vec::new();
+    for _ in 0..64 {
+        match reader.poll().unwrap() {
+            Step::Rows(page) => rows.extend(page),
+            Step::Progress => (),
+            Step::Done(cut) => {
+                assert_eq!(cut, end);
+                return rows;
+            }
+            _ => panic!("unexpected state while draining fixture"),
+        }
+    }
+    panic!("too many polls to drain bounded fixture");
+}
+
+fn page(reader: &mut Reader) -> Vec<Record> {
+    if let Step::Rows(rows) = reader.poll().unwrap() {
+        rows
+    } else {
+        panic!("expected one page")
+    }
+}
+
+fn ordinals(rows: &[Record]) -> Vec<u64> {
+    rows.iter().map(Record::ordinal).collect()
 }
 
 #[test]
@@ -111,7 +141,7 @@ fn public_capture_wal_table_and_independent_retirement() {
     assert!(path.join("segment-0000000000000001").exists());
     drop(gate);
     wait(|| ctrl.progress().retired_segment == 1);
-    assert!(matches!(read_hot(&path, id, 0), Err(Error::Gap(1))));
+    assert!(matches!(read_hot(&path, id, 0), Err(HistoryError::Gap(1))));
     assert!(!path.join("segment-0000000000000001").exists());
     assert_eq!(read_hot(&path, id, 1).unwrap().unwrap().first_ordinal, 4);
     assert!(path.join("segment-0000000000000002").is_dir());
@@ -140,7 +170,16 @@ fn fixture() {
     let mut cfg = config();
     cfg.wal_retention = Duration::ZERO;
     cfg.wal_flush_interval = HOUR;
+    if std::env::var_os("TL_CLEAN_ONLY").is_some() {
+        cfg.table_write_interval = HOUR;
+        cfg.table_write_bytes = None;
+    }
     let (layer, ctrl) = start(&root, id, cfg).unwrap();
+    if std::env::var_os("TL_CLEAN_ONLY").is_some() {
+        let _keep_owner = ctrl;
+        thread::park_timeout(Duration::from_secs(150));
+        panic!("unreaped cleanup fixture");
+    }
     emit(layer, || {
         tracing::info!(target:"demo",message="first");
         tracing::info!(target:"demo",message="second");
@@ -180,16 +219,27 @@ fn process_death_recovers_wal_table_and_retiring_intent() {
         assert!(matches!(start(&root, id, config()), Err(Error::Busy)));
         let before = table(&root).0;
         assert_eq!(before, if cut == "wal" { 1 } else { 2 });
+        let before_end = if cut == "wal" { 0 } else { 2 };
+        let mut follower = Reader::open(&root, id, Start::Beginning, Mode::Follow).unwrap();
+        if before_end != 0 {
+            assert_eq!(ordinals(&page(&mut follower)), [1, 2]);
+        }
+        assert!(matches!(follower.poll(), Ok(Step::AtTip(n)) if n == before_end));
         if cut == "retire" {
             assert!(root.join("segment-0000000000000001").is_dir());
             assert!(lifecycle::Root::open(&root, id).unwrap().floor().unwrap().deleting);
-            assert!(matches!(read_hot(&root, id, 0), Err(Error::Gap(1))));
+            assert!(matches!(read_hot(&root, id, 0), Err(HistoryError::Gap(1))));
         }
         child.0.kill().unwrap();
         assert_eq!(child.0.wait().unwrap().signal(), Some(9));
+        assert!(matches!(follower.poll(), Ok(Step::AtTip(n)) if n == before_end));
         fs::remove_file(marker).unwrap();
         let (layer, ctrl) = start(&root, id, config()).unwrap();
         assert_eq!(ctrl.progress().wal_ordinal, 2);
+        if cut == "wal" {
+            assert!(matches!(follower.poll(), Ok(Step::Progress)));
+            assert_eq!(ordinals(&page(&mut follower)), [1, 2]);
+        }
         assert_eq!(ctrl.progress().table_ordinal, if cut == "wal" { 0 } else { 2 });
         if cut == "retire" {
             assert!(!root.join("segment-0000000000000001").exists());
@@ -200,6 +250,8 @@ fn process_death_recovers_wal_table_and_retiring_intent() {
         emit(layer, || tracing::info!(target:"demo",message="third"));
         assert_eq!(ctrl.flush().unwrap(), 3);
         wait(|| ctrl.progress().table_ordinal == 3);
+        assert!(matches!(follower.poll(), Ok(Step::Progress)));
+        assert_eq!(ordinals(&page(&mut follower)), [3]);
         let (v, b) = table(&root);
         assert_eq!((v, b.num_rows()), (3, 3));
         for (i, m) in ["first", "second", "third"].into_iter().enumerate() {
@@ -230,6 +282,12 @@ fn archive_reply_loss_and_matching_receipt_with_wrong_data() {
         assert_eq!((v, b.num_rows()), (2, 1));
         let hot = read_hot(&root, id, 0).unwrap().unwrap();
         assert_eq!(hot.rows[0].fields_json, r#"[["message","authoritative"]]"#);
+        let mut reader = Reader::open(&root, id, Start::Beginning, Mode::Once).unwrap();
+        if wrong {
+            assert_eq!(reader.poll().err(), Some(ReadError::InvalidArchive));
+        } else {
+            assert_eq!(ordinals(&drain(&mut reader, 1)), [1]);
+        }
         let p = ctrl.shutdown().unwrap();
         if wrong {
             assert_eq!(value(&b, "fields_json", 0), "[]");
@@ -237,6 +295,243 @@ fn archive_reply_loss_and_matching_receipt_with_wrong_data() {
             assert!(matches!(start(&root, id, cfg), Err(Error::Archive)));
         }
     }
+}
+
+fn synthetic(us: u64) -> TraceRow {
+    TraceRow {
+        capture_id: "repeat".into(),
+        captured_us: us,
+        kind: "event".into(),
+        level: "WARN".into(),
+        target: "demo::jobs".into(),
+        name: "synthetic\nname".into(),
+        span_id: (us == 9).then_some(u64::MAX),
+        parent_id: (us == 11).then_some(1),
+        fields_json: "[[\"secret\",\"synthetic\\nvalue\"]]".into(),
+    }
+}
+
+fn append_synthetic(root: &lifecycle::Root, times: &[u64]) -> Point {
+    let mut head = root.head().unwrap();
+    root.append(&mut head, &times.iter().map(|&us| encode_row(&synthetic(us)).unwrap()).collect::<Vec<_>>())
+        .unwrap();
+    head.tip
+}
+
+#[test]
+fn reader_exact_suffix_time_latch_and_retirement_race() {
+    let d = scratch();
+    let root = d.path().join("root");
+    let id = Uuid::from_u128(77);
+    initialize(&root, id).unwrap();
+    let storage = lifecycle::Root::open(&root, id).unwrap();
+    let owner = storage.owner().unwrap();
+    let archive = archive::Table::new(&root, id).unwrap();
+    let times = [9, 11, 11, 8, 12, 12, 9, 12];
+    for (i, batch) in [&times[..3], &times[3..6], &times[6..]].into_iter().enumerate() {
+        let p = append_synthetic(&storage, batch);
+        if i < 2 {
+            let s = storage.seal(p.seq).unwrap();
+            archive.append(&storage, s).unwrap();
+            if i == 0 {
+                archive.prove(&storage, s).unwrap();
+                assert!(storage.retire(s).unwrap());
+            }
+        }
+    }
+    drop(owner);
+    let after = |n| Start::After(Token::new(id, n).unwrap());
+    let open = |start, mode| Reader::open(&root, id, start, mode).unwrap();
+    for n in [0, 2, 3, 4, 6, 8] {
+        let rows = drain(&mut open(after(n), Mode::Once), 8);
+        assert_eq!(ordinals(&rows), (n + 1..=8).collect::<Vec<_>>());
+        for r in rows {
+            let o = r.ordinal();
+            assert_eq!(r.generation(), id);
+            assert_eq!(
+                r.segment,
+                if o <= 3 {
+                    1
+                } else if o <= 6 {
+                    2
+                } else {
+                    3
+                }
+            );
+            assert!(r.row == synthetic(times[o as usize - 1]));
+        }
+    }
+    assert_eq!(ordinals(&drain(&mut open(Start::SinceUs(11), Mode::Once), 8)), [2, 3, 4, 5, 6, 7, 8]);
+    assert!(drain(&mut open(Start::SinceUs(13), Mode::Once), 8).is_empty());
+    let mut seeker = open(Start::SinceUs(13), Mode::Follow);
+    wait(|| match seeker.poll().unwrap() {
+        Step::Progress => false,
+        Step::AtTip(8) => true,
+        _ => panic!("unexpected time seek step"),
+    });
+
+    let mut raced = open(after(4), Mode::Once);
+    let mut slow = open(after(4), Mode::Once);
+    let held = page(&mut slow);
+    assert_eq!(ordinals(&held), [5, 6]);
+    let accepted = held[0].token();
+    let gate = File::open(root.join("read-gate")).unwrap();
+    gate.lock().unwrap();
+    assert!(matches!(raced.poll(), Ok(Step::Contended)));
+    assert_eq!(Reader::open(&root, id, after(4), Mode::Once).err(), Some(ReadError::SourceBusy));
+    drop(gate);
+
+    let marker = root.join("fixture-retire");
+    File::create_new(&marker).unwrap();
+    let mut child = KillOnDrop(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "qualification::fixture", "--ignored", "--nocapture"])
+            .env("TL_PROCESS_CASE", &root)
+            .env("TL_CLEAN_ONLY", "1")
+            .spawn()
+            .unwrap(),
+    );
+    wait(|| {
+        assert!(child.0.try_wait().unwrap().is_none());
+        root.join("parked").exists()
+    });
+    let f = storage.floor().unwrap();
+    assert_eq!(f.point, Point { seq: 2, end: 6 });
+    assert!(f.deleting && storage.segment_dir(2).is_dir());
+    assert!(matches!(raced.poll(), Ok(Step::Contended)));
+    assert_eq!(ordinals(&drain(&mut raced, 8)), [5, 6, 7, 8]);
+    assert_eq!(ordinals(&drain(&mut open(Start::After(accepted), Mode::Once), 8)), [6, 7, 8]);
+    let mut frozen = open(after(6), Mode::Once);
+    child.0.kill().unwrap();
+    assert_eq!(child.0.wait().unwrap().signal(), Some(9));
+    fs::remove_file(marker).unwrap();
+    let mut cfg = config();
+    cfg.table_write_interval = HOUR;
+    cfg.wal_flush_interval = HOUR;
+    let (layer, control) = start(&root, id, cfg).unwrap();
+    assert!(!storage.segment_dir(2).exists());
+    assert!(held[1].row == synthetic(12));
+    emit(layer, || tracing::info!(target:"demo", message="last with no subsequent write"));
+    // Shutdown is the final seal; the follower has no producer notifications.
+    assert_eq!(control.shutdown().unwrap().wal_ordinal, 9);
+    assert_eq!(ordinals(&drain(&mut frozen, 8)), [7, 8]);
+    assert!(matches!(seeker.poll(), Ok(Step::Progress)));
+    assert_eq!(ordinals(&page(&mut seeker)), [9]);
+    assert!(matches!(seeker.poll(), Ok(Step::AtTip(9))));
+}
+
+#[test]
+fn reader_bounded_seek_rejects_extra_slots_missing_data_and_rollback() {
+    let d = scratch();
+    let root = d.path().join("root");
+    let id = Uuid::new_v4();
+    initialize(&root, id).unwrap();
+    let storage = lifecycle::Root::open(&root, id).unwrap();
+    let _owner = storage.owner().unwrap();
+    let zero = fs::read(root.join("head")).unwrap();
+    append_synthetic(&storage, &[9]);
+    let first = fs::read(root.join("head")).unwrap();
+    append_synthetic(&storage, &[11; 64]);
+    append_synthetic(&storage, &[8]);
+    let open = |start, mode| Reader::open(&root, id, start, mode).unwrap();
+    let mut tail = open(Start::Beginning, Mode::Follow);
+    assert_eq!(page(&mut tail).len(), 1);
+    let full = page(&mut tail);
+    assert_eq!(ordinals(&full), (2..=65).collect::<Vec<_>>());
+    assert_eq!(ordinals(&page(&mut tail)), [66]);
+    assert!(matches!(tail.poll(), Ok(Step::AtTip(66))));
+
+    let extra = encode_row(&synthetic(12)).unwrap();
+    let segment = storage.segment_dir(2).join("data");
+    let feed = storage.feed(2).unwrap();
+    let mut writer = tracing_lance_memwal::Writer::open(&segment, feed).unwrap();
+    writer.append(&[&extra]).unwrap();
+    drop(writer);
+    let raw = tracing_lance_memwal::Reader::open(&segment, feed).unwrap();
+    assert!(matches!(
+        raw.scan_single(|_| panic!("decoded a multi-entry shard")),
+        Err(tracing_lance_memwal::Error::WalGap)
+    ));
+    let mut damaged = open(Start::After(Token::new(id, 1).unwrap()), Mode::Once);
+    assert!(matches!(damaged.poll(), Ok(Step::Progress)));
+    assert_eq!(damaged.poll().err(), Some(ReadError::InvalidWal));
+    let mut deep = open(Start::After(Token::new(id, 65).unwrap()), Mode::Once);
+    assert!(matches!(deep.poll(), Ok(Step::Progress)));
+    assert!(matches!(deep.poll(), Ok(Step::Progress)));
+    assert_eq!(ordinals(&page(&mut deep)), [66]); // no payload copies for skipped segments
+
+    let mut missing = open(Start::After(Token::new(id, 65).unwrap()), Mode::Once);
+    fs::remove_dir_all(storage.segment_dir(3).join("data")).unwrap();
+    assert!(matches!(missing.poll(), Ok(Step::Progress)));
+    assert!(matches!(missing.poll(), Ok(Step::Progress)));
+    assert_eq!(missing.poll().err(), Some(ReadError::InvalidWal));
+    fs::write(root.join("head"), first).unwrap();
+    assert_eq!(tail.poll().err(), Some(ReadError::InconsistentHistory));
+    fs::write(root.join("head"), zero).unwrap();
+    assert_eq!(tail.poll().err(), Some(ReadError::InconsistentHistory));
+}
+
+#[test]
+fn reader_refuses_wrong_typed_ordinal_and_regressed_floor() {
+    use arrow_array::{RecordBatchIterator, UInt64Array};
+    use lance::dataset::{Dataset, WriteParams};
+    use std::{collections::HashMap, sync::Arc};
+    use tracing_lance_history::{
+        Floor,
+        archive::{RECEIPT_KEY, batch},
+    };
+
+    let d = scratch();
+    let root = d.path().join("root");
+    let id = Uuid::new_v4();
+    initialize(&root, id).unwrap();
+    let storage = lifecycle::Root::open(&root, id).unwrap();
+    let _owner = storage.owner().unwrap();
+    let before = fs::read(root.join("floor")).unwrap();
+    let s = storage.seal(append_synthetic(&storage, &[9]).seq).unwrap();
+    let mut columns = batch(s, &[synthetic(9)]).unwrap();
+    let schema = columns.schema();
+    let mut arrays = columns.columns().to_vec();
+    arrays[schema.index_of("ordinal").unwrap()] = Arc::new(UInt64Array::from(vec![2]));
+    columns = RecordBatch::try_new(schema.clone(), arrays).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let table = root.join("events.lance");
+        Dataset::open(table.to_str().unwrap())
+            .await
+            .unwrap()
+            .append(
+                RecordBatchIterator::new([Ok(columns)], schema),
+                Some(
+                    WriteParams {
+                        skip_auto_cleanup: true,
+                        ..Default::default()
+                    }
+                    .with_transaction_properties(HashMap::from([(RECEIPT_KEY.into(), serde_json::to_string(&s).unwrap())])),
+                ),
+            )
+            .await
+            .unwrap();
+    });
+    // Deliberate fixture corruption: falsely publish a floor without proof
+    // to exercise the reader's typed cold read (normal capture refuses this).
+    fs::write(
+        root.join("floor"),
+        serde_json::to_vec(&Floor {
+            point: s.point(),
+            deleting: false,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let mut cold = Reader::open(&root, id, Start::Beginning, Mode::Once).unwrap();
+    assert_eq!(cold.poll().err(), Some(ReadError::InvalidArchive));
+    let mut following = Reader::open(&root, id, Start::After(Token::new(id, 1).unwrap()), Mode::Follow).unwrap();
+    assert!(matches!(following.poll(), Ok(Step::AtTip(1))));
+    fs::write(root.join("floor"), before).unwrap();
+    assert_eq!(following.poll().err(), Some(ReadError::InconsistentHistory));
+    let mut overlap = Reader::open(&root, id, Start::Beginning, Mode::Once).unwrap();
+    assert_eq!(overlap.poll().err(), Some(ReadError::InvalidArchive));
 }
 
 #[test]
