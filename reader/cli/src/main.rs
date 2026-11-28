@@ -1,3 +1,5 @@
+mod wait;
+
 use clap::{Parser, Subcommand, error::ErrorKind};
 use serde::Serialize;
 use std::{
@@ -7,15 +9,12 @@ use std::{
     os::fd::AsFd,
     path::PathBuf,
     process::ExitCode,
-    thread,
-    time::Duration,
 };
 use tracing_lance_reader::{Mode, ReadError, Reader, ReaderOptions, Record, Start, Step, Token, TraceRow};
 use uuid::Uuid;
+use wait::{Monotonic, Timer, WaitMode, Waiter};
 
-const USAGE: &str = "usage: tracing-lance tail --root ABSOLUTE_PATH --generation UUID [--since UTC_TIMESTAMP | --after TOKEN] [--once] [--check-archive-predecessors] [--no-reobserve-newer-head]\n";
-const WAIT: Duration = Duration::from_millis(250);
-const FINITE_ATTEMPTS: u8 = 8;
+const USAGE: &str = "usage: tracing-lance tail --root ABSOLUTE_PATH --generation UUID [--since UTC_TIMESTAMP | --after TOKEN] [--once | --wait=poll | --wait=probe] [--check-archive-predecessors] [--no-reobserve-newer-head]\n";
 
 #[derive(Parser)]
 #[command(
@@ -51,6 +50,9 @@ struct Tail {
     /// Stop at the sealed tip validated on open.
     #[arg(long)]
     once: bool,
+    /// Follow wait mode: full polls (default) or timed register probes with periodic full validation.
+    #[arg(long, value_enum, conflicts_with = "once")]
+    wait: Option<WaitMode>,
     /// Check prior Lance receipts for the latest and floor commits on open and refresh (off by default; not an audit).
     #[arg(long)]
     check_archive_predecessors: bool,
@@ -130,40 +132,30 @@ fn write_frame(out: &mut impl Write, frame: &[u8]) -> Result<(), &'static str> {
     out.write_all(frame).and_then(|_| out.flush()).map_err(|_| "output_io")
 }
 
-fn wait(mode: Mode, count: &mut u8) -> Result<(), ReadError> {
-    if mode == Mode::Once {
-        *count += 1;
-        if *count >= FINITE_ATTEMPTS {
-            return Err(ReadError::SourceBusy);
-        }
-    }
-    thread::sleep(WAIT);
-    Ok(())
-}
-
-fn run(tail: Tail, mut out: impl Write) -> Result<(), String> {
+fn run(tail: Tail, mut out: impl Write, timer: &mut impl Timer) -> Result<(), String> {
     let mode = if tail.once { Mode::Once } else { Mode::Follow };
     let start = tail.after.map(Start::After).or(tail.since.map(Start::SinceUs)).unwrap_or(Start::Beginning);
     let options = tail.reader_options();
-    let mut contended = 0;
+    let mut waiter = Waiter::new(mode, tail.wait.unwrap_or_default(), tail.check_archive_predecessors);
     let mut reader = loop {
         match Reader::open_with_options(&tail.root, tail.generation, start, mode, options) {
             Ok(reader) => break reader,
-            Err(ReadError::SourceBusy) => wait(mode, &mut contended).map_err(|e| e.to_string())?,
+            Err(ReadError::SourceBusy) => waiter.contended(timer).map_err(|e| e.to_string())?,
             Err(e) => return Err(e.to_string()),
         }
     };
-    contended = 0;
+    waiter.reset_retry();
     loop {
         match reader.poll().map_err(|e| e.to_string())? {
             Step::Rows(page) => {
-                contended = 0;
+                waiter.reset_retry();
                 for row in page {
                     write_row(&mut out, &row)?;
                 }
             }
-            Step::Progress => contended = 0,
-            Step::AtTip(_) | Step::Contended => wait(mode, &mut contended).map_err(|e| e.to_string())?,
+            Step::Progress => waiter.reset_retry(),
+            Step::AtTip(_) => waiter.idle(timer, || reader.needs_poll()).map_err(|e| e.to_string())?,
+            Step::Contended => waiter.contended(timer).map_err(|e| e.to_string())?,
             Step::Done(_) => return Ok(()),
         }
     }
@@ -191,7 +183,7 @@ fn main() -> ExitCode {
         .as_fd()
         .try_clone_to_owned()
         .map_err(|_| "output_io".to_string())
-        .and_then(|fd| run(tail, File::from(fd)));
+        .and_then(|fd| run(tail, File::from(fd), &mut Monotonic));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(code) => {
@@ -234,6 +226,8 @@ mod tests {
         assert!(help.contains("off by default; not an audit"));
         assert!(help.contains("--no-reobserve-newer-head"));
         assert!(help.contains("In follow, wait the normal idle interval"));
+        assert!(help.contains("--wait <WAIT>"));
+        assert!(help.contains("possible values: poll, probe"));
     }
 
     #[test]

@@ -5,10 +5,11 @@ description: Read-only library and JSONL command for exact resume and captured-t
 resource: /reader/README.md
 status: locally-verified
 generated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-28 }
+updated: { by: 'model:openai/gpt-6.2-sol#xhigh', at: 2026-11-28 }
 sources:
   - { resource: 'opencode://ses_dde5b54a0ffefdBmEOPyMVesmK', title: Implement the split, qualify live and resumed reads, and verify old capture roots in place }
   - { resource: 'opencode://ses_dde3055fdffeuorF9N1JostoRX', title: Implement and test reader options for archive endpoint checks and newer-head polling }
-  - { resource: 'opencode://ses_ddb8e5371ffe67670Xf5mtMPNY', title: Implement and qualify the advisory sealed-tip probe }
+  - { resource: 'opencode://ses_ddb8e5371ffe67670Xf5mtMPNY', title: Implement and qualify the advisory sealed-tip probe and opt-in timer policy }
   - { resource: /design/reader/live-tail0.gpt62a.md, title: Design and its qualification obligations }
   - { resource: /design/reader/file-watch0-syn0.gpt62a.md, title: Sealed-tip probe and independent full-check plan }
   - { resource: /design/reader/review0.gpt62s.md, title: Independent reader review and malformed-receipt counterexample }
@@ -30,16 +31,20 @@ ROOT=/home/operator/private/trace
 GEN=61d01258-32d7-4e8d-bbf3-05b495620170
 cargo run --locked -p tracing-lance-cli -- tail --root "$ROOT" --generation "$GEN" \
   --since 2026-11-28T08:24:13.250000Z
+cargo run --locked -p tracing-lance-cli -- tail --root "$ROOT" --generation "$GEN" --wait=probe
 cargo run --locked -p tracing-lance-cli -- tail --root "$ROOT" --generation "$GEN" \
   --after "tl1:$GEN:12" --once
 ```
 
-With neither selector, `tail` starts at the beginning. Default follow drains the available history and polls for new seals, including a final seal with no subsequent writes; idle or stopped is **not** EOF. `--once` freezes the sealed tip validated at successful open; later seals and retirements do not extend that cut. Intact empty genesis is a successful empty finite result. The command sleeps 250 ms at idle or after contention, not between pages; `--once` fails `source_busy` after eight consecutive no-progress contentions. I/O timing is not bounded by the sleep interval.
+With neither selector, `tail` starts at the beginning. Follow drains the available history and looks for new seals, including a final seal with no subsequent writes; idle or stopped is **not** EOF. `--once` freezes the sealed tip validated at successful open; later seals and retirements do not extend that cut. Intact empty genesis is a successful empty finite result. Finite reads retry contention every 250 ms and fail `source_busy` after eight consecutive no-progress contentions. Neither follow nor once deliberately waits between pages.
+
+- **`--wait=poll`** is the unchanged follow default: sleep 250 ms at idle or on contention, then do a full poll.
+- **`--wait=probe`** opts into timer-only follow: check the floor and sealed tip every 50 ms at idle, and do a full poll when either point changes. An independent monotonic deadline also requests a full poll after 2 s at idle (250 ms with `--check-archive-predecessors`), even if every probe says unchanged. Contention uses timed retries from 1 ms up to 250 ms without a terminal retry budget, resetting on successful work. The intervals do not bound scheduling, storage I/O or blocked output. There is no filesystem watch. Both explicit wait modes are rejected with `--once`.
 
 - **`--since`** includes the first row whose capture time is at or after the threshold, then includes **all** later ordinals, including rows with lower times. Equal payloads and equal times are not deduplicated. Specify `YYYY-MM-DDTHH:MM:SS[.ffffff]Z` at or after the Unix epoch, with no fraction or 1–6 digits. Offsets, leap seconds, invalid dates, and excess precision are refused. It is neither a standing filter nor a seal-time selector. A finite search with no match emits nothing; follow keeps seeking. Until the sink has accepted a first row, restart with the time selector again.
 - **`--after`** is an exclusive exact position, not a timestamp. Format: `tl1:<lowercase canonical hyphenated non-nil UUID>:<decimal u64>` with no leading zeros (except `0`, before the first row). The root and expected generation are still required. A token for another generation or beyond the sealed tip is refused; `--since` and `--after` cannot be combined. Never reuse a UUID for a different history.
 - **`--check-archive-predecessors`** (off by default) also checks the prior receipt of each observed latest and floor commit. It can refuse a contradictory archive at the tip even if no rows are requested. This adds version/receipt metadata work, not a full archive audit. Checks on the floor itself, cold rows, and WAL/table overlap apply with or without the flag.
-- **`--no-reobserve-newer-head`** disables the immediate retry in follow when a refresh validates the unchanged cut but also sees a newer seal under the shared gate. With this flag, `tail` waits the normal idle interval before looking again. Either way, polling validates a fresh cut before extending it; this setting has no effect on `--once`.
+- **`--no-reobserve-newer-head`** disables the immediate retry in follow when a refresh validates the unchanged cut but also sees a newer seal under the shared gate. With this flag, `tail` waits until the next idle check. Either way, polling validates a fresh cut before extending it; this setting has no effect on `--once`.
 
 Each stdout frame is one compact UTF-8 JSON object followed by LF, with `generation`, `segment`, `ordinal`, `after`, and `row`; `fields_json` remains a stored string inside `row`. There are no progress, idle, error, or shutdown frames. JSON integers keep their decimal digits; JavaScript consumers should take the restart position from `after` as text, not reconstruct it from a rounded `Number`. A successful per-frame write and flush means *offered*, not consumed or durable. Exit status: **0** finite completion, **2** usage, **1** source or output failure (including a broken pipe). The command has no on-disk checkpoint and writes no final marker on signal termination.
 
@@ -102,7 +107,7 @@ A page has at most 64 rows; cooperating WAL payloads are bounded at 64 KiB per t
 
 ## Implementation and checks
 
-At `329327ba`: [capture](../capture/) owns mutation/scheduling; [history](../storage/history/) owns the bound root, row format, receipts and read-only access shared by capture and reader; [memwal](../storage/memwal/) owns the raw opaque IPC shard; `reader` owns position and selection; [cli](cli/) owns the wait policy and JSONL. No disk migration, table schema or cadence change. Locked normal Cargo trees of reader and CLI exclude `tracing-lance` capture and `tracing-subscriber`; Lance/Arrow/Tokio and `tracing` remain. A separate non-workspace consumer with only reader and UUID dependencies resumed ordinals 2–3.
+At `329327ba`: [capture](../capture/) owns mutation/scheduling; [history](../storage/history/) owns the bound root, row format, receipts and read-only access shared by capture and reader; [memwal](../storage/memwal/) owns the raw opaque IPC shard; `reader` owns position and selection; [cli](cli/) owns the wait policy and JSONL. No disk migration, table schema or producer cadence change. Locked normal Cargo trees of reader and CLI exclude `tracing-lance` capture and `tracing-subscriber`; Lance/Arrow/Tokio and `tracing` remain. A separate non-workspace consumer with only reader and UUID dependencies resumed ordinals 2–3.
 
 On Linux 7.1.0-debplus.1, Btrfs, Rust 1.99.0 and pinned Lance 14.0.3, fmt, all-target Clippy, and **19** active Nextest tests passed. The two ignored entrypoints executed as children of their process-cut tests. Synthetic observations:
 
@@ -112,6 +117,8 @@ On Linux 7.1.0-debplus.1, Btrfs, Rust 1.99.0 and pinned Lance 14.0.3, fmt, all-t
 - An actual live CLI subprocess piped a span, event and close into a JSON parser; reopening the stopped root after the first accepted frame matched the remaining two. Checked escaped newline, nullable fields, `u64` precision, a real closed pipe, simulated partial frame failure, safe error paths and unchanged source names/bytes. The stopped, chmod-read-only root made **in place** by the pre-split `2826c536` producer emitted `[2,3]`; targeted `strace` showed no source mutation in that run. This is process and local filesystem evidence, not power-cut qualification or an audit of all instrumentation.
 
 The [reader probe tests](src/tests.rs) count zero archive observations across 128 probes at a stopped tip, even while the gate is held, and distinguish a newer head seen under the gate from the cut validated with either newer-head option. The [capture fixtures](../capture/src/qualification.rs) park an exec producer during real preparation, raw WAL append and seal publication. Only the advanced `head.tip` makes the next suffix visible: followers first sampling it in `Preparing` or `Ready` match the finite reference at ordinals 65–67. A floor-only move also requests a poll; clearing deletion intent alone does not. A contradictory archive receipt at an unchanged tip remains invisible to the probe and trips the next strict full poll. These are correctness checks, not idle-cost or wake-latency measurements.
+
+The [CLI fake-clock tests](cli/src/wait/tests.rs) exercise deadline priority after early and late timer wakes. With a real source and unchanged registers, they remove the tip's seal and observe a full-check failure at the selected deadline: 250 ms in default poll, 2 s in probe, and 250 ms in strict probe. A final seal after an unchanged probe survives gate contention and drains the same JSONL as finite replay, with no new write after unlock. The [CLI subprocess fixture](cli/tests/tail.rs) parses complete frames, resumes after the accepted token, and checks closed pipes in default and probe runs. The workspace checks below passed with 31 active tests; the two ignored process entrypoints were exercised by their parent tests. Neither the clock tests nor these subprocesses measure real idle CPU or head-rename-to-frame latency; the timer trial leaves that comparison and any watcher or default change open.
 
 ```sh
 umask 077

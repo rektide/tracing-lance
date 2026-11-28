@@ -54,6 +54,15 @@ fn frames(bytes: &[u8]) -> Vec<Value> {
 
 #[test]
 fn actual_command_follows_then_resumes_after_an_accepted_frame() {
+    follows_then_resumes(None);
+}
+
+#[test]
+fn probe_command_follows_then_resumes_after_an_accepted_frame() {
+    follows_then_resumes(Some("probe"));
+}
+
+fn follows_then_resumes(wait: Option<&str>) {
     let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.test-agent/reader");
     fs::create_dir_all(&scratch).unwrap();
     let d = tempfile::Builder::new()
@@ -68,8 +77,12 @@ fn actual_command_follows_then_resumes_after_an_accepted_frame() {
     assert!(empty.status.success() && empty.stdout.is_empty() && empty.stderr.is_empty());
     assert_eq!(contents(&root), genesis);
 
+    let mut follow = command(&root, id);
+    if let Some(choice) = wait {
+        follow.arg(format!("--wait={choice}"));
+    }
     let mut child = Reap(
-        command(&root, id)
+        follow
             .arg("--since")
             .arg("1970-01-01T00:00:00.000000Z")
             .stdout(Stdio::piped())
@@ -101,7 +114,8 @@ fn actual_command_follows_then_resumes_after_an_accepted_frame() {
         let _entered = s.enter();
         tracing::info!(target:"fixture", message="synthetic secret\nsecond line", large=u64::MAX);
     });
-    assert_eq!(control.flush().unwrap(), 3);
+    // Shutdown publishes the final seal, with no subsequent append to wake the tail.
+    assert_eq!(control.shutdown().unwrap().wal_ordinal, 3);
     let mut seen: Vec<Value> = Vec::new();
     for _ in 0..3 {
         let frame = rx.recv_timeout(Duration::from_secs(30)).unwrap();
@@ -115,7 +129,6 @@ fn actual_command_follows_then_resumes_after_an_accepted_frame() {
     assert!(seen[1]["row"]["span_id"].is_null());
     assert_eq!(seen[1]["row"]["parent_id"], seen[0]["row"]["span_id"]);
     assert!(matches!(rx.recv_timeout(Duration::from_millis(350)), Err(mpsc::RecvTimeoutError::Timeout)));
-    control.shutdown().unwrap();
     let before = contents(&root);
     child.0.kill().unwrap();
     assert_eq!(child.0.wait().unwrap().signal(), Some(9));
@@ -131,7 +144,13 @@ fn actual_command_follows_then_resumes_after_an_accepted_frame() {
 
     let (pipe_read, pipe_write) = std::io::pipe().unwrap();
     drop(pipe_read); // deterministically fail the first write to an OS pipe
-    let broken = command(&root, id).arg("--once").stdout(pipe_write).output().unwrap();
+    let mut broken = command(&root, id);
+    if let Some(choice) = wait {
+        broken.arg(format!("--wait={choice}"));
+    } else {
+        broken.arg("--once");
+    }
+    let broken = broken.stdout(pipe_write).output().unwrap();
     assert_eq!(broken.status.code(), Some(1));
     assert_eq!(broken.stderr, b"tracing-lance: output_io\n");
     assert_eq!(contents(&root), before);
@@ -147,4 +166,26 @@ fn actual_command_follows_then_resumes_after_an_accepted_frame() {
     assert_eq!(missing.status.code(), Some(1));
     assert_eq!(missing.stderr, b"tracing-lance: source_missing\n");
     assert_eq!(contents(&root), before);
+}
+
+#[test]
+fn wait_modes_are_follow_only_and_usage_does_not_echo_arguments() {
+    let root = Path::new("/synthetic-sensitive-argument");
+    let id = Uuid::from_u128(42);
+    for flags in [
+        &["--once", "--wait=poll"][..],
+        &["--once", "--wait=probe"],
+        &["--wait=sensitive-mode"],
+        &["--wait=auto"],
+    ] {
+        let bad = command(root, id).args(flags).output().unwrap();
+        assert_eq!(bad.status.code(), Some(2));
+        assert!(bad.stdout.is_empty());
+        let usage = String::from_utf8(bad.stderr).unwrap();
+        assert!(usage.contains("--once | --wait=poll | --wait=probe"));
+        assert!(!usage.contains("sensitive"));
+    }
+    let missing = command(root, id).arg("--wait=poll").output().unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(missing.stderr, b"tracing-lance: source_missing\n");
 }
