@@ -170,7 +170,8 @@ fn fixture() {
     let mut cfg = config();
     cfg.wal_retention = Duration::ZERO;
     cfg.wal_flush_interval = HOUR;
-    if std::env::var_os("TL_CLEAN_ONLY").is_some() {
+    let probe_case = std::env::var_os("TL_PROBE_CASE").is_some();
+    if probe_case || std::env::var_os("TL_CLEAN_ONLY").is_some() {
         cfg.table_write_interval = HOUR;
         cfg.table_write_bytes = None;
     }
@@ -183,6 +184,9 @@ fn fixture() {
     emit(layer, || {
         tracing::info!(target:"demo",message="first");
         tracing::info!(target:"demo",message="second");
+        if probe_case {
+            tracing::info!(target:"demo",message="third");
+        }
     });
     ctrl.flush().unwrap();
     thread::park_timeout(Duration::from_secs(150));
@@ -319,6 +323,105 @@ fn append_synthetic(root: &lifecycle::Root, times: &[u64]) -> Point {
 }
 
 #[test]
+fn reader_probe_follows_sealed_point_not_wal_seal_file_or_phase() {
+    use tracing_lance_history::Phase;
+
+    let d = scratch();
+    let root = d.path().join("root");
+    let id = Uuid::from_u128(77); // exec fixture's generation
+    initialize(&root, id).unwrap();
+    let storage = lifecycle::Root::open(&root, id).unwrap();
+    let original = {
+        let _owner = storage.owner().unwrap();
+        append_synthetic(&storage, &[9; 64])
+    };
+    let after = Start::After(Token::new(id, 64).unwrap());
+    let open = |mode| Reader::open(&root, id, after, mode).unwrap();
+    let follow = || {
+        let mut reader = Reader::open(&root, id, Start::Beginning, Mode::Follow).unwrap();
+        assert_eq!(page(&mut reader).len(), 64);
+        assert!(matches!(reader.poll(), Ok(Step::AtTip(64))));
+        reader
+    };
+    let (mut at_preparing, mut at_ready, mut frozen) = (follow(), follow(), open(Mode::Once));
+    let park = |cut: &str| {
+        File::create_new(root.join(format!("fixture-{cut}"))).unwrap();
+        let mut child = KillOnDrop(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "qualification::fixture", "--ignored", "--nocapture"])
+                .env("TL_PROCESS_CASE", &root)
+                .env("TL_PROBE_CASE", "1")
+                .spawn()
+                .unwrap(),
+        );
+        wait(|| {
+            assert!(child.0.try_wait().unwrap().is_none());
+            root.join("parked").exists()
+        });
+        child
+    };
+    let kill = |mut child: KillOnDrop, cut: &str| {
+        child.0.kill().unwrap();
+        assert_eq!(child.0.wait().unwrap().signal(), Some(9));
+        fs::remove_file(root.join("parked")).unwrap();
+        fs::remove_file(root.join(format!("fixture-{cut}"))).unwrap();
+    };
+    let advanced = Point { seq: 2, end: 67 };
+    for (cut, phase) in [
+        ("preparing", Phase::Preparing),
+        ("ready", Phase::Ready),
+        ("wal", Phase::Ready),
+        ("seal", Phase::Ready),
+    ] {
+        let child = park(cut);
+        let h = storage.head().unwrap();
+        assert!(h.phase == phase && h.tip == original);
+        if matches!(cut, "wal" | "seal") {
+            let raw = tracing_lance_memwal::Reader::open(&storage.segment_dir(2).join("data"), storage.feed(2).unwrap()).unwrap();
+            assert_eq!(raw.scan_single(|_| ()).unwrap().ordinal(), 3);
+            assert!(!at_preparing.needs_poll().unwrap());
+            assert!(matches!(at_preparing.poll(), Ok(Step::AtTip(64))));
+        }
+        if cut == "seal" {
+            assert_eq!(storage.seal(2).unwrap().point(), advanced);
+        }
+        assert!(!at_preparing.needs_poll().unwrap());
+        assert!(!at_ready.needs_poll().unwrap());
+        kill(child, cut);
+    }
+    // Recovery advances the tip. Neither follower samples that Idle head:
+    // both first see the advanced point during preparation of segment 3.
+    let child = park("preparing");
+    assert!(storage.head().unwrap().phase == Phase::Preparing);
+    assert_eq!(storage.head().unwrap().tip, advanced);
+    assert!(at_preparing.needs_poll().unwrap());
+    assert!(matches!(at_preparing.poll(), Ok(Step::Progress)));
+    let preparing = page(&mut at_preparing);
+    assert!(matches!(at_preparing.poll(), Ok(Step::AtTip(67))));
+    assert!(!at_preparing.needs_poll().unwrap());
+    kill(child, "preparing");
+
+    let child = park("ready");
+    assert!(storage.head().unwrap().phase == Phase::Ready);
+    assert_eq!(storage.head().unwrap().tip, advanced);
+    assert!(at_ready.needs_poll().unwrap());
+    assert!(matches!(at_ready.poll(), Ok(Step::Progress)));
+    let ready = page(&mut at_ready);
+    assert!(matches!(at_ready.poll(), Ok(Step::AtTip(67))));
+    assert!(!at_ready.needs_poll().unwrap());
+    assert!(matches!(frozen.poll(), Ok(Step::Done(64))));
+    let reference = drain(&mut open(Mode::Once), 67);
+    assert_eq!(ordinals(&reference), [65, 66, 67]);
+    for suffix in [preparing, ready] {
+        assert_eq!(suffix.len(), reference.len());
+        for (a, b) in suffix.iter().zip(&reference) {
+            assert!(a.token() == b.token() && a.segment == b.segment && a.row == b.row);
+        }
+    }
+    kill(child, "ready");
+}
+
+#[test]
 fn reader_option_checks_observed_archive_predecessors_not_all_history() {
     use arrow_array::RecordBatchIterator;
     use lance::dataset::{Dataset, WriteParams};
@@ -378,7 +481,11 @@ fn reader_option_checks_observed_archive_predecessors_not_all_history() {
     assert!(matches!(default(Mode::Once).poll(), Ok(Step::Done(5))));
     assert!(matches!(default(Mode::Follow).poll(), Ok(Step::AtTip(5))));
     assert_eq!(strict(5, Mode::Once).err(), Some(ReadError::InvalidArchive));
+    for _ in 0..128 {
+        assert!(!following.needs_poll().unwrap(), "unchanged registers don't certify the archive");
+    }
     assert_eq!(following.poll().err(), Some(ReadError::InvalidArchive));
+    assert_eq!(following.needs_poll(), Err(ReadError::InvalidArchive));
     let mut reading = Reader::open(&root, id, Start::Beginning, Mode::Once).unwrap();
     assert_eq!(ordinals(&page(&mut reading)), [1, 2]);
     assert_eq!(reading.poll().err(), Some(ReadError::InvalidArchive)); // overlap is checked even by default
@@ -483,6 +590,10 @@ fn reader_exact_suffix_time_latch_and_retirement_race() {
     let f = storage.floor().unwrap();
     assert_eq!(f.point, Point { seq: 2, end: 6 });
     assert!(f.deleting && storage.segment_dir(2).is_dir());
+    assert_eq!(storage.head().unwrap().tip, Point { seq: 3, end: 8 });
+    assert!(seeker.needs_poll().unwrap(), "the floor moved with no new seal");
+    assert!(matches!(seeker.poll(), Ok(Step::AtTip(8))));
+    assert!(!seeker.needs_poll().unwrap());
     assert!(matches!(raced.poll(), Ok(Step::Contended)));
     assert_eq!(ordinals(&drain(&mut raced, 8)), [5, 6, 7, 8]);
     assert_eq!(ordinals(&drain(&mut open(Start::After(accepted), Mode::Once), 8)), [6, 7, 8]);
@@ -495,11 +606,14 @@ fn reader_exact_suffix_time_latch_and_retirement_race() {
     cfg.wal_flush_interval = HOUR;
     let (layer, control) = start(&root, id, cfg).unwrap();
     assert!(!storage.segment_dir(2).exists());
+    assert!(!storage.floor().unwrap().deleting);
+    assert!(!seeker.needs_poll().unwrap(), "clearing deletion intent alone does not move the floor");
     assert!(held[1].row == synthetic(12));
     emit(layer, || tracing::info!(target:"demo", message="last with no subsequent write"));
     // Shutdown is the final seal; the follower has no producer notifications.
     assert_eq!(control.shutdown().unwrap().wal_ordinal, 9);
     assert_eq!(ordinals(&drain(&mut frozen, 8)), [7, 8]);
+    assert!(seeker.needs_poll().unwrap());
     assert!(matches!(seeker.poll(), Ok(Step::Progress)));
     assert_eq!(ordinals(&page(&mut seeker)), [9]);
     assert!(matches!(seeker.poll(), Ok(Step::AtTip(9))));
@@ -525,6 +639,8 @@ fn reader_bounded_seek_rejects_extra_slots_missing_data_and_rollback() {
     assert_eq!(ordinals(&full), (2..=65).collect::<Vec<_>>());
     assert_eq!(ordinals(&page(&mut tail)), [66]);
     assert!(matches!(tail.poll(), Ok(Step::AtTip(66))));
+    let mut probing = open(Start::After(Token::new(id, 66).unwrap()), Mode::Follow);
+    assert!(matches!(probing.poll(), Ok(Step::AtTip(66))));
 
     let extra = encode_row(&synthetic(12)).unwrap();
     let segment = storage.segment_dir(2).join("data");
@@ -551,6 +667,7 @@ fn reader_bounded_seek_rejects_extra_slots_missing_data_and_rollback() {
     assert!(matches!(missing.poll(), Ok(Step::Progress)));
     assert_eq!(missing.poll().err(), Some(ReadError::InvalidWal));
     fs::write(root.join("head"), first).unwrap();
+    assert_eq!(probing.needs_poll(), Err(ReadError::InconsistentHistory));
     assert_eq!(tail.poll().err(), Some(ReadError::InconsistentHistory));
     fs::write(root.join("head"), zero).unwrap();
     assert_eq!(tail.poll().err(), Some(ReadError::InconsistentHistory));

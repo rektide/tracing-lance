@@ -1,11 +1,23 @@
-use super::{Mode, Reader, ReaderOptions, Start, Step, Token};
-use std::{cell::RefCell, fs, os::unix::fs::PermissionsExt, path::PathBuf, rc::Rc, time::Duration};
+use super::{Mode, ReadError, Reader, ReaderOptions, Start, Step, Token};
+use std::{
+    cell::{Cell, RefCell},
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    rc::Rc,
+    time::Duration,
+};
 use tracing_lance::{Config, initialize, start};
 use tracing_subscriber::prelude::*;
 use uuid::Uuid;
 
 thread_local! {
     static BEFORE_REFRESH_GATE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static ARCHIVE_OBSERVES: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn archive_observed() {
+    ARCHIVE_OBSERVES.set(ARCHIVE_OBSERVES.get() + 1);
 }
 
 pub(super) fn before_refresh_gate() {
@@ -14,14 +26,18 @@ pub(super) fn before_refresh_gate() {
     }
 }
 
-#[test]
-fn refresh_observes_new_seal_without_extending_the_sampled_cut() {
+fn scratch() -> tempfile::TempDir {
     let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.test-agent/reader");
     fs::create_dir_all(&scratch).unwrap();
-    let scratch = tempfile::Builder::new()
+    tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(scratch.canonicalize().unwrap())
-        .unwrap();
+        .unwrap()
+}
+
+#[test]
+fn refresh_observes_new_seal_without_extending_the_sampled_cut() {
+    let scratch = scratch();
     let root = scratch.path().join("root");
     let id = Uuid::from_u128(44);
     initialize(&root, id).unwrap();
@@ -42,8 +58,21 @@ fn refresh_observes_new_seal_without_extending_the_sampled_cut() {
     };
     publish(1);
     let mut follow = Reader::open(&root, id, Start::Beginning, Mode::Follow).unwrap();
+    assert!(follow.needs_poll().unwrap());
     assert!(matches!(follow.poll().unwrap(), Step::Rows(rows) if rows.len() == 1 && rows[0].ordinal() == 1));
+    assert!(follow.needs_poll().unwrap());
     assert!(matches!(follow.poll().unwrap(), Step::AtTip(1)));
+    let gate = fs::File::open(root.join("read-gate")).unwrap();
+    gate.lock().unwrap();
+    let observations = ARCHIVE_OBSERVES.get();
+    for _ in 0..128 {
+        assert!(!follow.needs_poll().unwrap(), "idle probes do not take the gate");
+    }
+    assert_eq!(ARCHIVE_OBSERVES.get(), observations);
+    assert!(matches!(follow.poll().unwrap(), Step::Contended));
+    assert_eq!(ARCHIVE_OBSERVES.get(), observations + 1);
+    drop(gate);
+    assert!(follow.needs_poll().unwrap());
     // Flush through the real writer after the refresh samples H=1, but before
     // it takes the shared gate. The gate observes h=2 and validates only H=1.
     publish_before_gate(2);
@@ -51,6 +80,7 @@ fn refresh_observes_new_seal_without_extending_the_sampled_cut() {
     assert_eq!(follow.examined, 1);
     assert_eq!(follow.window.as_ref().unwrap().head.end, 1);
     assert_eq!(follow.seen_head.end, 2);
+    assert!(follow.needs_poll().unwrap());
     assert!(matches!(follow.poll().unwrap(), Step::Progress)); // Validate the new cut.
     assert!(matches!(follow.poll().unwrap(), Step::Rows(rows) if rows.len() == 1 && rows[0].ordinal() == 2));
     assert!(matches!(follow.poll().unwrap(), Step::AtTip(2)));
@@ -59,9 +89,11 @@ fn refresh_observes_new_seal_without_extending_the_sampled_cut() {
     publish_before_gate(3);
     let mut once = Reader::open(&root, id, Start::Beginning, Mode::Once).unwrap();
     assert_eq!(once.seen_head.end, 3);
+    assert!(once.needs_poll().unwrap());
     assert!(matches!(once.poll().unwrap(), Step::Rows(rows) if rows.len() == 1 && rows[0].ordinal() == 1));
     assert!(matches!(once.poll().unwrap(), Step::Rows(rows) if rows.len() == 1 && rows[0].ordinal() == 2));
     assert!(matches!(once.poll().unwrap(), Step::Done(2)));
+    assert!(once.needs_poll().unwrap());
 
     let opt_out = ReaderOptions::default().reobserve_newer_head(false);
     let mut follow = Reader::open_with_options(&root, id, Start::Beginning, Mode::Follow, opt_out).unwrap();
@@ -72,6 +104,9 @@ fn refresh_observes_new_seal_without_extending_the_sampled_cut() {
     assert!(matches!(follow.poll().unwrap(), Step::AtTip(3)));
     assert_eq!(follow.window.as_ref().unwrap().head.end, 3);
     assert_eq!(follow.seen_head.end, 4);
+    assert!(follow.needs_poll().unwrap(), "seen head cannot substitute for validated head");
+    assert_eq!(follow.examined, 3);
+    assert_eq!(follow.window.as_ref().unwrap().head.end, 3);
     assert!(matches!(follow.poll().unwrap(), Step::Progress));
     assert!(matches!(follow.poll().unwrap(), Step::Rows(rows) if rows.len() == 1 && rows[0].ordinal() == 4));
     assert!(matches!(follow.poll().unwrap(), Step::AtTip(4)));
@@ -81,4 +116,83 @@ fn refresh_observes_new_seal_without_extending_the_sampled_cut() {
     let mut once = Reader::open_with_options(&root, id, after_four, Mode::Once, opt_out).unwrap();
     assert_eq!(once.seen_head.end, 5);
     assert!(matches!(once.poll().unwrap(), Step::Done(4)));
+}
+
+#[test]
+fn idle_probe_checks_bindings_and_errors_stop_the_handle() {
+    for name in ["root", "read-gate", "events.lance", "identity", "head"] {
+        let scratch = scratch();
+        let root = scratch.path().join("root");
+        let id = Uuid::new_v4();
+        initialize(&root, id).unwrap();
+        let mut follow = Reader::open(&root, id, Start::Beginning, Mode::Follow).unwrap();
+        assert!(matches!(follow.poll().unwrap(), Step::AtTip(0)));
+        let path = if name == "root" { root.clone() } else { root.join(name) };
+        let saved = scratch.path().join("saved");
+        fs::rename(&path, &saved).unwrap(); // keep the old inode alive
+        match name {
+            "root" => initialize(&path, id).unwrap(), // even a replacement with the same UUID
+            "events.lance" => fs::create_dir(&path).unwrap(),
+            "read-gate" => {
+                fs::File::create_new(&path).unwrap();
+            }
+            "identity" | "head" => fs::write(&path, b"invalid").unwrap(),
+            _ => unreachable!(),
+        }
+        let error = if matches!(name, "identity" | "head") {
+            ReadError::InconsistentHistory
+        } else {
+            ReadError::RootBinding
+        };
+        assert_eq!(follow.needs_poll(), Err(error), "{name}");
+        match name {
+            "root" => fs::rename(&path, scratch.path().join("replacement")).unwrap(),
+            "events.lance" => fs::remove_dir(&path).unwrap(),
+            _ => fs::remove_file(&path).unwrap(),
+        }
+        fs::rename(&saved, &path).unwrap();
+        assert_eq!(follow.needs_poll(), Err(error));
+        assert_eq!(follow.poll().err(), Some(error));
+    }
+}
+
+#[test]
+fn runtime_refusal_does_not_poison_probe_or_poll() {
+    let scratch = scratch();
+    let root = scratch.path().join("root");
+    let id = Uuid::new_v4();
+    initialize(&root, id).unwrap();
+    let mut follow = Reader::open(&root, id, Start::Beginning, Mode::Follow).unwrap();
+    assert!(matches!(follow.poll().unwrap(), Step::AtTip(0)));
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    rt.block_on(async {
+        assert_eq!(follow.needs_poll(), Err(ReadError::InvalidRuntime));
+        assert_eq!(follow.poll().err(), Some(ReadError::InvalidRuntime));
+    });
+    assert!(!follow.needs_poll().unwrap());
+    assert!(matches!(follow.poll().unwrap(), Step::AtTip(0)));
+}
+
+#[test]
+fn probe_latches_work_without_installing_its_samples() {
+    let scratch = scratch();
+    let root = scratch.path().join("root");
+    let id = Uuid::new_v4();
+    initialize(&root, id).unwrap();
+    let mut follow = Reader::open(&root, id, Start::Beginning, Mode::Follow).unwrap();
+    assert!(matches!(follow.poll().unwrap(), Step::AtTip(0)));
+    let original = fs::read(root.join("head")).unwrap();
+    // Inject a well-formed hint with no seal behind it; it is not a new cut.
+    fs::write(root.join("head"), br#"{"tip":{"seq":1,"end":1},"phase":"Ready"}"#).unwrap();
+    assert!(follow.needs_poll().unwrap());
+    assert_eq!(follow.seen_head.end, 0);
+    assert_eq!(follow.examined, 0);
+    assert_eq!(follow.window.as_ref().unwrap().head.end, 0);
+    fs::write(root.join("head"), original).unwrap();
+    assert!(follow.needs_poll().unwrap(), "a later unchanged sample cannot clear demand");
+    assert!(matches!(follow.poll().unwrap(), Step::AtTip(0)));
+    assert!(!follow.needs_poll().unwrap());
+
+    fs::write(root.join("floor"), br#"{"point":{"seq":1,"end":1},"deleting":false}"#).unwrap();
+    assert_eq!(follow.needs_poll(), Err(ReadError::InconsistentHistory), "floor cannot lie beyond head");
 }

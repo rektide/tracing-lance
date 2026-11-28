@@ -65,6 +65,8 @@ impl Archive {
     }
 
     pub fn observe(&self, floor: Point, opening: bool, check_predecessors: bool) -> Result<View> {
+        #[cfg(test)]
+        crate::tests::archive_observed();
         self.recheck()?;
         self.run(async {
             let visible = Dataset::open(self.path.to_str().ok_or(ReadError::InvalidRoot)?)

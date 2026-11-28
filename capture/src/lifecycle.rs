@@ -79,6 +79,8 @@ impl Root {
             }
             h.phase = Phase::Preparing;
             write(self.path(), "head", h)?;
+            #[cfg(test)]
+            crate::qualification::cut(self.path(), "preparing");
         }
         if h.phase == Phase::Preparing {
             // Ready was never published: no append was permitted in this exact
@@ -91,6 +93,8 @@ impl Root {
             wal::initialize(&dir.join("data"), self.feed(seq)?)?;
             h.phase = Phase::Ready;
             write(self.path(), "head", h)?;
+            #[cfg(test)]
+            crate::qualification::cut(self.path(), "ready");
         }
         Ok(())
     }
@@ -107,6 +111,8 @@ impl Root {
             sealed_us: now_us()?,
         };
         write(&self.segment_dir(seq), "seal", &s)?;
+        #[cfg(test)]
+        crate::qualification::cut(self.path(), "seal");
         h.tip = s.point();
         h.phase = Phase::Idle;
         write(self.path(), "head", h)

@@ -147,7 +147,7 @@ pub enum Step {
 }
 
 /// One ordinal cursor over verified cold and sealed hot capture history.
-/// Open, poll and drop on a blocking thread outside a Tokio runtime.
+/// Open, poll, probe and drop on a blocking thread outside a Tokio runtime.
 pub struct Reader {
     root: Root,
     archive: Archive,
@@ -163,6 +163,7 @@ pub struct Reader {
     seeking: Option<u64>,
     once: Option<u64>,
     failed: Option<ReadError>,
+    can_probe_idle: bool,
 }
 
 struct Window {
@@ -226,6 +227,7 @@ impl Reader {
             seeking,
             once: None,
             failed: None,
+            can_probe_idle: false,
         };
         if !this.refresh(true)? {
             return Err(ReadError::SourceBusy);
@@ -333,6 +335,51 @@ impl Reader {
         Ok(())
     }
 
+    /// Advise a Follow waiter whether to call [`Self::poll`] now. Only after
+    /// a full [`Step::AtTip`] can this return `false`: the sampled retirement
+    /// floor and sealed tip points still match the validated window. This is
+    /// not an idle step or a check of the archive's contents, and publication
+    /// may race the sample. Keep an independent deadline for full polls.
+    ///
+    /// `true` stays latched until `poll` is called. The probe does not advance
+    /// the cursor or validate a new window. A source error stops this handle.
+    pub fn needs_poll(&mut self) -> Result<bool> {
+        outside_runtime()?;
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        if !self.can_probe_idle {
+            return Ok(true);
+        }
+        match self.probe_idle() {
+            Ok(false) => Ok(false),
+            Ok(true) => {
+                self.can_probe_idle = false;
+                Ok(true)
+            }
+            Err(error) => {
+                self.failed = Some(error);
+                Err(error)
+            }
+        }
+    }
+
+    fn probe_idle(&self) -> Result<bool> {
+        let Some(window) = &self.window else {
+            return Ok(true);
+        };
+        self.root.recheck()?;
+        self.archive.recheck()?;
+        let floor = self.root.floor()?.point;
+        let head = self.root.head()?.tip;
+        floor.through(head)?;
+        self.seen_floor.through(floor)?;
+        self.seen_head.through(head)?;
+        // Gate observations can be newer than the cut actually validated.
+        // Neither those observations nor these samples authorize a read.
+        Ok(floor != window.view.floor || head != window.head || self.seen_floor != window.view.floor || self.seen_head != window.head)
+    }
+
     /// Do bounded read work, without deliberate waits or downstream callbacks.
     /// An error stops this handle; previously returned pages remain valid.
     /// OS and dataset metadata/I/O costs are not bounded by the page size.
@@ -341,7 +388,9 @@ impl Reader {
         if let Some(error) = self.failed {
             return Err(error);
         }
+        self.can_probe_idle = false;
         let step = self.poll_inner();
+        self.can_probe_idle = self.once.is_none() && matches!(step, Ok(Step::AtTip(_)));
         if let Err(error) = step {
             self.failed = Some(error);
         }
