@@ -1,0 +1,2 @@
+# Match the source workspace's stable formatting outside ~/src as well.
+max_width = 160
