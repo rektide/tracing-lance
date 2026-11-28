@@ -1,5 +1,5 @@
 [workspace]
-members = ["storage/memwal"]
+members = ["capture", "storage/memwal"]
 resolver = "3"
 
 [workspace.package]

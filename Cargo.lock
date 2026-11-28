@@ -4760,6 +4760,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracing-lance"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "lance",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-lance-memwal",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "tracing-lance-memwal"
 version = "0.1.0"
 dependencies = [
