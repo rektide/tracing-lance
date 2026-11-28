@@ -52,6 +52,8 @@ impl Waiter {
             choice,
             full_interval: match choice {
                 WaitMode::Probe if !strict => PROBE_VALIDATION_INTERVAL,
+                // Keep the poll cadence for strict predecessor checks: a
+                // receipt can change without a register hint.
                 _ => POLL_INTERVAL,
             },
             busy: 0,

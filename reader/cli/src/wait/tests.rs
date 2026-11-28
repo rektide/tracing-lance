@@ -1,9 +1,12 @@
 use super::*;
-use crate::{Tail, run};
+use crate::{Command, CommandLine, Tail, run};
+use clap::Parser;
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::PathBuf,
+    thread,
 };
 use tracing_lance::{Config, initialize, start};
 use tracing_subscriber::prelude::*;
@@ -186,5 +189,92 @@ fn run_checks_unhinted_damage_at_the_policy_deadline() {
         let frame: serde_json::Value = serde_json::from_slice(&frames).unwrap();
         assert_eq!(frame["ordinal"], 1);
         assert_eq!(frame["generation"], id.to_string());
+    }
+}
+
+#[test]
+fn strict_probe_flag_checks_archive_predecessor_at_watchdog() {
+    let (dir, root, id, mut cfg) = source();
+    cfg.table_write_bytes = Some(1);
+    let archive = root.join("events.lance");
+    let versions = || {
+        fs::read_dir(archive.join("_versions"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<BTreeSet<_>>()
+    };
+    let genesis = versions();
+    let (layer, control) = start(&root, id, cfg).unwrap();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
+    let commit = |ordinal| {
+        tracing::dispatcher::with_default(&dispatch, || tracing::info!(target: "demo", ordinal));
+        assert_eq!(control.flush().unwrap(), ordinal);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while control.progress().table_ordinal < ordinal {
+            assert!(Instant::now() < deadline, "archive did not reach the requested ordinal");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    commit(1);
+    let first = versions();
+    commit(2);
+    assert_eq!(control.shutdown().unwrap().retired_segment, 0);
+
+    // Drop just the predecessor's manifest, not the current or floor version.
+    // Discover its path from the real first append rather than encoding Lance's
+    // version naming or duplicating capture's malformed-transaction fixture.
+    let added: Vec<_> = first.difference(&genesis).collect();
+    let [predecessor] = added.as_slice() else {
+        panic!("expected one added version")
+    };
+    let saved = dir.path().join("saved-version");
+    let head = fs::read(root.join("head")).unwrap();
+    let floor = fs::read(root.join("floor")).unwrap();
+    let archive_id = || {
+        let m = fs::symlink_metadata(&archive).unwrap();
+        (m.dev(), m.ino())
+    };
+    let original_archive_id = archive_id();
+    let gate = root.join("read-gate");
+    let saved_gate = dir.path().join("saved-gate");
+    let resume = format!("tl1:{id}:2");
+    let generation = id.to_string();
+    for (strict, stop_ms, error) in [(true, 250, "invalid_archive"), (false, 2050, "root_binding")] {
+        let args = [
+            "tracing-lance",
+            "tail",
+            "--root",
+            root.to_str().unwrap(),
+            "--generation",
+            &generation,
+            "--after",
+            &resume,
+            "--wait=probe",
+        ];
+        let flags = strict.then_some("--check-archive-predecessors");
+        let Command::Tail(tail) = CommandLine::try_parse_from(args.into_iter().chain(flags)).unwrap().command;
+        let mut timer = Clock::new(|elapsed: Duration, delay| {
+            if elapsed.is_zero() {
+                // The first sleep follows a successful AtTip on the intact archive.
+                fs::rename(predecessor, &saved).unwrap();
+                assert_eq!(fs::read(root.join("head")).unwrap(), head);
+                assert_eq!(fs::read(root.join("floor")).unwrap(), floor);
+                assert_eq!(archive_id(), original_archive_id);
+            } else if elapsed == Duration::from_secs(2) && !strict {
+                // The ordinary full refresh accepted the same archive. Stop
+                // the follow loop by removing the gate before its next probe.
+                fs::rename(&gate, &saved_gate).unwrap();
+            }
+            delay
+        });
+        let mut frames = Vec::new();
+        assert_eq!(run(tail, &mut frames, &mut timer), Err(error.into()));
+        assert!(frames.is_empty());
+        assert_eq!(timer.elapsed, Duration::from_millis(stop_ms));
+        assert_eq!(timer.sleeps, vec![Duration::from_millis(50); (stop_ms / 50) as usize]);
+        fs::rename(&saved, predecessor).unwrap();
+        if !strict {
+            fs::rename(&saved_gate, &gate).unwrap();
+        }
     }
 }

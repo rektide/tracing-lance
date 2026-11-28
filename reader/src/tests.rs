@@ -5,9 +5,11 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     rc::Rc,
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 use tracing_lance::{Config, initialize, start};
+use tracing_lance_history::Point;
 use tracing_subscriber::prelude::*;
 use uuid::Uuid;
 
@@ -35,17 +37,22 @@ fn scratch() -> tempfile::TempDir {
         .unwrap()
 }
 
+fn hot_config() -> Config {
+    let mut config = Config::new("demo");
+    config.wal_flush_interval = Duration::from_secs(3600);
+    config.table_write_interval = config.wal_flush_interval;
+    config.cleanup_interval = config.wal_flush_interval;
+    config.table_write_bytes = None;
+    config
+}
+
 #[test]
 fn refresh_observes_new_seal_without_extending_the_sampled_cut() {
     let scratch = scratch();
     let root = scratch.path().join("root");
     let id = Uuid::from_u128(44);
     initialize(&root, id).unwrap();
-    let mut config = Config::new("demo");
-    config.table_write_interval = Duration::from_secs(3600);
-    config.cleanup_interval = config.table_write_interval;
-    config.table_write_bytes = None;
-    let (layer, control) = start(&root, id, config).unwrap();
+    let (layer, control) = start(&root, id, hot_config()).unwrap();
     let control = Rc::new(control);
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
     let publish = move |ordinal| {
@@ -82,6 +89,11 @@ fn refresh_observes_new_seal_without_extending_the_sampled_cut() {
     assert_eq!(follow.seen_head.end, 2);
     assert!(follow.needs_poll().unwrap());
     assert!(matches!(follow.poll().unwrap(), Step::Progress)); // Validate the new cut.
+    let window = follow.window.as_ref().unwrap();
+    assert_eq!(window.head.end, 2);
+    assert_eq!(window.head, follow.seen_head);
+    assert_eq!(window.view.floor, follow.seen_floor);
+    assert!(follow.needs_poll().unwrap(), "even a fresh window is not idle after Progress");
     assert!(matches!(follow.poll().unwrap(), Step::Rows(rows) if rows.len() == 1 && rows[0].ordinal() == 2));
     assert!(matches!(follow.poll().unwrap(), Step::AtTip(2)));
 
@@ -116,6 +128,67 @@ fn refresh_observes_new_seal_without_extending_the_sampled_cut() {
     let mut once = Reader::open_with_options(&root, id, after_four, Mode::Once, opt_out).unwrap();
     assert_eq!(once.seen_head.end, 5);
     assert!(matches!(once.poll().unwrap(), Step::Done(4)));
+}
+
+#[test]
+fn idle_probe_distinguishes_floor_seen_under_gate_from_validated_floor() {
+    fn wait_until(mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !ready() {
+            assert!(Instant::now() < deadline, "capture maintenance did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let scratch = scratch();
+    let root = scratch.path().join("root");
+    let id = Uuid::new_v4();
+    initialize(&root, id).unwrap();
+    let append = |config, ordinal| {
+        let (layer, control) = start(&root, id, config).unwrap();
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || tracing::info!(target: "demo", ordinal));
+        assert_eq!(control.flush().unwrap(), ordinal);
+        control
+    };
+    let mut archive_first = hot_config();
+    archive_first.table_write_bytes = Some(1);
+    let control = append(archive_first, 1);
+    wait_until(|| control.progress().table_ordinal == 1);
+    assert_eq!(control.shutdown().unwrap().retired_segment, 0);
+    assert_eq!(append(hot_config(), 2).shutdown().unwrap().table_ordinal, 1);
+
+    let tip = Point { seq: 2, end: 2 };
+    let retired = Point { seq: 1, end: 1 };
+    let mut follow = Reader::open(&root, id, Start::After(Token::new(id, tip.end).unwrap()), Mode::Follow).unwrap();
+    assert!(matches!(follow.poll().unwrap(), Step::AtTip(2)));
+    assert!(!follow.needs_poll().unwrap());
+    assert!(
+        BEFORE_REFRESH_GATE
+            .replace(Some(Box::new(move || {
+                // Retire the archived predecessor after F → L → H, before the gate.
+                // The sampled endpoint is still retained, so refresh can return AtTip.
+                let mut cleanup = hot_config();
+                cleanup.wal_retention = Duration::ZERO;
+                cleanup.cleanup_interval = Duration::from_millis(10);
+                let (_layer, control) = start(&root, id, cleanup).unwrap();
+                wait_until(|| control.progress().retired_segment == 1);
+                assert_eq!(control.shutdown().unwrap().retired_segment, 1);
+            })))
+            .is_none()
+    );
+
+    assert!(matches!(follow.poll().unwrap(), Step::AtTip(2)));
+    let window = follow.window.as_ref().unwrap();
+    assert_eq!(window.view.floor, Point::ZERO);
+    assert_eq!(window.head, tip);
+    assert_eq!(follow.seen_floor, retired);
+    assert_eq!(follow.seen_head, tip);
+    assert_eq!(follow.root.floor().unwrap().point, follow.seen_floor);
+    assert_eq!(follow.root.head().unwrap().tip, follow.seen_head);
+    assert!(follow.needs_poll().unwrap(), "seen floor cannot substitute for validated floor");
+    assert!(matches!(follow.poll().unwrap(), Step::AtTip(2)));
+    assert_eq!(follow.window.as_ref().unwrap().view.floor, retired);
+    assert!(!follow.needs_poll().unwrap());
 }
 
 #[test]
