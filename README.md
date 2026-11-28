@@ -7,6 +7,7 @@ status: local-process-kill-qualified
 generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
 sources:
   - { resource: 'opencode://ses_ddef207cfffe8OAl0jZktELvGq', title: Port MemWAL and implement the tracing layer, independent schedules and recovery tests }
+  - { resource: 'opencode://ses_de8eae350ffelJDroAHGGr9FHe', title: Set the five-minute table cadence and document the early WAL-backlog trigger }
   - { resource: /capture/README.md, title: Capture contract and end-to-end qualification }
   - { resource: /storage/memwal/README.md, title: Port receipt, storage contract and reproduction }
 ---
@@ -24,7 +25,8 @@ use tracing_subscriber::prelude::*;
 // Keep the same canonical root and independently configured UUID for restart.
 let mut cfg = Config::new("my_app");
 cfg.wal_flush_interval = Duration::from_millis(100);
-cfg.table_write_interval = Duration::from_secs(10);
+cfg.table_write_interval = Duration::from_secs(300);
+cfg.table_write_bytes = Some(64 * 1024 * 1024);
 cfg.cleanup_interval = Duration::from_secs(60);
 cfg.wal_retention = Duration::from_secs(3600);
 let (layer, control) = start(&root, generation, cfg)?;
@@ -36,6 +38,8 @@ let progress = control.shutdown()?; // A table backlog stays recoverable on disk
 ```
 
 Use an explicit string field (`message = "..."`) for stored message text. The layer doesn't invoke user `Debug`/`Display` formatters: `?value`, `%value` and `format_args!` messages store an omission marker. A tracing call is not a durability receipt; inspect `dropped`, use `flush()` for a WAL barrier, and check `table_ordinal` for materialization.
+
+By default, a table write pass starts after five minutes or at 64 MiB of sealed, not-yet-materialized WAL payload, whichever comes first. The timer restarts when the pass finishes. Set `table_write_bytes = None` to use only the timer. This threshold does not cap WAL storage. Each segment append adds data files and a manifest version without rewriting existing table data; changing the cadence does not combine those appends.
 
 **Try it:** from this checkout on Linux, the [timed example](capture/examples/timed.rs) emits a span and event, reads the WAL, queries the table, then waits for retirement without emitting again:
 

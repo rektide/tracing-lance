@@ -7,6 +7,7 @@ status: local-process-kill-qualified
 generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
 sources:
   - { resource: 'opencode://ses_ddef207cfffe8OAl0jZktELvGq', title: Continuing the storage port to implement tracing capture, materialization, independent cleanup and recovery qualification }
+  - { resource: 'opencode://ses_de8eae350ffelJDroAHGGr9FHe', title: Integrate the table byte trigger, timer reset and retry behavior into the operator contract }
   - { resource: /storage/memwal/README.md, title: Underlying single-shard publication and writer exclusion }
   - { resource: /capture/src/qualification.rs, title: Synthetic tracing, table, lost-reply and exec process-cut oracles }
   - { resource: 'https://github.com/lance-format/lance/blob/c7dc014f1e722ad7dcc9a731991e4f33bb8852bb/rust/lance/src/dataset.rs', title: Pinned Lance write, transaction readback, version checkout and take APIs }
@@ -37,13 +38,14 @@ Admission caps are 16 declared fields, 128 bytes per field name, 1,024 per strin
 | `queue_capacity` | 256 | Bounded slots (1–4,096). |
 | `batch_rows` | 64 | Flush at this many rows (1–64); max 4 MiB per batch. |
 | `wal_flush_interval` | 100 ms | Non-sliding deadline from the first dequeued row of a pending batch. A count trigger or explicit FIFO `flush()` can seal it earlier. |
-| `table_write_interval` | 30 s | Snapshot the current sealed tip and materialize up through it. One append per segment; no timer tick by itself creates an empty version. |
+| `table_write_interval` | 5 min | Start a pass through the current sealed tip on a monotonic timer. The interval restarts when the pass finishes. No empty version is created. |
+| `table_write_bytes` | `Some(64 * 1024 * 1024)` | Start an early table pass once sealed, not-yet-verified WAL rows reach this many serialized trace-row bytes. Excludes IPC overhead and retained, already-materialized WAL. `None` disables the size trigger; zero is invalid. |
 | `cleanup_interval` | 60 s | Check the oldest retained segment for reclamation, even if nothing new was written. |
 | `wal_retention` | 1 h | Minimum elapsed wall time since **seal**, independent of event timestamps. Zero permits immediate retirement **only after** verified materialization. Supply retention policy again on restart. |
 
-WAL intake runs on its own thread. Archive and cleanup share one maintenance owner and interleave at segment boundaries using independent monotonic deadlines; slow I/O can delay either, so these intervals aren't latency guarantees. A backlog creates small fragments/versions (one per batch); this initial local implementation favors simple verifiable commits over table write efficiency. Table history and data accumulate. No hard total byte cap, indexing or compaction.
+WAL intake runs on its own thread. Archive and cleanup share one maintenance owner and interleave at segment boundaries using independent monotonic deadlines; slow I/O can delay either, so these intervals aren't latency guarantees. Restart reconstructs pending bytes from the verified WAL suffix, so an early pass can start without another event. Each segment append adds data files and a manifest version; it does not rewrite existing data. Changing the cadence does not reduce the file count because a pass still appends each segment separately. Table history and data accumulate. No hard total byte cap, indexing or compaction.
 
-`Control::progress()` reports per-run admissions/drops and cumulative durable ordinals. `unmaterialized_rows()` measures verified WAL minus verified table progress, not queue length. A live table error increments `maintenance_errors`, emits a status diagnostic, leaves unverified WAL in place and retries by inspection on a later tick. WAL failure stops intake; `flush()`/`shutdown()` report failure. Exclude the old owner and reopen to determine what actually landed; do not replay tracing calls blindly. A successful `flush()` covers *enqueued* rows before its FIFO barrier. `shutdown()` stops admission, drains and seals the remaining queue and joins workers, without requiring a table write. A closed layer can only drop new rows. Crashing before shutdown carries no such guarantee.
+`Control::progress()` reports per-run admissions/drops and cumulative durable ordinals. `unmaterialized_rows()` measures verified WAL minus verified table progress, not queue length; `unmaterialized_bytes` is the byte counter used for the early trigger. A live table error increments `maintenance_errors`, leaves the unverified WAL in place and waits a full table interval before retrying. The retry checks for a committed receipt instead of assuming the prior append failed. WAL failure stops intake; `flush()`/`shutdown()` report failure. Exclude the old owner and reopen to determine what actually landed; do not replay tracing calls blindly. A successful `flush()` covers *enqueued* rows before its FIFO barrier. `shutdown()` stops admission, drains and seals the remaining queue and joins workers, without requiring a table write. A closed layer can only drop new rows. Crashing before shutdown carries no such guarantee.
 
 ### What authorizes deletion
 
@@ -65,6 +67,8 @@ On Btrfs, Linux 7.1.0-debplus.1, Rust 1.99.0, Lance 14.0.3 and Nextest 0.9.122: 
 - Three separately exec'd producers were parked and SIGKILL'd after real WAL publication before seal, after table commit before verification, and after retirement intent before unlink. Rival ownership failed while parked. Each replacement recovered exactly `first, second, third` at ordinals 1–3 in table version 3; the last case completed physical deletion. The [storage receipt](../storage/memwal/README.md) covers lower-level pre/post conditional PUT tests.
 
 The timed example used a 25 ms WAL interval, 1 s table interval, 100 ms cleanup interval and 2 s retention. With no explicit flush and no second burst it reported three hot rows, one matching event in the real table query, then one retired segment and zero drops or maintenance errors. This is process-kill evidence on the tested filesystem, **not** power-cut, hostile filesystem, multi-writer, or throughput qualification.
+
+The cadence change at `2c77be5d` passed fmt, all-target Clippy, and **11** active Nextest tests. The added tests cover size-triggering with no new input after reopen, exclusion of retained archived bytes, reset after an early pass, and retry backoff after a lost table-write reply.
 
 ```sh
 umask 077
