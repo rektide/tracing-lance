@@ -7,6 +7,7 @@ status: local-process-kill-qualified
 generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
 sources:
   - { resource: 'opencode://ses_ddef207cfffe8OAl0jZktELvGq', title: Port the local writer and tailer, qualify the standalone crate and use it for sealed tracing batches }
+  - { resource: 'opencode://ses_dde5b54a0ffefdBmEOPyMVesmK', title: Add check-only single-entry scan for sealed trace history without changing framing }
   - { resource: 'https://github.com/rektide/journallogue/tree/6923abad8f309eaeb40d50ebfeceb22b4d7f7913/storage/memwal', title: Stage 1 source, Rust process harness and receipt }
   - { resource: 'https://github.com/rektide/journallogue/blob/3809ab395e48a0c351961a7eda560c93d1a14c5f/ingest/cli/README.md', title: Stage 2 command and native restart evidence, outside this port }
   - { resource: 'https://github.com/rektide/journallogue/blob/0171fd9f39d4efa7cef5951f1fddccaa05e4c6c2/design/ingest/wal-protocol0.gpt62s.md', title: WAL-first protocol and proposed lifecycle }
@@ -43,6 +44,8 @@ fn round_trip(new_root: &Path, feed: Feed) -> Result<(), Error> {
 `Writer::open` takes an exclusive nonblocking `flock` on the root directory inode **before** scanning and claiming a Lance appender epoch. Epochs aren't lock substitutes. Keep the owner alive until all storage work stops; never fork with a live writer. `Reader::verify` and `scan` don't claim an epoch. A scan enumerates final filenames (bit-reversed positions, not lexical order), verifies the observed prefix from genesis and borrows one decoded entry at a time. Only a successful scan establishes its final head; this is neither a subscription nor an atomic snapshot of an advancing writer.
 
 **Unknown outcome:** `unresolved_write` disables both `head` and `append` on that writer. Drop it on its owner thread or establish the old process has exited. Replacement open verifies the prefix and fsyncs the WAL directory before allowing more writes. While holding the replacement writer lock, compare the expected predecessor, batch boundaries and bytes to `Reader::scan`. If the attempted batch landed, skip it; if proved absent, append only what is missing. If expectations conflict or you lack independent knowledge of the intended input, stop. A position alone does not identify a retry, and nothing here recovers an event the caller never submitted.
+
+`Reader::scan_single` is for callers that already know a shard is sealed and immutable. It refuses any observed final tip other than one **before decoding**; it is not a different envelope or a general subscription. The [history reader](../../reader/README.md) uses it to keep a hot copy to one entry while excluding retirement. Checking final names still requires directory enumeration.
 
 ## What crossed the boundary
 

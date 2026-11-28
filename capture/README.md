@@ -8,6 +8,7 @@ generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
 sources:
   - { resource: 'opencode://ses_ddef207cfffe8OAl0jZktELvGq', title: Continuing the storage port to implement tracing capture, materialization, independent cleanup and recovery qualification }
   - { resource: 'opencode://ses_de8eae350ffelJDroAHGGr9FHe', title: Integrate the table byte trigger, timer reset and retry behavior into the operator contract }
+  - { resource: 'opencode://ses_dde5b54a0ffefdBmEOPyMVesmK', title: Separate shared history from capture and qualify the new reader alongside existing recovery cuts }
   - { resource: /storage/memwal/README.md, title: Underlying single-shard publication and writer exclusion }
   - { resource: /capture/src/qualification.rs, title: Synthetic tracing, table, lost-reply and exec process-cut oracles }
   - { resource: 'https://github.com/lance-format/lance/blob/c7dc014f1e722ad7dcc9a731991e4f33bb8852bb/rust/lance/src/dataset.rs', title: Pinned Lance write, transaction readback, version checkout and take APIs }
@@ -15,7 +16,7 @@ sources:
 
 # From a tracing callback to a queryable row
 
-Create a new root with `initialize(path, generation)` once. For every run, `start` returns a layer and a blocking `Control`. Attach one capture layer per `Registry` and supply the subscriber wherever the application emits; `with_default` is thread-scoped. Initialization, startup, hot reads, flush and shutdown belong on a blocking thread outside a Tokio runtime. See the [setup](../README.md) and [runnable example](examples/timed.rs).
+Create a new root with `tracing_lance::initialize(path, generation)` once. Use `uuid::Uuid` for the generation. For every run, `start` returns a layer and a blocking `Control`. Attach one capture layer per `Registry` and supply the subscriber wherever the application emits; `with_default` is thread-scoped. Initialization, startup, hot reads, flush and shutdown belong on a blocking thread outside a Tokio runtime. See the [setup](../README.md) and [runnable example](examples/timed.rs).
 
 ### What gets captured
 
@@ -27,7 +28,7 @@ Create a new root with `initialize(path, generation)` once. For every run, `star
 | `on_new_span` | `span_open` with initial attributes. `capture_id` (fresh UUID per start) and monotonic `span_id` identify this span; no pointer or registry slot persists. |
 | `on_close` | `span_close` when the subscriber closes the span, not each time a guard exits it. No fabricated close on death. Field updates, enter/exit timing, follows-from edges and distributed trace IDs aren't captured. Dropped rows can leave unmatched spans. |
 
-The table has `generation`, `segment`, `ordinal`, `capture_id`, `captured_us`, `kind`, `level`, `target`, `name`, nullable `span_id`/`parent_id` and `fields_json`. Ordinals are one-based queue delivery order, not wall-clock order. Fields are an ordered JSON list of `[name,value]` pairs. Strings, integers, booleans and finite floats have native JSON values; bytes, 128-bit integers and non-finite floats use tagged values. Values delivered only through the opaque `Debug` visitor (including `format_args!` messages) use `{"omitted":"debug"}`: formatting arbitrary application objects wouldn't respect a callback work bound. Use `tracing::info!(target: "my_app", message = text.as_str(), job = 7_u64)` for message fidelity.
+The table has `generation`, `segment`, `ordinal`, `captured_us`, `capture_id`, `kind`, `level`, `target`, `name`, nullable `span_id`/`parent_id` and `fields_json`. Ordinals are one-based queue delivery order, not wall-clock order. Fields are an ordered JSON list of `[name,value]` pairs. Strings, integers, booleans and finite floats have native JSON values; bytes, 128-bit integers and non-finite floats use tagged values. Values delivered only through the opaque `Debug` visitor (including `format_args!` messages) use `{"omitted":"debug"}`: formatting arbitrary application objects wouldn't respect a callback work bound. Use `tracing::info!(target: "my_app", message = text.as_str(), job = 7_u64)` for message fidelity.
 
 Admission caps are 16 declared fields, 128 bytes per field name, 1,024 per string, 256 per byte value, 512 for the callsite name, 256 for the target, and 64 KiB per encoded row. An oversized selected row, full queue, contended submission or stopped receiver increments `dropped`; nonselected targets aren't counted. `enqueued` means a row entered the in-memory queue. Callbacks don't wait for capacity, write files, render `Debug`, or receive a success reply. Process death can lose queued/unflushed rows.
 
@@ -55,7 +56,7 @@ The [lifecycle](src/lifecycle.rs) uses one root `flock`, held until both workers
 2. **Materialize.** `events.lance` version 1 is empty genesis. Segment `k` maps to a single append version `k+1`. The [table writer](src/archive.rs) commits typed rows **and** its seal as the Lance transaction property `tracing-lance/seal/1`. It checks operation, read-version predecessor, generation, row count and receipt. After an uncertain return it reopens the table, reads the manifest and verifies the committed range before deciding whether anything is missing. A second data checkpoint written after the fact is unnecessary.
 3. **Verify, then retire.** Before deleting the oldest eligible segment, open the committed version and latest table, compare *every* typed column/value in its ordinal range against the WAL, and sync the referenced local data, transaction and manifest files and their containing directories. Under an exclusive reader gate, publish a durable retirement floor and deletion intent. A racing shared hot read defers retirement until a future pass. After the floor advances, remove only that exact sealed segment directory, fsync its parent, and clear the intent. Restart checks archive coverage before finishing an interrupted deletion. Missing/conflicting data or unknown table operations fail closed.
 
-`read_hot(path, generation, after_segment)` returns at most one complete owned batch, `None` at the observed sealed tip, or `Error::Gap(floor)` when the requested suffix has begun retiring. Look up retired ordinals by `generation` and `ordinal` in `events.lance`. The API never silently skips ahead. The shared gate protects copying, not how long a caller takes to use the copy.
+For consumers use [`tracing-lance-reader` or `tracing-lance tail`](../reader/README.md), which read both retired and retained rows and resume from a global ordinal. The workspace's low-level `tracing_lance_history::read_hot(path, generation, after_segment)` (used in the timed example) returns at most one complete owned batch, `None` at the observed sealed tip, or `tracing_lance_history::Error::Gap(floor)` when the requested suffix has begun retiring. The shared gate protects copying, not how long a caller takes to use the copy. The split does not change capture's disk format or materialization cadence.
 
 ### Qualification here
 
