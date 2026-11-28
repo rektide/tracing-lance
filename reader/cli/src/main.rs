@@ -10,10 +10,11 @@ use std::{
     thread,
     time::Duration,
 };
-use tracing_lance_reader::{Mode, ReadError, Reader, Record, Start, Step, Token, TraceRow};
+use tracing_lance_reader::{Mode, ReadError, Reader, ReaderOptions, Record, Start, Step, Token, TraceRow};
 use uuid::Uuid;
 
-const USAGE: &str = "usage: tracing-lance tail --root ABSOLUTE_PATH --generation UUID [--since UTC_TIMESTAMP | --after TOKEN] [--once]\n";
+const USAGE: &str =
+    "usage: tracing-lance tail --root ABSOLUTE_PATH --generation UUID [--since UTC_TIMESTAMP | --after TOKEN] [--once] [--check-archive-predecessors]\n";
 const WAIT: Duration = Duration::from_millis(250);
 const FINITE_ATTEMPTS: u8 = 8;
 
@@ -51,6 +52,15 @@ struct Tail {
     /// Stop at the sealed tip validated on open.
     #[arg(long)]
     once: bool,
+    /// Check prior Lance receipts for the latest and floor commits on open and refresh (off by default; not an audit).
+    #[arg(long)]
+    check_archive_predecessors: bool,
+}
+
+impl Tail {
+    fn reader_options(&self) -> ReaderOptions {
+        ReaderOptions::default().check_archive_predecessors(self.check_archive_predecessors)
+    }
 }
 
 fn since_us(input: &str) -> Option<u64> {
@@ -130,9 +140,10 @@ fn wait(mode: Mode, count: &mut u8) -> Result<(), ReadError> {
 fn run(tail: Tail, mut out: impl Write) -> Result<(), String> {
     let mode = if tail.once { Mode::Once } else { Mode::Follow };
     let start = tail.after.map(Start::After).or(tail.since.map(Start::SinceUs)).unwrap_or(Start::Beginning);
+    let options = tail.reader_options();
     let mut contended = 0;
     let mut reader = loop {
-        match Reader::open(&tail.root, tail.generation, start, mode) {
+        match Reader::open_with_options(&tail.root, tail.generation, start, mode, options) {
             Ok(reader) => break reader,
             Err(ReadError::SourceBusy) => wait(mode, &mut contended).map_err(|e| e.to_string())?,
             Err(e) => return Err(e.to_string()),
@@ -189,6 +200,30 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_predecessor_option_is_discoverable_and_passed_to_reader() {
+        let args = [
+            "tracing-lance",
+            "tail",
+            "--root",
+            "/synthetic",
+            "--generation",
+            "00000000-0000-0000-0000-000000000001",
+        ];
+        let options = |flags: &[&str]| {
+            let Command::Tail(tail) = CommandLine::try_parse_from(args.into_iter().chain(flags.iter().copied())).unwrap().command;
+            tail.reader_options()
+        };
+        assert_eq!(options(&[]), ReaderOptions::default());
+        assert_eq!(
+            options(&["--check-archive-predecessors"]),
+            ReaderOptions::default().check_archive_predecessors(true)
+        );
+        let help = CommandLine::try_parse_from(["tracing-lance", "tail", "--help"]).err().unwrap().to_string();
+        assert!(help.contains("--check-archive-predecessors"));
+        assert!(help.contains("off by default; not an audit"));
+    }
 
     #[test]
     fn captured_time_is_exact_utc() {

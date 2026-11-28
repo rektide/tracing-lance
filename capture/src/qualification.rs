@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tracing_lance_history::{Error as HistoryError, Point, encode_row, read_hot};
-use tracing_lance_reader::{Mode, ReadError, Reader, Record, Start, Step, Token, TraceRow};
+use tracing_lance_reader::{Mode, ReadError, Reader, ReaderOptions, Record, Start, Step, Token, TraceRow};
 use tracing_subscriber::prelude::*;
 
 const TEN: Duration = Duration::from_millis(10);
@@ -316,6 +316,91 @@ fn append_synthetic(root: &lifecycle::Root, times: &[u64]) -> Point {
     root.append(&mut head, &times.iter().map(|&us| encode_row(&synthetic(us)).unwrap()).collect::<Vec<_>>())
         .unwrap();
     head.tip
+}
+
+#[test]
+fn reader_option_checks_observed_archive_predecessors_not_all_history() {
+    use arrow_array::RecordBatchIterator;
+    use lance::dataset::{Dataset, WriteParams};
+    use std::collections::HashMap;
+    use tracing_lance_history::{
+        Floor, Seal,
+        archive::{RECEIPT_KEY, TABLE_NAME, batch},
+    };
+
+    let d = scratch();
+    let root = d.path().join("root");
+    let id = Uuid::new_v4();
+    initialize(&root, id).unwrap();
+    let storage = lifecycle::Root::open(&root, id).unwrap();
+    let _owner = storage.owner().unwrap();
+    let table = archive::Table::new(&root, id).unwrap();
+    let after = |ordinal| Start::After(Token::new(id, ordinal).unwrap());
+    let check = ReaderOptions::default().check_archive_predecessors(true);
+    let strict = |ordinal, mode| Reader::open_with_options(&root, id, after(ordinal), mode, check);
+    assert!(matches!(strict(0, Mode::Once).unwrap().poll(), Ok(Step::Done(0))));
+
+    let first = storage.seal(append_synthetic(&storage, &[9, 9]).seq).unwrap();
+    table.append(&storage, first).unwrap();
+    assert!(storage.retire(first).unwrap());
+    let second = storage.seal(append_synthetic(&storage, &[11, 11]).seq).unwrap();
+    let third = storage.seal(append_synthetic(&storage, &[8]).seq).unwrap();
+    let mut following = strict(5, Mode::Follow).unwrap();
+    assert!(matches!(following.poll(), Ok(Step::AtTip(5))));
+
+    // Preserve the physical rows, version, operation, schema, and cumulative
+    // count. Only the receipt claims seq 1 ended at 3 instead of 2. The WAL-only
+    // seq 3 legitimately starts after 4, so its predecessor agrees with seq 2.
+    let bad = Seal { previous: 3, ..second };
+    let rows = batch(second, &storage.rows(second).unwrap()).unwrap();
+    let schema = rows.schema();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        Dataset::open(root.join(TABLE_NAME).to_str().unwrap())
+            .await
+            .unwrap()
+            .append(
+                RecordBatchIterator::new([Ok(rows)], schema),
+                Some(
+                    WriteParams {
+                        skip_auto_cleanup: true,
+                        ..Default::default()
+                    }
+                    .with_transaction_properties(HashMap::from([(RECEIPT_KEY.into(), serde_json::to_string(&bad).unwrap())])),
+                ),
+            )
+            .await
+            .unwrap();
+    });
+    assert!(table.head().unwrap() == bad); // the ordinary receipt still validates in isolation
+
+    let default = |mode| Reader::open(&root, id, after(5), mode).unwrap();
+    assert!(matches!(default(Mode::Once).poll(), Ok(Step::Done(5))));
+    assert!(matches!(default(Mode::Follow).poll(), Ok(Step::AtTip(5))));
+    assert_eq!(strict(5, Mode::Once).err(), Some(ReadError::InvalidArchive));
+    assert_eq!(following.poll().err(), Some(ReadError::InvalidArchive));
+    let mut reading = Reader::open(&root, id, Start::Beginning, Mode::Once).unwrap();
+    assert_eq!(ordinals(&page(&mut reading)), [1, 2]);
+    assert_eq!(reading.poll().err(), Some(ReadError::InvalidArchive)); // overlap is checked even by default
+
+    // A healthy seq 3 archive endpoint now checks only seq 2's *point*; the
+    // broken link is skipped until the fixture presents seq 2 as the floor.
+    table.append(&storage, third).unwrap();
+    assert!(matches!(strict(5, Mode::Once).unwrap().poll(), Ok(Step::Done(5))));
+    fs::write(
+        root.join("floor"),
+        serde_json::to_vec(&Floor {
+            point: second.point(),
+            deleting: false,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(default(Mode::Once).poll(), Ok(Step::Done(5))));
+    assert_eq!(strict(5, Mode::Once).err(), Some(ReadError::InvalidArchive));
+    let mut cold = Reader::open(&root, id, Start::Beginning, Mode::Once).unwrap();
+    assert_eq!(ordinals(&page(&mut cold)), [1, 2]);
+    assert_eq!(cold.poll().err(), Some(ReadError::InvalidArchive)); // cold reads still validate their own predecessor
 }
 
 #[test]

@@ -14,6 +14,7 @@ pub(crate) struct Archive {
 pub(crate) struct View {
     pub floor: Point,
     pub latest: Seal,
+    pub predecessors: [Option<Point>; 2],
     cold: Dataset,
     visible: Dataset,
 }
@@ -63,7 +64,7 @@ impl Archive {
         tracing::dispatcher::with_default(&quiet, || self.runtime.as_ref().unwrap().block_on(f))
     }
 
-    pub fn observe(&self, floor: Point, opening: bool) -> Result<View> {
+    pub fn observe(&self, floor: Point, opening: bool, check_predecessors: bool) -> Result<View> {
         self.recheck()?;
         self.run(async {
             let visible = Dataset::open(self.path.to_str().ok_or(ReadError::InvalidRoot)?)
@@ -78,7 +79,22 @@ impl Archive {
             if receipt.point() != floor {
                 return Err(ReadError::InvalidArchive);
             }
-            Ok(View { floor, latest, cold, visible })
+            let mut predecessors = [None; 2];
+            if check_predecessors {
+                if latest.seq != 0 {
+                    predecessors[0] = Some(archive::predecessor(&visible, latest).await?);
+                }
+                if receipt.seq != 0 && receipt.seq != latest.seq {
+                    predecessors[1] = Some(archive::predecessor(&cold, receipt).await?);
+                }
+            }
+            Ok(View {
+                floor,
+                latest,
+                predecessors,
+                cold,
+                visible,
+            })
         })
     }
 

@@ -7,7 +7,9 @@ status: locally-verified
 generated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-28 }
 sources:
   - { resource: 'opencode://ses_dde5b54a0ffefdBmEOPyMVesmK', title: Implement the split, qualify live and resumed reads, and verify old capture roots in place }
+  - { resource: 'opencode://ses_dde3055fdffeuorF9N1JostoRX', title: Implement and test opt-in archive endpoint predecessor checks }
   - { resource: /design/reader/live-tail0.gpt62a.md, title: Design and its qualification obligations }
+  - { resource: /design/reader/review0.gpt62s.md, title: Independent reader review and malformed-receipt counterexample }
   - { resource: /capture/README.md, title: Capture and verification before WAL retirement }
   - { resource: /capture/src/qualification.rs, title: Real archive, WAL, retirement, and exec process-cut fixtures }
   - { resource: /reader/cli/tests/tail.rs, title: JSONL subprocess and pipe acceptance fixture }
@@ -34,6 +36,7 @@ With neither selector, `tail` starts at the beginning. Default follow drains the
 
 - **`--since`** includes the first row whose capture time is at or after the threshold, then includes **all** later ordinals, including rows with lower times. Equal payloads and equal times are not deduplicated. Specify `YYYY-MM-DDTHH:MM:SS[.ffffff]Z` at or after the Unix epoch, with no fraction or 1–6 digits. Offsets, leap seconds, invalid dates, and excess precision are refused. It is neither a standing filter nor a seal-time selector. A finite search with no match emits nothing; follow keeps seeking. Until the sink has accepted a first row, restart with the time selector again.
 - **`--after`** is an exclusive exact position, not a timestamp. Format: `tl1:<lowercase canonical hyphenated non-nil UUID>:<decimal u64>` with no leading zeros (except `0`, before the first row). The root and expected generation are still required. A token for another generation or beyond the sealed tip is refused; `--since` and `--after` cannot be combined. Never reuse a UUID for a different history.
+- **`--check-archive-predecessors`** (off by default) also checks the prior receipt of each observed latest and floor commit. It can refuse a contradictory archive at the tip even if no rows are requested. This adds version/receipt metadata work, not a full archive audit. Checks on the floor itself, cold rows, and WAL/table overlap apply with or without the flag.
 
 Each stdout frame is one compact UTF-8 JSON object followed by LF, with `generation`, `segment`, `ordinal`, `after`, and `row`; `fields_json` remains a stored string inside `row`. There are no progress, idle, error, or shutdown frames. JSON integers keep their decimal digits; JavaScript consumers should take the restart position from `after` as text, not reconstruct it from a rounded `Number`. A successful per-frame write and flush means *offered*, not consumed or durable. Exit status: **0** finite completion, **2** usage, **1** source or output failure (including a broken pipe). The command has no on-disk checkpoint and writes no final marker on signal termination.
 
@@ -78,11 +81,15 @@ fn replay(
 }
 ```
 
+`Reader::open` uses `ReaderOptions::default()`. To also check archive endpoint predecessors, pass `ReaderOptions::default().check_archive_predecessors(true)` as the final argument to `Reader::open_with_options(path, generation, start, mode, options)`.
+
 `Step::Rows(Vec<Record>)` is nonempty and owned; `record.row` is the original typed `TraceRow`. `record.segment`, `record.generation()`, `record.ordinal()` and `record.token()` expose its position. `Token::new(generation, ordinal)`, `FromStr` and `Display` use the same address as `--after`. `Start::SinceUs(u64)` takes UTC microseconds since epoch. `Step::Progress` did bounded useful work without emitting rows: poll again. `Step::AtTip(u64)` in follow and `Step::Done(u64)` in once report the current cut, **not** acceptance tokens. `Step::Contended` requests a delayed retry; an open that could not validate the cut can return `ReadError::SourceBusy`. A returned page advances the in-memory scan, not the sink. On partial acceptance, keep consuming the same page or abandon it and reopen after the last accepted token. After a source error, reopen to retry; earlier pages are unaffected.
 
 ## What authorizes a read
 
 The reader chooses the **verified retirement floor**, not the latest visible commit, as the source of truth for cold rows. It samples floor, latest table receipt, and sealed tip in that order; this is not an atomic snapshot. It pins the floor version, checks the requested segment and predecessor receipts, and validates typed addresses and schema of the requested rows. Above the floor it walks sealed metadata and copies at most one whole validated WAL entry under a nonblocking shared gate. It closes the gate before decoding trace-row JSON, accessing the table, handing off the page, or writing output. If retirement overtook the candidate it replans the same next ordinal against a new proved floor. A copied segment covered by the sampled latest receipt is checked against the committed typed data before emission. A visible, incorrect append is not an alternate source for missing WAL.
+
+With archive predecessor checks enabled, each open or refresh also validates the immediately prior commit of each distinct non-genesis archive endpoint (latest and floor) in its pinned Lance lineage. It compares those predecessor points with known history positions. This adds at most two predecessor receipt checkouts per observation; receipt validation may walk manifest metadata, but does not take rows or recursively check older receipts.
 
 `invalid_root`, `root_binding`, and `wrong_generation` distinguish source identity refusals. `source_missing` is a missing root, initialization register, or table path observed by the local opener; `source_io` classifies observed local I/O failures. `ahead_of_tip`, `invalid_history`, `invalid_archive`, and `invalid_wal` refuse invalid coverage, observed regression, or damaged required storage. Lance does not expose every backend failure as a distinct safe code. Usage and source errors do not echo paths, arguments, tokens, payloads, or backend error chains. Keep output destinations as private as the source; no global subscriber or automatic telemetry is installed. The library scopes synchronous archive tracing on its calling thread, but **does not guarantee silence for upstream work on other threads or under a host's global tracing/logging setup**.
 

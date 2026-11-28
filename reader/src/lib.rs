@@ -77,6 +77,23 @@ pub enum Mode {
     Once,
 }
 
+/// Optional observation policies for [`Reader::open_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReaderOptions {
+    check_archive_predecessors: bool,
+}
+
+impl ReaderOptions {
+    /// Check the predecessor of each distinct non-genesis archive endpoint
+    /// (latest and floor) on open and refresh. Off by default. This may read
+    /// additional commit metadata, but does not audit skipped history or rows.
+    #[must_use]
+    pub fn check_archive_predecessors(mut self, enabled: bool) -> Self {
+        self.check_archive_predecessors = enabled;
+        self
+    }
+}
+
 pub struct Record {
     pub segment: u64,
     pub row: TraceRow,
@@ -115,6 +132,7 @@ pub enum Step {
 pub struct Reader {
     root: Root,
     archive: Archive,
+    options: ReaderOptions,
     window: Option<Window>,
     seen_floor: Point,
     seen_head: Point,
@@ -154,8 +172,13 @@ fn compatible(a: Point, b: Point) -> Result<()> {
 impl Reader {
     /// The canonical absolute root and expected generation are independently
     /// supplied, even for `Start::After`. Opening never initializes a source.
-    /// On `SourceBusy`, wait briefly and retry the open.
+    /// Uses default options. On `SourceBusy`, wait briefly and retry the open.
     pub fn open(path: &Path, expected_generation: Uuid, start: Start, mode: Mode) -> Result<Self> {
+        Self::open_with_options(path, expected_generation, start, mode, ReaderOptions::default())
+    }
+
+    /// Like [`Reader::open`], with explicit observation options.
+    pub fn open_with_options(path: &Path, expected_generation: Uuid, start: Start, mode: Mode, options: ReaderOptions) -> Result<Self> {
         outside_runtime()?;
         let (examined, seeking) = match start {
             Start::Beginning => (0, None),
@@ -172,6 +195,7 @@ impl Reader {
         let mut this = Self {
             root,
             archive,
+            options,
             window: None,
             seen_floor: Point::ZERO,
             seen_head: Point::ZERO,
@@ -203,8 +227,20 @@ impl Reader {
         self.root.recheck()?;
         let floor = self.root.floor()?.point;
         self.seen_floor.through(floor)?;
+        let view = self.archive.observe(floor, opening, self.options.check_archive_predecessors)?;
+        for previous in view.predecessors.into_iter().flatten() {
+            let anchors = [
+                Some(floor),
+                Some(self.seen_floor),
+                Some(self.seen_head),
+                self.seen_table.map(Seal::point),
+                self.boundary,
+            ];
+            for anchor in anchors.into_iter().flatten() {
+                compatible(previous, anchor).map_err(|_| ReadError::InvalidArchive)?;
+            }
+        }
         self.seen_floor = floor;
-        let view = self.archive.observe(floor, opening)?;
         if let Some(s) = self.seen_table {
             s.point().through(view.latest.point())?;
             if s.seq == view.latest.seq && s != view.latest {
