@@ -78,6 +78,45 @@ async fn receipt(ds: &Dataset, id: Uuid) -> Result<Seal> {
     }
     Ok(s)
 }
+
+// Sync the immutable local objects referenced by this particular commit. No
+// recursive sync of unrelated tables, and no assumption that Dataset::append
+// returning success alone makes it safe to remove the durable WAL copy.
+async fn sync_commit(uri: &str, ds: &Dataset) -> Result<()> {
+    use std::{fs::File, path::Path};
+    let root = Path::new(uri);
+    let sync_file = |dir: &str, name: &str| -> Result<()> {
+        if Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name) {
+            return Err(Error::Archive);
+        }
+        File::open(root.join(dir).join(name))?.sync_all()?;
+        Ok(())
+    };
+    let tx = ds.read_transaction().await.map_err(|_| Error::Archive)?.ok_or(Error::Archive)?;
+    let fragments = match tx.operation {
+        Operation::Append { fragments } | Operation::Overwrite { fragments, .. } => fragments,
+        _ => return Err(Error::Archive),
+    };
+    for f in &fragments {
+        for file in &f.files {
+            if file.base_id.is_some() {
+                return Err(Error::Archive);
+            }
+            sync_file("data", &file.path)?;
+        }
+    }
+    if !fragments.is_empty() {
+        File::open(root.join("data"))?.sync_all()?;
+    }
+    if let Some(name) = ds.manifest().transaction_file.as_deref().filter(|n| !n.is_empty()) {
+        sync_file("_transactions", name)?;
+        File::open(root.join("_transactions"))?.sync_all()?;
+    }
+    sync_file("_versions", ds.manifest_location().path.filename().ok_or(Error::Archive)?)?;
+    File::open(root.join("_versions"))?.sync_all()?;
+    File::open(root)?.sync_all()?;
+    Ok(())
+}
 impl Table {
     pub fn new(r: &Root) -> Result<Self> {
         Ok(Self {
@@ -89,10 +128,10 @@ impl Table {
     pub fn create(&self) -> Result<()> {
         let s = genesis(self.id);
         self.rt.block_on(async {
-            Dataset::write(stream(batch(s, &[])?), self.uri.as_str(), Some(params(s)?))
+            let ds = Dataset::write(stream(batch(s, &[])?), self.uri.as_str(), Some(params(s)?))
                 .await
                 .map_err(|_| Error::Archive)?;
-            Ok(())
+            sync_commit(&self.uri, &ds).await
         })
     }
     pub fn head(&self) -> Result<Seal> {
@@ -131,7 +170,7 @@ impl Table {
             if actual.schema().fields() != expected.schema().fields() || actual.columns() != expected.columns() {
                 return Err(Error::Archive);
             }
-            Ok(())
+            sync_commit(&self.uri, &version).await
         })
     }
     pub fn checked_head(&self, root: &Root) -> Result<Point> {
@@ -155,6 +194,16 @@ impl Table {
     }
     pub fn append(&self, root: &Root, s: Seal) -> Result<()> {
         let b = batch(s, &root.rows(s)?)?;
+        #[cfg(test)]
+        let submitted = if root.path.join("fixture-wrong-row").exists() {
+            let mut wrong = root.rows(s)?;
+            wrong[0].fields_json = "[]".into();
+            batch(s, &wrong)?
+        } else {
+            b.clone()
+        };
+        #[cfg(not(test))]
+        let submitted = b.clone();
         // Never retry an append based on its return value. Check the manifest
         // on every attempt, including the cadence after any storage error.
         self.rt.block_on(async {
@@ -166,8 +215,14 @@ impl Table {
             if h.seq + 1 != s.seq || h.end != s.previous {
                 return Err(Error::Archive);
             }
-            ds.append(stream(b.clone()), Some(params(s)?)).await.map_err(|_| Error::Archive)
+            ds.append(stream(submitted), Some(params(s)?)).await.map_err(|_| Error::Archive)
         })?;
+        #[cfg(test)]
+        crate::qualification::cut(&root.path, "table");
+        #[cfg(test)]
+        if root.path.join("fixture-lose-reply").exists() {
+            return Err(Error::Archive);
+        }
         self.verify(s, &b)
     }
     pub fn prove(&self, root: &Root, s: Seal) -> Result<()> {

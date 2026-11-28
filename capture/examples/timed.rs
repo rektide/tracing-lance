@@ -1,0 +1,50 @@
+//! Usage: cargo run -p tracing-lance --example timed -- /absolute/new/private-root
+use std::{
+    path::PathBuf,
+    thread,
+    time::{Duration, Instant},
+};
+use tracing_lance::{Config, Error, Uuid, initialize, read_hot, start};
+use tracing_subscriber::prelude::*;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let path = PathBuf::from(std::env::args_os().nth(1).ok_or("supply a new absolute root under an owned directory")?);
+    let id = Uuid::new_v4();
+    initialize(&path, id)?;
+    let mut cfg = Config::new("demo");
+    cfg.wal_flush_interval = Duration::from_millis(25);
+    cfg.table_write_interval = Duration::from_secs(1);
+    cfg.cleanup_interval = Duration::from_millis(100);
+    cfg.wal_retention = Duration::from_secs(2);
+    let (layer, control) = start(&path, id, cfg)?;
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+        let span = tracing::info_span!(target:"demo","job", job=7_u64);
+        let _entered = span.enter();
+        tracing::info!(target:"demo", message="finished", ok=true);
+    });
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let wait = |predicate: &dyn Fn() -> bool| -> Result<(), Error> {
+        while !predicate() {
+            if Instant::now() >= deadline {
+                return Err(Error::Stopped);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    };
+    wait(&|| control.progress().wal_ordinal == 3)?;
+    let hot = read_hot(&path, id, 0)?.ok_or("missing WAL entry")?;
+    println!("generation={id} first_ordinal={} hot_rows={}", hot.first_ordinal, hot.rows.len());
+    wait(&|| control.progress().table_ordinal == 3)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let count = rt.block_on(async {
+        let ds = lance::Dataset::open(path.join("events.lance").to_str().unwrap()).await?;
+        ds.count_rows(Some("kind = 'event'".into())).await
+    })?;
+    println!("table_events={count}");
+    assert_eq!(count, 1);
+    wait(&|| control.progress().retired_segment >= hot.segment)?;
+    assert!(matches!(read_hot(&path, id, 0), Err(Error::Gap(_))));
+    println!("{:?}", control.shutdown()?);
+    Ok(())
+}

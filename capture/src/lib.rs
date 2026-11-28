@@ -2,6 +2,8 @@
 mod archive;
 mod capture;
 mod lifecycle;
+#[cfg(test)]
+mod qualification;
 mod worker;
 
 pub use capture::{CaptureLayer, TraceRow};

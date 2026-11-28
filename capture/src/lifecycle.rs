@@ -162,15 +162,6 @@ impl Root {
         }
         Ok(s)
     }
-    fn gate(&self, exclusive: bool) -> Result<File> {
-        let g = File::open(self.path.join("read-gate"))?;
-        if exclusive {
-            g.lock()?
-        } else {
-            g.lock_shared()?
-        };
-        Ok(g)
-    }
     fn prepare(&self, h: &mut Head) -> Result<()> {
         let seq = h.tip.seq.checked_add(1).ok_or(Error::History)?;
         let dir = self.dir(seq);
@@ -252,6 +243,8 @@ impl Root {
             return Err(Error::History);
         }
         let count = w.append(&rows.iter().map(Vec::as_slice).collect::<Vec<_>>())?.ordinal();
+        #[cfg(test)]
+        crate::qualification::cut(&self.path, "wal");
         self.finish(h, count)
     }
     pub fn rows(&self, seal: Seal) -> Result<Vec<TraceRow>> {
@@ -270,8 +263,13 @@ impl Root {
     }
     // Single maintenance mutator only. Publish the new floor before touching any
     // bytes, while racing read_hot callers are excluded. Replay intent after death.
-    pub fn retire(&self, seal: Seal) -> Result<()> {
-        let _g = self.gate(true)?;
+    pub fn retire(&self, seal: Seal) -> Result<bool> {
+        let gate = File::open(self.path.join("read-gate"))?;
+        match gate.try_lock() {
+            Ok(()) => (),
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(_) => return Err(Error::Io),
+        }
         let f = self.floor()?;
         if f.deleting || seal.seq != f.point.seq + 1 || seal.previous != f.point.end {
             return Err(Error::History);
@@ -284,7 +282,11 @@ impl Root {
                 deleting: true,
             },
         )?;
-        self.finish_delete(seal.point())
+        drop(gate);
+        #[cfg(test)]
+        crate::qualification::cut(&self.path, "retire");
+        self.finish_delete(seal.point())?;
+        Ok(true)
     }
     pub fn finish_delete(&self, p: Point) -> Result<()> {
         let dir = self.dir(p.seq);
@@ -308,7 +310,8 @@ pub struct HotBatch {
 /// prefix has retired to the table; never silently jump to the hot floor.
 pub fn read_hot(path: &Path, id: Uuid, after_segment: u64) -> Result<Option<HotBatch>> {
     let r = Root::open(path, id)?;
-    let _g = r.gate(false)?;
+    let gate = File::open(r.path.join("read-gate"))?;
+    gate.lock_shared()?;
     let floor = r.floor()?.point.seq;
     if after_segment < floor {
         return Err(Error::Gap(floor));

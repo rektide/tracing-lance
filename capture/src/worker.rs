@@ -270,7 +270,9 @@ fn maintain(root: Root, table: Table, cfg: &Config, stats: &Stats, stop: Receive
                 return Ok(false);
             }
             table.prove(&root, s)?;
-            root.retire(s)?;
+            if !root.retire(s)? {
+                return Ok(false);
+            }
             stats.floor.store(s.seq, Relaxed);
             Ok(true)
         })();
