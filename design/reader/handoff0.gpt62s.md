@@ -8,6 +8,7 @@ generated: { by: 'model:openai/gpt-6.2-sol', at: 2026-11-28 }
 sources:
   - { resource: 'opencode://ses_de8eae350ffelJDroAHGGr9FHe', title: Join implementation, independent reviews and follow-up design; record the user's policy choices and future options }
   - { resource: 'opencode://ses_dde3055fdffeuorF9N1JostoRX', title: Implement and verify both reader options and their defaults }
+  - { resource: 'opencode://ses_ddc30b371ffesZEEOfrEh1ShHN', title: Link the recovered GLM 5.4 watcher review }
   - { resource: /reader/README.md, title: Library and CLI contract, fixtures and reproducible checks }
   - { resource: /capture/README.md, title: Capture durability, current archive layout, byte trigger and retirement contract }
   - { resource: /design/reader/live-tail0.gpt62a.md, title: Original ordinal and crate-boundary design }
@@ -44,6 +45,11 @@ cargo +stable run --locked -p tracing-lance-cli -- tail --root "$ROOT" --generat
 The final options run passed **22 active locked workspace Nextest tests**, fmt, all-target Clippy and reader rustdoc. The real Lance fixture rejects malformed endpoint predecessor metadata in opt-in mode; a deterministic seal between head observation and gate acquisition exercises both Follow policies and the frozen Once cut. Earlier runs used a real pre-split root, exercised process death and cleanup, and traced one read-only invocation. This is local process-kill evidence, not power-loss, adversarial filesystem, or consistent same-generation rollback detection. The retirement race was forced before gate acquisition; no test paused inside the actual MemWAL copy. The 64-row page cap bounds decoded pages, not metadata work: repeated Lance offset takes and fragment counts may make long cold replay quadratic in fragment visits. There is no measured large-history result yet.
 
 ## Watch proposal: a small optional CLI adapter
+
+The later [GLM 5.4 review](file-watch-review0.gpt61t.md) supports the wake
+ordering but recommends investigating cheaper idle polls and measuring archive
+growth before a watcher A/B; its measurements and suggestions are not yet
+implemented or accepted.
 
 - Try the locked `rustix` Linux inotify API on the **bound root directory**, not the replaceable `head` inode. Watch before the last reader check. Relevant renames and invalidations owe another poll of the **same** reader; the validated sealed head and ordinal remain the only delivery authority. Watch loss, unsupported setup, or overflow falls back to polling without reopening the source. A watchdog covers lost hints and ancestor moves. Keep finite replay watcher-free.
 - Test the last head rename with the tail already parked and **no subsequent write or watchdog rescue**. Also test the arm/park race, a full stdout pipe, a retire overtaking a planned copy, reader-gate contention, watch overflow, and replacement by another generation at the same path. A watch notice must not masquerade as source success or leak paths or payloads.
