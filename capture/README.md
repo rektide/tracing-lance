@@ -1,0 +1,78 @@
+---
+type: ImplementationReceipt
+title: Local tracing capture, materialization and retention
+description: Application-facing capture semantics, table commit and WAL deletion protocol, and process-kill evidence.
+resource: /capture/README.md
+status: local-process-kill-qualified
+generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
+sources:
+  - { resource: 'opencode://ses_ddef207cfffe8OAl0jZktELvGq', title: Continuing the storage port to implement tracing capture, materialization, independent cleanup and recovery qualification }
+  - { resource: /storage/memwal/README.md, title: Underlying single-shard publication and writer exclusion }
+  - { resource: /capture/src/qualification.rs, title: Synthetic tracing, table, lost-reply and exec process-cut oracles }
+  - { resource: 'https://github.com/lance-format/lance/blob/c7dc014f1e722ad7dcc9a731991e4f33bb8852bb/rust/lance/src/dataset.rs', title: Pinned Lance write, transaction readback, version checkout and take APIs }
+---
+
+# From a tracing callback to a queryable row
+
+Create a new root with `initialize(path, generation)` once. For every run, `start` returns a layer and a blocking `Control`. Attach one capture layer per `Registry` and supply the subscriber wherever the application emits; `with_default` is thread-scoped. Initialization, startup, hot reads, flush and shutdown belong on a blocking thread outside a Tokio runtime. See the [setup](../README.md) and [runnable example](examples/timed.rs).
+
+### What gets captured
+
+`Config::new("my_app")` selects `my_app` and its `my_app::…` targets. The selection is local to this layer; other layers retain their own filtering. Use an application namespace, not a backend crate: the worker's `tracing_lance` diagnostics and storage instrumentation must never feed the capture path. Selected rows and table contents are private to the operator.
+
+| Callback | Stored meaning |
+| --- | --- |
+| `on_event` | `event` row, event metadata and supplied fields. `parent_id` identifies its immediate captured parent span, if any. |
+| `on_new_span` | `span_open` with initial attributes. `capture_id` (fresh UUID per start) and monotonic `span_id` identify this span; no pointer or registry slot persists. |
+| `on_close` | `span_close` when the subscriber closes the span, not each time a guard exits it. No fabricated close on death. Field updates, enter/exit timing, follows-from edges and distributed trace IDs aren't captured. Dropped rows can leave unmatched spans. |
+
+The table has `generation`, `segment`, `ordinal`, `capture_id`, `captured_us`, `kind`, `level`, `target`, `name`, nullable `span_id`/`parent_id` and `fields_json`. Ordinals are one-based queue delivery order, not wall-clock order. Fields are an ordered JSON list of `[name,value]` pairs. Strings, integers, booleans and finite floats have native JSON values; bytes, 128-bit integers and non-finite floats use tagged values. Values delivered only through the opaque `Debug` visitor (including `format_args!` messages) use `{"omitted":"debug"}`: formatting arbitrary application objects wouldn't respect a callback work bound. Use `tracing::info!(target: "my_app", message = text.as_str(), job = 7_u64)` for message fidelity.
+
+Admission caps are 16 declared fields, 128 bytes per field name, 1,024 per string, 256 per byte value, 512 for the callsite name, 256 for the target, and 64 KiB per encoded row. An oversized selected row, full queue, contended submission or stopped receiver increments `dropped`; nonselected targets aren't counted. `enqueued` means a row entered the in-memory queue. Callbacks don't wait for capacity, write files, render `Debug`, or receive a success reply. Process death can lose queued/unflushed rows.
+
+### Cadences and progress
+
+| `Config` field | Default | What it controls |
+| --- | ---: | --- |
+| `queue_capacity` | 256 | Bounded slots (1–4,096). |
+| `batch_rows` | 64 | Flush at this many rows (1–64); max 4 MiB per batch. |
+| `wal_flush_interval` | 100 ms | Non-sliding deadline from the first dequeued row of a pending batch. A count trigger or explicit FIFO `flush()` can seal it earlier. |
+| `table_write_interval` | 30 s | Snapshot the current sealed tip and materialize up through it. One append per segment; no timer tick by itself creates an empty version. |
+| `cleanup_interval` | 60 s | Check the oldest retained segment for reclamation, even if nothing new was written. |
+| `wal_retention` | 1 h | Minimum elapsed wall time since **seal**, independent of event timestamps. Zero permits immediate retirement **only after** verified materialization. Supply retention policy again on restart. |
+
+WAL intake runs on its own thread. Archive and cleanup share one maintenance owner and interleave at segment boundaries using independent monotonic deadlines; slow I/O can delay either, so these intervals aren't latency guarantees. A backlog creates small fragments/versions (one per batch); this initial local implementation favors simple verifiable commits over table write efficiency. Table history and data accumulate. No hard total byte cap, indexing or compaction.
+
+`Control::progress()` reports per-run admissions/drops and cumulative durable ordinals. `unmaterialized_rows()` measures verified WAL minus verified table progress, not queue length. A live table error increments `maintenance_errors`, emits a status diagnostic, leaves unverified WAL in place and retries by inspection on a later tick. WAL failure stops intake; `flush()`/`shutdown()` report failure. Exclude the old owner and reopen to determine what actually landed; do not replay tracing calls blindly. A successful `flush()` covers *enqueued* rows before its FIFO barrier. `shutdown()` stops admission, drains and seals the remaining queue and joins workers, without requiring a table write. A closed layer can only drop new rows. Crashing before shutdown carries no such guarantee.
+
+### What authorizes deletion
+
+The [lifecycle](src/lifecycle.rs) uses one root `flock`, held until both workers cease effects, plus the original per-shard writer guard. Use one non-movable, private local Linux root under an operator-controlled canonical parent, a non-nil independently supplied generation UUID and a trustworthy UTC clock for retention. Do not fork a live owner, write the table with another tool, edit state, roll back, or move directories. A forward wall-clock jump can shorten retention in real elapsed time. Initialization of the entire root is explicit; an interrupted first initialization is refused, never silently repaired as an empty feed.
+
+1. **Reserve, append, seal.** Each WAL batch gets a dedicated segment and physical shard. An atomically replaced, fsynced `head` distinguishes disposable genesis preparations from a `Ready` segment where data might have landed. A fresh owner verifies the ready shard and syncs its WAL directory; a complete entry seals once, an empty one can accept new input. The per-segment seal records generation, sequence, previous/end global ordinals and current seal time. Restart may seal *later*, preserving the minimum retention. The full retained seal chain and WAL prefix are checked on startup. No active shard is ever prefix-trimmed.
+2. **Materialize.** `events.lance` version 1 is empty genesis. Segment `k` maps to a single append version `k+1`. The [table writer](src/archive.rs) commits typed rows **and** its seal as the Lance transaction property `tracing-lance/seal/1`. It checks operation, read-version predecessor, generation, row count and receipt. After an uncertain return it reopens the table, reads the manifest and verifies the committed range before deciding whether anything is missing. A second data checkpoint written after the fact is unnecessary.
+3. **Verify, then retire.** Before deleting the oldest eligible segment, open the committed version and latest table, compare *every* typed column/value in its ordinal range against the WAL, and sync the referenced local data, transaction and manifest files and their containing directories. Under an exclusive reader gate, publish a durable retirement floor and deletion intent. A racing shared hot read defers retirement until a future pass. After the floor advances, remove only that exact sealed segment directory, fsync its parent, and clear the intent. Restart checks archive coverage before finishing an interrupted deletion. Missing/conflicting data or unknown table operations fail closed.
+
+`read_hot(path, generation, after_segment)` returns at most one complete owned batch, `None` at the observed sealed tip, or `Error::Gap(floor)` when the requested suffix has begun retiring. Look up retired ordinals by `generation` and `ordinal` in `events.lance`. The API never silently skips ahead. The shared gate protects copying, not how long a caller takes to use the copy.
+
+### Qualification here
+
+On Btrfs, Linux 7.1.0-debplus.1, Rust 1.99.0, Lance 14.0.3 and Nextest 0.9.122: fmt, all-target Clippy and all **8** active workspace tests passed (two ignored subprocess entry points). The [application tests](src/qualification.rs) established:
+
+- Real span open/event/close rows and their links agreed between the WAL and actual Lance scans. An oversized row was counted as dropped; a backend target was excluded. A recent materialized segment stayed hot.
+- After restart with a one-hour table interval, a short cleanup interval retired that archived segment independently. A racing shared reader delayed retirement. The table stayed at version 2; the unmaterialized successor remained physically present even with zero minimum retention.
+- A simulated error after a real table commit recovered the single append via readback. A correct receipt and row count paired with deliberately wrong table data **did not** authorize deletion or restart.
+- Three separately exec'd producers were parked and SIGKILL'd after real WAL publication before seal, after table commit before verification, and after retirement intent before unlink. Rival ownership failed while parked. Each replacement recovered exactly `first, second, third` at ordinals 1–3 in table version 3; the last case completed physical deletion. The [storage receipt](../storage/memwal/README.md) covers lower-level pre/post conditional PUT tests.
+
+The timed example used a 25 ms WAL interval, 1 s table interval, 100 ms cleanup interval and 2 s retention. With no explicit flush and no second burst it reported three hot rows, one matching event in the real table query, then one retired segment and zero drops or maintenance errors. This is process-kill evidence on the tested filesystem, **not** power-cut, hostile filesystem, multi-writer, or throughput qualification.
+
+```sh
+umask 077
+mkdir -p .test-agent/capture
+export TMPDIR="$PWD/.test-agent/capture"
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=4 RUSTFLAGS='-C link-arg=-fuse-ld=lld'
+cargo +stable fmt --all -- --check
+cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+cargo +stable nextest run --locked --workspace
+rkt check --okf README.md capture/README.md storage/memwal/README.md
+```

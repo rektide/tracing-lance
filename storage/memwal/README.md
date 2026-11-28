@@ -6,7 +6,7 @@ resource: /storage/memwal/README.md
 status: local-process-kill-qualified
 generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
 sources:
-  - { resource: 'opencode://ses_ddef207cfffe8OAl0jZktELvGq', title: Port the local writer and tailer, adapt the process fixtures, and check the standalone crate }
+  - { resource: 'opencode://ses_ddef207cfffe8OAl0jZktELvGq', title: Port the local writer and tailer, qualify the standalone crate and use it for sealed tracing batches }
   - { resource: 'https://github.com/rektide/journallogue/tree/6923abad8f309eaeb40d50ebfeceb22b4d7f7913/storage/memwal', title: Stage 1 source, Rust process harness and receipt }
   - { resource: 'https://github.com/rektide/journallogue/blob/3809ab395e48a0c351961a7eda560c93d1a14c5f/ingest/cli/README.md', title: Stage 2 command and native restart evidence, outside this port }
   - { resource: 'https://github.com/rektide/journallogue/blob/0171fd9f39d4efa7cef5951f1fddccaa05e4c6c2/design/ingest/wal-protocol0.gpt62s.md', title: WAL-first protocol and proposed lifecycle }
@@ -14,6 +14,8 @@ sources:
 ---
 
 # Local MemWAL port
+
+This receipt describes `tracing-lance-memwal` at the storage boundary. The [application layer](../../capture/README.md) now uses one such shard per sealed tracing batch and owns the separate table, global ordinals and whole-segment reclamation. Those higher-level guarantees do not apply to a bare `Writer` in this crate.
 
 One successful `append` accepts one complete, nonempty batch. Acceptance is the conditional creation of a raw Lance IPC object, not a base-table commit, a trace event, or an update to a second log. Two equal payloads at different ordinals are two rows.
 
