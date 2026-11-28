@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "tralanc",
+  "project_id": "04ec218f-785b-4c6a-8189-ad7136369b46"
+}
