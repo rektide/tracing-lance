@@ -203,7 +203,7 @@ impl Root {
         h.phase = Phase::Idle;
         write(&self.path, "head", h)
     }
-    pub fn recover(&self) -> Result<Head> {
+    pub fn recover_active(&self) -> Result<Head> {
         let mut h = self.head()?;
         if h.phase != Phase::Idle {
             self.prepare(&mut h)?;
@@ -217,23 +217,32 @@ impl Root {
                 _ => return Err(Error::History),
             }
         }
+        Ok(h)
+    }
+    // Reconstruct the byte trigger during the already-required retained-prefix
+    // check, using the original payload lengths, not reserialized JSON or IPC size.
+    pub fn verify_retained(&self, tip: Point, archived: Point) -> Result<u64> {
         let f = self.floor()?.point;
-        if f.seq > h.tip.seq || f.end > h.tip.end {
+        if f.seq > tip.seq || f.end > tip.end {
             return Err(Error::History);
         }
         let mut p = f;
-        while p.seq < h.tip.seq {
+        let mut pending_bytes = 0u64;
+        while p.seq < tip.seq {
             let s = self.seal(p.seq + 1)?;
             if s.previous != p.end {
                 return Err(Error::History);
             }
-            self.rows(s)?;
+            let (_, bytes) = self.rows_with_bytes(s)?;
+            if s.seq > archived.seq {
+                pending_bytes = pending_bytes.checked_add(bytes).ok_or(Error::History)?;
+            }
             p = s.point();
         }
-        if p != h.tip {
+        if p != tip {
             return Err(Error::History);
         }
-        Ok(h)
+        Ok(pending_bytes)
     }
     pub fn append(&self, h: &mut Head, rows: &[Vec<u8>]) -> Result<()> {
         self.prepare(h)?;
@@ -248,18 +257,28 @@ impl Root {
         self.finish(h, count)
     }
     pub fn rows(&self, seal: Seal) -> Result<Vec<TraceRow>> {
+        Ok(self.rows_with_bytes(seal)?.0)
+    }
+    pub fn rows_with_bytes(&self, seal: Seal) -> Result<(Vec<TraceRow>, u64)> {
         let mut rows = Ok(Vec::new());
         let mut entries = 0;
+        let mut bytes = 0;
         let head = wal::Reader::open(&self.dir(seal.seq).join("data"), self.feed(seal.seq)?)?.scan(|entry| {
             entries += 1;
             if entries == 1 && entry.first_ordinal == 1 {
-                rows = entry.rows().map(|b| serde_json::from_slice(b).map_err(|_| Error::History)).collect();
+                rows = entry
+                    .rows()
+                    .map(|b| {
+                        bytes += b.len() as u64;
+                        serde_json::from_slice(b).map_err(|_| Error::History)
+                    })
+                    .collect();
             }
         })?;
         if entries != 1 || head.ordinal() != seal.end - seal.previous {
             return Err(Error::History);
         }
-        rows
+        Ok((rows?, bytes))
     }
     // Single maintenance mutator only. Publish the new floor before touching any
     // bytes, while racing read_hot callers are excluded. Replay intent after death.

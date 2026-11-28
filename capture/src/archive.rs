@@ -192,8 +192,9 @@ impl Table {
         }
         Ok(s.point())
     }
-    pub fn append(&self, root: &Root, s: Seal) -> Result<()> {
-        let b = batch(s, &root.rows(s)?)?;
+    pub fn append(&self, root: &Root, s: Seal) -> Result<u64> {
+        let (rows, bytes) = root.rows_with_bytes(s)?;
+        let b = batch(s, &rows)?;
         #[cfg(test)]
         let submitted = if root.path.join("fixture-wrong-row").exists() {
             let mut wrong = root.rows(s)?;
@@ -215,15 +216,17 @@ impl Table {
             if h.seq + 1 != s.seq || h.end != s.previous {
                 return Err(Error::Archive);
             }
-            ds.append(stream(submitted), Some(params(s)?)).await.map_err(|_| Error::Archive)
+            ds.append(stream(submitted), Some(params(s)?)).await.map_err(|_| Error::Archive)?;
+            #[cfg(test)]
+            if root.path.join("fixture-lose-reply").exists() {
+                return Err(Error::Archive);
+            }
+            Ok(())
         })?;
         #[cfg(test)]
         crate::qualification::cut(&root.path, "table");
-        #[cfg(test)]
-        if root.path.join("fixture-lose-reply").exists() {
-            return Err(Error::Archive);
-        }
-        self.verify(s, &b)
+        self.verify(s, &b)?;
+        Ok(bytes)
     }
     pub fn prove(&self, root: &Root, s: Seal) -> Result<()> {
         self.verify(s, &batch(s, &root.rows(s)?)?)

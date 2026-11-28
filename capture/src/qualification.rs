@@ -238,3 +238,80 @@ fn archive_reply_loss_and_matching_receipt_with_wrong_data() {
         }
     }
 }
+
+#[test]
+fn byte_trigger_recovers_without_input_and_counts_only_unarchived_payloads() {
+    let d = scratch();
+    let root = d.path().join("root");
+    let id = Uuid::new_v4();
+    initialize(&root, id).unwrap();
+    let mut cfg = config();
+    cfg.batch_rows = 1;
+    cfg.table_write_interval = HOUR;
+    cfg.cleanup_interval = HOUR;
+    cfg.table_write_bytes = None;
+    fn one() {
+        tracing::info!(target:"demo",message="same length");
+    }
+    let (layer, ctrl) = start(&root, id, cfg.clone()).unwrap();
+    emit(layer, || {
+        one();
+        one();
+    });
+    ctrl.flush().unwrap();
+    let mut sizes = vec![];
+    for after in 0..2 {
+        let h = read_hot(&root, id, after).unwrap().unwrap();
+        sizes.push(serde_json::to_vec(&h.rows[0]).unwrap().len() as u64);
+    }
+    let limit = sizes.iter().sum::<u64>();
+    assert_eq!(ctrl.shutdown().unwrap().unmaterialized_bytes, limit);
+    assert_eq!(table(&root).0, 1);
+    cfg.table_write_bytes = Some(limit);
+    let (layer, ctrl) = start(&root, id, cfg).unwrap();
+    // No new event or time tick: exact-threshold startup backlog is enough.
+    wait(|| ctrl.progress().table_ordinal == 2);
+    assert_eq!(table(&root).0, 3);
+    assert_eq!(ctrl.progress().unmaterialized_bytes, 0);
+    assert!(read_hot(&root, id, 0).unwrap().is_some());
+    emit(layer, || {
+        one();
+        ctrl.flush().unwrap();
+        assert_eq!(ctrl.progress().unmaterialized_bytes, sizes[0]);
+        assert_eq!(table(&root).0, 3);
+        one();
+        ctrl.flush().unwrap();
+    });
+    // No periodic table/cleanup wake: the live seal must wake the parked owner.
+    wait(|| ctrl.progress().table_ordinal == 4);
+    let p = ctrl.shutdown().unwrap();
+    assert_eq!((p.unmaterialized_bytes, p.retired_segment), (0, 0));
+    let (version, batch) = table(&root);
+    assert_eq!((version, batch.num_rows()), (5, 4));
+}
+
+#[test]
+fn failed_size_run_does_not_retry_on_new_seals() {
+    let d = scratch();
+    let path = d.path().join("root");
+    let id = Uuid::new_v4();
+    initialize(&path, id).unwrap();
+    File::create_new(path.join("fixture-wrong-row")).unwrap();
+    let mut cfg = config();
+    cfg.table_write_interval = HOUR;
+    cfg.table_write_bytes = Some(1);
+    let (layer, ctrl) = start(&path, id, cfg).unwrap();
+    emit(layer, || {
+        tracing::info!(target:"demo",message="first");
+        ctrl.flush().unwrap();
+        wait(|| ctrl.progress().maintenance_errors == 1);
+        tracing::info!(target:"demo",message="second");
+        ctrl.flush().unwrap();
+    });
+    // The cleanup clock continues ticking, but cannot authorize deletion or
+    // trigger a second archive attempt against the conflicting receipt/data.
+    thread::sleep(TEN * 5);
+    let p = ctrl.shutdown().unwrap();
+    assert_eq!((p.maintenance_errors, p.table_ordinal, p.wal_ordinal), (1, 0, 2));
+    assert!(p.unmaterialized_bytes > 1);
+}

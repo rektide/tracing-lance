@@ -1,7 +1,7 @@
 use crate::{
     CaptureLayer, Error, Result, Uuid,
     archive::Table,
-    lifecycle::{Head, Root},
+    lifecycle::{Head, Point, Root},
     now_us,
 };
 use std::{
@@ -22,6 +22,10 @@ pub struct Config {
     pub batch_rows: usize,
     pub wal_flush_interval: Duration,
     pub table_write_interval: Duration,
+    /// Materialize early when sealed, not-yet-verified serialized trace rows
+    /// total this many bytes. Excludes IPC/framing and retained archived rows.
+    /// Default 64 MiB. `None` disables the size trigger; `Some(0)` is invalid.
+    pub table_write_bytes: Option<u64>,
     pub cleanup_interval: Duration,
     pub wal_retention: Duration,
 }
@@ -32,7 +36,8 @@ impl Config {
             queue_capacity: 256,
             batch_rows: 64,
             wal_flush_interval: Duration::from_millis(100),
-            table_write_interval: Duration::from_secs(30),
+            table_write_interval: Duration::from_secs(300),
+            table_write_bytes: Some(64 * 1024 * 1024),
             cleanup_interval: Duration::from_secs(60),
             wal_retention: Duration::from_secs(3600),
         }
@@ -47,6 +52,7 @@ impl Config {
                 .any(|p| t == p || t.strip_prefix(p).is_some_and(|s| s.starts_with('_')))
             || !(1..=64).contains(&self.batch_rows)
             || !(1..=4096).contains(&self.queue_capacity)
+            || self.table_write_bytes == Some(0)
             || [self.wal_flush_interval, self.table_write_interval, self.cleanup_interval]
                 .iter()
                 .any(|d| d.is_zero() || Instant::now().checked_add(*d).is_none())
@@ -65,6 +71,14 @@ struct Stats {
     floor: AtomicU64,
     errors: AtomicU64,
     failed: AtomicBool,
+    backlog: Mutex<Backlog>,
+}
+// Publish the sealed sequence and its contribution together. A maintenance
+// snapshot cannot race ahead of the WAL writer's byte accounting.
+#[derive(Default, Clone, Copy)]
+struct Backlog {
+    sealed_seq: u64,
+    bytes: u64,
 }
 #[derive(Debug, Clone, Copy)]
 pub struct Progress {
@@ -72,6 +86,7 @@ pub struct Progress {
     pub dropped: u64,
     pub wal_ordinal: u64,
     pub table_ordinal: u64,
+    pub unmaterialized_bytes: u64,
     pub retired_segment: u64,
     pub maintenance_errors: u64,
     pub wal_failed: bool,
@@ -110,7 +125,7 @@ pub struct Control {
     sink: Arc<Sink>,
     wal: Option<JoinHandle<Result<()>>>,
     maint: Option<JoinHandle<()>>,
-    stop: Option<mpsc::Sender<()>>,
+    stop: Option<SyncSender<()>>,
 }
 impl Control {
     pub fn progress(&self) -> Progress {
@@ -119,6 +134,7 @@ impl Control {
             enqueued: s.enqueued.load(Relaxed),
             dropped: s.dropped.load(Relaxed),
             table_ordinal: s.table.load(Relaxed),
+            unmaterialized_bytes: s.backlog.lock().unwrap().bytes,
             wal_ordinal: s.wal.load(Relaxed),
             retired_segment: s.floor.load(Relaxed),
             maintenance_errors: s.errors.load(Relaxed),
@@ -158,13 +174,22 @@ impl Drop for Control {
     }
 }
 
-fn write_wal(root: Root, mut h: Head, cfg: &Config, stats: &Stats, rx: Receiver<Message>) -> Result<()> {
+fn write_wal(root: Root, mut h: Head, cfg: &Config, stats: &Stats, rx: Receiver<Message>, wake: SyncSender<()>) -> Result<()> {
     let mut rows = Vec::new();
     let mut deadline = Instant::now();
     let mut flush = |rows: &mut Vec<Vec<u8>>| -> Result<()> {
         if !rows.is_empty() {
             root.append(&mut h, rows)?;
             stats.wal.store(h.tip.end, Relaxed);
+            let bytes = rows.iter().map(|r| r.len() as u64).sum::<u64>();
+            let mut b = stats.backlog.lock().unwrap();
+            let before = b.bytes;
+            b.bytes = b.bytes.checked_add(bytes).ok_or(Error::History)?;
+            b.sealed_seq = h.tip.seq;
+            if cfg.table_write_bytes.is_some_and(|limit| before < limit && b.bytes >= limit) {
+                let _ = wake.try_send(());
+            }
+            drop(b);
             rows.clear();
         }
         Ok(())
@@ -198,51 +223,84 @@ fn write_wal(root: Root, mut h: Head, cfg: &Config, stats: &Stats, rx: Receiver<
     }
 }
 
-fn maintain(root: Root, table: Table, cfg: &Config, stats: &Stats, stop: Receiver<()>) {
-    let mut table_due = Instant::now() + cfg.table_write_interval;
+struct TableSchedule {
+    due: Instant,
+    interval: Duration,
+    limit: Option<u64>,
+    backoff: bool,
+}
+impl TableSchedule {
+    fn new(now: Instant, cfg: &Config) -> Self {
+        Self {
+            due: now + cfg.table_write_interval,
+            interval: cfg.table_write_interval,
+            limit: cfg.table_write_bytes,
+            backoff: false,
+        }
+    }
+    fn ready(&self, now: Instant, bytes: u64) -> bool {
+        now >= self.due || (!self.backoff && self.limit.is_some_and(|limit| bytes >= limit))
+    }
+    fn finish(&mut self, now: Instant, failed: bool) {
+        self.due = now + self.interval;
+        self.backoff = failed;
+    }
+}
+
+fn maintain(root: Root, table: Table, cfg: &Config, stats: &Stats, wake: Receiver<()>, mut archived: Point) {
+    let mut schedule = TableSchedule::new(Instant::now(), cfg);
     let mut clean_due = Instant::now() + cfg.cleanup_interval;
     let mut archive_through = 0;
     let mut cleaning = false;
     loop {
-        let timeout = if archive_through > 0 || cleaning {
+        let now = Instant::now();
+        let timeout = if archive_through > 0 || cleaning || schedule.ready(now, stats.backlog.lock().unwrap().bytes) {
             Duration::ZERO
         } else {
-            table_due.min(clean_due).saturating_duration_since(Instant::now())
+            schedule.due.min(clean_due).saturating_duration_since(now)
         };
-        if !matches!(stop.recv_timeout(timeout), Err(RecvTimeoutError::Timeout)) {
+        if matches!(wake.recv_timeout(timeout), Err(RecvTimeoutError::Disconnected)) {
             return;
         }
         let now = Instant::now();
-        let table_tick = now >= table_due;
-        if table_tick {
-            table_due = now + cfg.table_write_interval;
+        if archive_through == 0 {
+            let b = *stats.backlog.lock().unwrap();
+            if schedule.ready(now, b.bytes) {
+                if b.sealed_seq > archived.seq {
+                    archive_through = b.sealed_seq;
+                } else {
+                    schedule.finish(now, false);
+                }
+            }
         }
         if now >= clean_due {
             clean_due = now + cfg.cleanup_interval;
             cleaning = true;
         }
         let a = (|| -> Result<()> {
-            if table_tick {
-                archive_through = root.head()?.tip.seq;
-            }
             if archive_through > 0 {
-                let p = table.checked_head(&root)?;
-                stats.table.store(p.end, Relaxed);
-                if p.seq < archive_through {
-                    let s = root.seal(p.seq + 1)?;
-                    table.append(&root, s)?;
-                    stats.table.store(s.end, Relaxed);
-                    if s.seq == archive_through {
-                        archive_through = 0;
-                    }
-                } else {
+                let s = root.seal(archived.seq + 1)?;
+                if s.previous != archived.end {
+                    return Err(Error::History);
+                }
+                // append reads the table receipt first: after a lost reply it
+                // verifies the existing append instead of issuing another one.
+                let bytes = table.append(&root, s)?;
+                let mut b = stats.backlog.lock().unwrap();
+                b.bytes = b.bytes.checked_sub(bytes).ok_or(Error::History)?;
+                drop(b);
+                stats.table.store(s.end, Relaxed);
+                archived = s.point();
+                if archived.seq == archive_through {
                     archive_through = 0;
+                    schedule.finish(Instant::now(), false);
                 }
             }
             Ok(())
         })();
         if a.is_err() {
             archive_through = 0;
+            schedule.finish(Instant::now(), true);
             stats.errors.fetch_add(1, Relaxed);
             tracing::warn!(target:"tracing_lance", "table write not verified; retaining backlog");
         }
@@ -255,8 +313,7 @@ fn maintain(root: Root, table: Table, cfg: &Config, stats: &Stats, stop: Receive
                 table.at(f.point)?;
                 root.finish_delete(f.point)?;
             }
-            let h = root.head()?.tip;
-            if f.point.seq == h.seq {
+            if f.point.seq >= archived.seq {
                 return Ok(false);
             }
             let s = root.seal(f.point.seq + 1)?;
@@ -264,9 +321,6 @@ fn maintain(root: Root, table: Table, cfg: &Config, stats: &Stats, stop: Receive
                 .checked_sub(s.sealed_us)
                 .is_none_or(|us| Duration::from_micros(us) < cfg.wal_retention)
             {
-                return Ok(false);
-            }
-            if table.head()?.seq < s.seq {
                 return Ok(false);
             }
             table.prove(&root, s)?;
@@ -292,20 +346,27 @@ pub fn start(path: &Path, id: Uuid, cfg: Config) -> Result<(CaptureLayer, Contro
     }
     let root = Root::open(path, id)?;
     let guard = Arc::new(root.owner()?);
-    let h = root.recover()?;
+    let h = root.recover_active()?;
     let table = Table::new(&root)?;
     let archived = table.checked_head(&root)?;
+    let bytes = root.verify_retained(h.tip, archived)?;
     let floor = root.floor()?;
     table.at(floor.point)?;
     if floor.deleting {
         root.finish_delete(floor.point)?;
     }
-    let stats = Arc::new(Stats::default());
+    let stats = Arc::new(Stats {
+        backlog: Mutex::new(Backlog { sealed_seq: h.tip.seq, bytes }),
+        ..Stats::default()
+    });
     stats.wal.store(h.tip.end, Relaxed);
     stats.table.store(archived.end, Relaxed);
     stats.floor.store(floor.point.seq, Relaxed);
     let (tx, rx) = mpsc::sync_channel(cfg.queue_capacity);
-    let (stop, stopped) = mpsc::channel();
+    // Wakes carry no progress or payload. One queued signal is sufficient:
+    // the durable-seal predicate is checked again before parking. Dropping
+    // both senders after WAL shutdown also wakes the receiver to stop it.
+    let (stop, stopped) = mpsc::sync_channel(1);
     let sink = Arc::new(Sink {
         tx: Mutex::new(Some(tx)),
         stats: stats.clone(),
@@ -321,9 +382,10 @@ pub fn start(path: &Path, id: Uuid, cfg: Config) -> Result<(CaptureLayer, Contro
         let s = stats.clone();
         let c = cfg.clone();
         let g = guard.clone();
+        let wake = stop.clone();
         thread::Builder::new().name("tracing-lance-wal".into()).spawn(move || {
             let _guard = g;
-            let result = write_wal(r, h, &c, &s, rx);
+            let result = write_wal(r, h, &c, &s, rx, wake);
             if result.is_err() {
                 s.failed.store(true, Relaxed);
             }
@@ -332,7 +394,7 @@ pub fn start(path: &Path, id: Uuid, cfg: Config) -> Result<(CaptureLayer, Contro
     };
     let maint = thread::Builder::new().name("tracing-lance-table".into()).spawn(move || {
         let _guard = guard;
-        maintain(root, table, &cfg, &stats, stopped)
+        maintain(root, table, &cfg, &stats, stopped, archived)
     })?;
     Ok((
         layer,
@@ -343,4 +405,33 @@ pub fn start(path: &Path, id: Uuid, cfg: Config) -> Result<(CaptureLayer, Contro
             stop: Some(stop),
         },
     ))
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+    #[test]
+    fn early_completion_resets_time_and_failure_suppresses_byte_retries() {
+        let mut cfg = Config::new("demo");
+        let span = Duration::from_secs(300);
+        assert_eq!(cfg.table_write_interval, span);
+        assert_eq!(cfg.table_write_bytes, Some(64 << 20));
+        let limit = cfg.table_write_bytes.unwrap();
+        let start = Instant::now();
+        let mut s = TableSchedule::new(start, &cfg);
+        assert!(!s.ready(start, limit - 1));
+        assert!(s.ready(start, limit));
+        let done = start + Duration::from_secs(90);
+        s.finish(done, false);
+        assert!(!s.ready(start + span, limit - 1));
+        assert!(!s.ready(done + span - Duration::from_nanos(1), 1));
+        assert!(s.ready(done + span, 1));
+        s.finish(done, true);
+        assert!(!s.ready(done + span - Duration::from_nanos(1), 2 * limit));
+        assert!(s.ready(done + span, 2 * limit));
+        cfg.table_write_bytes = None;
+        assert!(!TableSchedule::new(start, &cfg).ready(start, u64::MAX));
+        cfg.table_write_bytes = Some(0);
+        assert_eq!(cfg.check(), Err(Error::Invalid));
+    }
 }
