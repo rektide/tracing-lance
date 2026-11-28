@@ -15,6 +15,7 @@ thiserror = "2"
 [dev-dependencies]
 tempfile = "3"
 tracing-lance = { path = "../capture" }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 
 [lints]
 workspace = true

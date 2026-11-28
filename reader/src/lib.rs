@@ -2,6 +2,8 @@
 //! Keep acceptance checkpoints in the consumer, not in this reader.
 
 mod archive;
+#[cfg(test)]
+mod tests;
 mod token;
 
 use crate::archive::{Archive, View};
@@ -96,9 +98,11 @@ pub enum Step {
     /// A nonempty owned page of up to 64 records. The in-memory scan position
     /// has advanced over it; this does not acknowledge downstream acceptance.
     Rows(Vec<Record>),
-    /// Advanced a seek without returning any record. Poll again without waiting.
+    /// Poll again without waiting: made progress without returning records,
+    /// or observed a newer head that still needs validation.
     Progress,
-    /// Follow is at a validated tip (last sealed ordinal), not EOF.
+    /// Follow is at a validated tip (last sealed ordinal) and the refresh did
+    /// not observe a newer head. This is not EOF.
     AtTip(u64),
     /// Once has reached the frozen opening cut (last sealed ordinal).
     Done(u64),
@@ -217,6 +221,8 @@ impl Reader {
             prior.through(head)?;
         }
         if head.seq > floor.seq {
+            #[cfg(test)]
+            tests::before_refresh_gate();
             match self.root.try_hot(head.seq, None)? {
                 GateRead::Contended => return Ok(false),
                 GateRead::Observed { floor: f, head: h, seal, .. } => {
@@ -295,11 +301,13 @@ impl Reader {
         self.archive.recheck()?;
         if self.window.as_ref().is_none_or(|w| w.head.end == self.examined) {
             // Refresh does at most one gate observation for its endpoint.
-            // A new cut is useful work; leave its copy attempt to the next poll.
             if !self.refresh(false)? {
                 return Ok(Step::Contended);
             }
-            return Ok(if self.window.as_ref().unwrap().head.end == self.examined {
+            let validated = self.window.as_ref().unwrap().head;
+            // A newer gate head needs a fresh ordered sample, not an idle
+            // wait. Only the validated window (or frozen Once cut) bounds reads.
+            return Ok(if validated.end == self.examined && validated == self.seen_head {
                 Step::AtTip(self.examined)
             } else {
                 Step::Progress
