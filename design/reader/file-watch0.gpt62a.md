@@ -7,6 +7,7 @@ status: proposed
 generated: { by: 'model:openai/gpt-6.2-astra#high', at: 2026-11-28 }
 sources:
   - { resource: 'opencode://ses_dde2deb0effeqsC12tlBi9i5hj', title: 'Design the follow wait policy from the qualified reader, register publication protocol and local Linux API sources' }
+  - { resource: 'opencode://ses_ddc30b371ffesZEEOfrEh1ShHN', title: Connect the original proposal to the reviewed implementation plan }
   - { resource: /design/reader/live-tail0.gpt62a.md, title: Original ordinal and downstream acceptance design }
   - { resource: /reader/README.md, title: Qualified blocking reader and tail behavior at 1dabc613 }
   - { resource: /reader/cli/src/main.rs, title: Follow loop and unbuffered output at 329327ba }
@@ -22,6 +23,8 @@ sources:
 ---
 
 # Wake a local tail on publication of the sealed head
+
+**Implementation follow-up:** the [sealed-tip follow plan](file-watch0-syn0.gpt62a.md) keeps the ordering below and refines what a head wake costs: probe the published tip before reopening Lance. It specifies the first reader change, timer-only baseline, and tests for adding inotify.
 
 **Watch the capture root directory once, then ask the already-open reader whether another ordinal is readable.** Keep a timer even with a working watch. This should cut the time from a final seal to a JSONL frame and the expense of reopening Lance metadata four times a second at idle. Those are two separate benefits to measure. Start with a CLI-selectable backend; prefer it by default only if it demonstrates both on a real local filesystem.
 
