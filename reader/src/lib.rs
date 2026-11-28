@@ -78,9 +78,19 @@ pub enum Mode {
 }
 
 /// Optional observation policies for [`Reader::open_with_options`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReaderOptions {
     check_archive_predecessors: bool,
+    reobserve_newer_head: bool,
+}
+
+impl Default for ReaderOptions {
+    fn default() -> Self {
+        Self {
+            check_archive_predecessors: false,
+            reobserve_newer_head: true,
+        }
+    }
 }
 
 impl ReaderOptions {
@@ -90,6 +100,15 @@ impl ReaderOptions {
     #[must_use]
     pub fn check_archive_predecessors(mut self, enabled: bool) -> Self {
         self.check_archive_predecessors = enabled;
+        self
+    }
+
+    /// In Follow, return [`Step::Progress`] rather than [`Step::AtTip`] when
+    /// a refresh confirms the drained cut but sees a newer head under the
+    /// gate. On by default. This never extends the cut and has no effect in Once.
+    #[must_use]
+    pub fn reobserve_newer_head(mut self, enabled: bool) -> Self {
+        self.reobserve_newer_head = enabled;
         self
     }
 }
@@ -118,8 +137,8 @@ pub enum Step {
     /// Poll again without waiting: made progress without returning records,
     /// or observed a newer head that still needs validation.
     Progress,
-    /// Follow is at a validated tip (last sealed ordinal) and the refresh did
-    /// not observe a newer head. This is not EOF.
+    /// Follow is at a validated tip (last sealed ordinal), not EOF. By default
+    /// the refresh did not observe a newer head; see [`ReaderOptions::reobserve_newer_head`].
     AtTip(u64),
     /// Once has reached the frozen opening cut (last sealed ordinal).
     Done(u64),
@@ -341,9 +360,10 @@ impl Reader {
                 return Ok(Step::Contended);
             }
             let validated = self.window.as_ref().unwrap().head;
-            // A newer gate head needs a fresh ordered sample, not an idle
-            // wait. Only the validated window (or frozen Once cut) bounds reads.
-            return Ok(if validated.end == self.examined && validated == self.seen_head {
+            // This hint can bypass an idle wait, but only a validated window
+            // (or the frozen Once cut) can bound reads.
+            let retry = self.options.reobserve_newer_head && validated != self.seen_head;
+            return Ok(if validated.end == self.examined && !retry {
                 Step::AtTip(self.examined)
             } else {
                 Step::Progress

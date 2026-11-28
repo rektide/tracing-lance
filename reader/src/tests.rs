@@ -1,4 +1,4 @@
-use super::{Mode, Reader, Start, Step};
+use super::{Mode, Reader, ReaderOptions, Start, Step, Token};
 use std::{cell::RefCell, fs, os::unix::fs::PermissionsExt, path::PathBuf, rc::Rc, time::Duration};
 use tracing_lance::{Config, initialize, start};
 use tracing_subscriber::prelude::*;
@@ -62,4 +62,23 @@ fn refresh_observes_new_seal_without_extending_the_sampled_cut() {
     assert!(matches!(once.poll().unwrap(), Step::Rows(rows) if rows.len() == 1 && rows[0].ordinal() == 1));
     assert!(matches!(once.poll().unwrap(), Step::Rows(rows) if rows.len() == 1 && rows[0].ordinal() == 2));
     assert!(matches!(once.poll().unwrap(), Step::Done(2)));
+
+    let opt_out = ReaderOptions::default().reobserve_newer_head(false);
+    let mut follow = Reader::open_with_options(&root, id, Start::Beginning, Mode::Follow, opt_out).unwrap();
+    for ordinal in 1..=3 {
+        assert!(matches!(follow.poll().unwrap(), Step::Rows(rows) if rows.len() == 1 && rows[0].ordinal() == ordinal));
+    }
+    publish_before_gate(4);
+    assert!(matches!(follow.poll().unwrap(), Step::AtTip(3)));
+    assert_eq!(follow.window.as_ref().unwrap().head.end, 3);
+    assert_eq!(follow.seen_head.end, 4);
+    assert!(matches!(follow.poll().unwrap(), Step::Progress));
+    assert!(matches!(follow.poll().unwrap(), Step::Rows(rows) if rows.len() == 1 && rows[0].ordinal() == 4));
+    assert!(matches!(follow.poll().unwrap(), Step::AtTip(4)));
+
+    publish_before_gate(5);
+    let after_four = Start::After(Token::new(id, 4).unwrap());
+    let mut once = Reader::open_with_options(&root, id, after_four, Mode::Once, opt_out).unwrap();
+    assert_eq!(once.seen_head.end, 5);
+    assert!(matches!(once.poll().unwrap(), Step::Done(4)));
 }

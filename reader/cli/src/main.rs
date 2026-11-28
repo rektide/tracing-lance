@@ -13,8 +13,7 @@ use std::{
 use tracing_lance_reader::{Mode, ReadError, Reader, ReaderOptions, Record, Start, Step, Token, TraceRow};
 use uuid::Uuid;
 
-const USAGE: &str =
-    "usage: tracing-lance tail --root ABSOLUTE_PATH --generation UUID [--since UTC_TIMESTAMP | --after TOKEN] [--once] [--check-archive-predecessors]\n";
+const USAGE: &str = "usage: tracing-lance tail --root ABSOLUTE_PATH --generation UUID [--since UTC_TIMESTAMP | --after TOKEN] [--once] [--check-archive-predecessors] [--no-reobserve-newer-head]\n";
 const WAIT: Duration = Duration::from_millis(250);
 const FINITE_ATTEMPTS: u8 = 8;
 
@@ -55,11 +54,16 @@ struct Tail {
     /// Check prior Lance receipts for the latest and floor commits on open and refresh (off by default; not an audit).
     #[arg(long)]
     check_archive_predecessors: bool,
+    /// In follow, wait the normal idle interval instead of polling immediately when the gate sees a newer seal beyond an unchanged cut.
+    #[arg(long)]
+    no_reobserve_newer_head: bool,
 }
 
 impl Tail {
     fn reader_options(&self) -> ReaderOptions {
-        ReaderOptions::default().check_archive_predecessors(self.check_archive_predecessors)
+        ReaderOptions::default()
+            .check_archive_predecessors(self.check_archive_predecessors)
+            .reobserve_newer_head(!self.no_reobserve_newer_head)
     }
 }
 
@@ -202,7 +206,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn archive_predecessor_option_is_discoverable_and_passed_to_reader() {
+    fn observation_options_are_discoverable_and_passed_to_reader() {
         let args = [
             "tracing-lance",
             "tail",
@@ -220,9 +224,16 @@ mod tests {
             options(&["--check-archive-predecessors"]),
             ReaderOptions::default().check_archive_predecessors(true)
         );
+        assert_eq!(options(&["--no-reobserve-newer-head"]), ReaderOptions::default().reobserve_newer_head(false));
+        assert_eq!(
+            options(&["--check-archive-predecessors", "--no-reobserve-newer-head"]),
+            ReaderOptions::default().check_archive_predecessors(true).reobserve_newer_head(false),
+        );
         let help = CommandLine::try_parse_from(["tracing-lance", "tail", "--help"]).err().unwrap().to_string();
         assert!(help.contains("--check-archive-predecessors"));
         assert!(help.contains("off by default; not an audit"));
+        assert!(help.contains("--no-reobserve-newer-head"));
+        assert!(help.contains("In follow, wait the normal idle interval"));
     }
 
     #[test]
