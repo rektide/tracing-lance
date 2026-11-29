@@ -30,5 +30,10 @@ perf-event = { version = "=0.4.9", default-features = false }
 name = "local_io"
 harness = false
 
+# Manual qualification on a host with PMU access; not run by the test suite.
+[[example]]
+name = "local_io_perf_probe"
+path = "benches/local_io/perf_probe.rs"
+
 [lints]
 workspace = true
