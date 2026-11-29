@@ -8,7 +8,7 @@ generated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-29 }
 updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-29 }
 sources:
   - { resource: 'opencode://ses_dd6bdc959ffed4D7a2PfGlAOLW', title: Implement and verify the five Wave 1 cases and clarify baseline comparisons after review }
-  - { resource: 'opencode://ses_dd6968d1bffeGIRaar86735VBD', title: Implement and verify process-thread hardware counters in both Criterion drivers }
+  - { resource: 'opencode://ses_dd6968d1bffeGIRaar86735VBD', title: Implement and verify process-thread hardware counters, reporter units and the manual scope probe }
   - { resource: /design/performance/criterion0.gpt62a.md, title: Fixed workload, timing and correctness specification }
   - { resource: /design/performance/perf0.gpt62a.md, title: Perf scope, endpoints and acceptance checks }
   - { resource: /capture/benches/local_io.rs, title: Criterion target and executable correctness checks }
@@ -81,14 +81,25 @@ The counter runs continuously, but only differences between the two snapshots in
 
 Perf groups begin with `perf_threads_u_<event>_v1_`, for example `perf_threads_u_instructions_v1_capture_v1/emit32`. Use the prefixed IDs for filtering and compare the **same event and scope** across revisions. Named baselines and cargo-criterion history are isolated by these IDs. Record the kernel and event alongside the host and run settings above.
 
-Read the displayed **units**, not Criterion's fixed `time` and `thrpt` labels. Estimates are events per operation; normalized estimates are events per row (32 or 127) or events per input byte (8,192). Warm-up and collection times still refer to elapsed wall time. Criterion assumes throughput is a rate: it can print normalized confidence bounds in reverse order, and its reciprocal `thrpt` change percentages do not describe cost changes. Use the per-operation change (the `time` line) for both; normalization by a fixed row or byte count preserves that percentage. Do not use the legacy `bencher` output format, which assumes nanoseconds. `cargo criterion --message-format json` reports the actual event unit.
+Read the displayed **units**, not Criterion's fixed `time` and `thrpt` labels. The `time` estimate and bounds are events per operation; warm-up and collection times still refer to elapsed wall time. Criterion prints the `thrpt` bounds in reverse order because it expects throughput to be the reciprocal of the measured cost. To get correctly ordered normalized bounds, divide the lower bound, estimate, and upper bound from `time` by the same denominator: 32 capture rows, 127 replay rows, or 8,192 input bytes for the append. Use the per-operation change (the `time` line) for normalized cost changes too; dividing by a fixed denominator preserves that percentage, while Criterion's reciprocal `thrpt` percentage does not describe it.
+
+The legacy `bencher` reporter emits `instructions/iter` or `cycles/iter`, not `ns/iter`. Do not feed perf output to downstream parsers that expect `ns/iter` or assume all measurements are durations. For machine-readable estimates, use `cargo criterion --message-format json` and read the `unit` field.
 
 For stack attribution, a separate `perf record -e cycles:u -g -- "$bench_binary" --bench --profile-time 5 --exact capture_v1/emit32_flush` on the optimized binary with the selector unset samples the **whole filtered harness**, including repeated setup, verification and cleanup. It does not assign stacks exclusively to the flush interval.
 
 ### Hardware qualification
 
+Run the [manual scope probe](local_io/perf_probe.rs) on a host with PMU access. It uses the same meter as the benchmark, without starting Criterion or requiring a storage fixture. The ordinary tests need no PMU access.
+
+```sh
+cargo +stable run --locked --release -p tracing-lance --example local_io_perf_probe -- instructions
+cargo +stable run --locked --release -p tracing-lance --example local_io_perf_probe -- cycles
+```
+
+The probe checks that a busy helper thread contributes events whether it is still alive at the end snapshot or joined before it, and that the same work strictly outside the snapshots contributes no events to the interval. The outside case still counts synchronization work.
+
 Wave 2 was checked on a Ryzen 7 5800X (affinity 0–15), Linux `7.1.0-debplus.1`, `perf_event_paranoid=2`, no effective capabilities, and Btrfs on NVMe. The optimized build used stable Rust 1.99.0 and `lld`. Both events passed all five smokes, including a separate archive-only invocation. A process-local seccomp denial returned the event name and `EACCES` through both Cargo drivers without changing host policy.
 
-In an optimized helper probe, the instruction meter saw about 6.0M instructions for work between the reads, both with the worker still alive at the end read and with it already joined. The same loop strictly outside the reads left about 2k instructions in the window. Median time for 500 empty read pairs was about 0.35–0.54 µs with no helpers and 1.54–1.58 µs with 32 waiting helpers, across the two events. These are scope and overhead checks, not baselines or speedup claims.
+The checked-in probe saw about 6.0M instructions or 4.0M cycles for work between the reads, both with the worker still alive at the end read and with it already joined. The same loop strictly outside the reads left only about 1.5k instructions or 4.0k cycles in the window. In a separate probe on the same host, the median time for 500 empty read pairs was about 0.35–0.54 µs with no helpers and 1.54–1.58 µs with 32 waiting helpers. These are scope and overhead checks, not baselines or speedup claims.
 
-`cargo criterion` reported ten samples for each instruction workload, and stored distinct history IDs for wall time, instructions and cycles. On that shared host the typical instruction counts were roughly 282k (emit), 970k (emit and flush), 148k (append), 2.20M (WAL replay) and 8.41M (archive replay) per operation. These observations check the reporting path, not reference values for another checkout or host.
+`cargo criterion` reported ten samples for each instruction workload, and stored distinct history IDs for wall time, instructions and cycles. On that shared host the typical instruction counts were roughly 282k (emit), 970k (emit and flush), 148k (append), 2.20M (WAL replay) and 8.41M (archive replay) per operation. For `cargo bench`, the named baseline check saved and then compared `verify-perf-cycles` using the **same** optimized `0be5d412` build and full case order, with ten samples per case in each run. This exercised the comparison path, not a comparison between revisions. Wall and instructions both rejected that cycles baseline.
