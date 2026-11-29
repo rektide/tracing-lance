@@ -5,9 +5,10 @@ description: Capture Rust tracing events and span lifetimes in a local MemWAL, m
 resource: /README.md
 status: local-process-kill-qualified
 generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
-updated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-29 }
+updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-29 }
 sources:
   - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: Connect reader users to the timeline experiment collection }
+  - { resource: 'opencode://ses_dd6bdc959ffed4D7a2PfGlAOLW', title: Locate the checked local Criterion benchmarks and Cargo workflow }
   - { resource: 'opencode://ses_ddef207cfffe8OAl0jZktELvGq', title: Port MemWAL and implement the tracing layer, independent schedules and recovery tests }
   - { resource: 'opencode://ses_de8eae350ffelJDroAHGGr9FHe', title: Document the table cadence and link the implemented live reader and its handoff }
   - { resource: /capture/README.md, title: Capture contract and end-to-end qualification }
@@ -61,3 +62,7 @@ See the [capture and recovery contract](capture/README.md) for limits, defaults 
 ## Replay or follow a capture
 
 Use the read-only `tracing-lance-reader` library or the [`tracing-lance tail` command](reader/README.md#command). They follow sealed rows across the table and WAL by generation and ordinal. Use `--since` for a captured-time starting point, `--after` for exact restart, and `--once` for a fixed opening cut. Follow polls today; the [reader handoff](design/reader/handoff0.gpt62s.md) explains the proposed file-watch backend and what to build next.
+
+## Measure local capture and replay
+
+The [Criterion `local_io` suite](capture/benches/README.md) measures caller time, the WAL reply, and exact resume from retained or retired segments. It checks the work in optimized builds and is separate from the [latency experiment through SQLite commit](experiments/timeline-latency/README.md).

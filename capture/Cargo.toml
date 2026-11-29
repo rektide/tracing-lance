@@ -19,8 +19,13 @@ rustix = { version = "1", features = ["process"] }
 thiserror = "2"
 
 [dev-dependencies]
+criterion = "0.8"
 tempfile = "3"
 tracing-lance-reader = { path = "../reader" }
+
+[[bench]]
+name = "local_io"
+harness = false
 
 [lints]
 workspace = true
