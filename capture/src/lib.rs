@@ -1,6 +1,8 @@
 //! A bounded Rust tracing subscriber layer with a private local MemWAL and queryable Lance table.
 mod archive;
 mod capture;
+#[cfg(feature = "diagnostics")]
+mod diagnostic;
 mod lifecycle;
 #[cfg(test)]
 mod qualification;
@@ -11,6 +13,10 @@ pub use lifecycle::initialize;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 pub use worker::{Config, Control, Progress, start};
+
+/// Exact `tracing` target for caller-side operation events (feature `diagnostics`).
+/// Select events only, and send them to a sink independent of capture.
+pub const DIAGNOSTIC_TARGET: &str = "tracing_lance::diagnostic";
 
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {

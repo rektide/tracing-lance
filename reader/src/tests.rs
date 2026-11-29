@@ -269,3 +269,114 @@ fn probe_latches_work_without_installing_its_samples() {
     fs::write(root.join("floor"), br#"{"point":{"seq":1,"end":1},"deleting":false}"#).unwrap();
     assert_eq!(follow.needs_poll(), Err(ReadError::InconsistentHistory), "floor cannot lie beyond head");
 }
+
+#[cfg(feature = "diagnostics")]
+#[test]
+fn caller_diagnostics_open_and_latch_once() {
+    use crate::DIAGNOSTIC_TARGET;
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex},
+    };
+    use tracing::{Event, Level, Subscriber, field};
+    use tracing_subscriber::{Layer, filter::filter_fn, layer::Context};
+
+    #[derive(Default)]
+    struct Fields(BTreeMap<&'static str, String>);
+    impl field::Visit for Fields {
+        fn record_str(&mut self, f: &field::Field, value: &str) {
+            self.0.insert(f.name(), value.to_owned());
+        }
+        fn record_u64(&mut self, f: &field::Field, value: u64) {
+            assert_eq!(f.name(), "cut_ordinal");
+            self.0.insert(f.name(), value.to_string());
+        }
+        fn record_debug(&mut self, _: &field::Field, _: &dyn std::fmt::Debug) {
+            panic!("non-primitive diagnostic field");
+        }
+    }
+    type Recorded = (&'static str, Level, Fields);
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<Mutex<Vec<Recorded>>>);
+    impl<S: Subscriber> Layer<S> for Recorder {
+        fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+            assert!(event.is_root());
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            assert_eq!(fields.0.len(), event.metadata().fields().len());
+            self.0.lock().unwrap().push((event.metadata().name(), *event.metadata().level(), fields));
+        }
+    }
+
+    let scratch = scratch();
+    let root = scratch.path().join("private-path");
+    let id = Uuid::new_v4();
+    initialize(&root, id).unwrap();
+    let (layer, control) = start(&root, id, hot_config()).unwrap();
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || tracing::info!(target: "demo", n = 1u64));
+    assert_eq!(control.flush().unwrap(), 1);
+    control.shutdown().unwrap();
+
+    let recorder = Recorder::default();
+    let ops = recorder.clone().with_filter(filter_fn(|m| m.is_event() && m.target() == DIAGNOSTIC_TARGET));
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(ops), || {
+        let gate = fs::File::open(root.join("read-gate")).unwrap();
+        gate.lock().unwrap();
+        assert_eq!(Reader::open(&root, id, Start::Beginning, Mode::Follow).err(), Some(ReadError::SourceBusy));
+        drop(gate);
+        assert_eq!(
+            Reader::open(&root, Uuid::new_v4(), Start::Beginning, Mode::Follow).err(),
+            Some(ReadError::WrongGeneration)
+        );
+        let mut probe = Reader::open(&root, id, Start::After(Token::new(id, 1).unwrap()), Mode::Follow).unwrap();
+        let mut poll = Reader::open_with_options(&root, id, Start::SinceUs(u64::MAX), Mode::Follow, ReaderOptions::default()).unwrap();
+        assert!(matches!(poll.poll(), Ok(Step::Progress)));
+        for _ in 0..8 {
+            for reader in [&mut probe, &mut poll] {
+                assert!(matches!(reader.poll(), Ok(Step::AtTip(1))));
+                assert!(!reader.needs_poll().unwrap());
+            }
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            assert_eq!(probe.needs_poll(), Err(ReadError::InvalidRuntime));
+            assert_eq!(poll.poll().err(), Some(ReadError::InvalidRuntime));
+        });
+        assert!(!probe.needs_poll().unwrap());
+        fs::write(root.join("head"), "private-invalid-register").unwrap();
+        assert_eq!(probe.needs_poll(), Err(ReadError::InconsistentHistory));
+        assert_eq!(poll.poll().err(), Some(ReadError::InconsistentHistory));
+        for reader in [&mut probe, &mut poll] {
+            assert_eq!(reader.needs_poll(), Err(ReadError::InconsistentHistory));
+            assert_eq!(reader.poll().err(), Some(ReadError::InconsistentHistory));
+        }
+    });
+    let actual = recorder.0.lock().unwrap();
+    let actual = actual
+        .iter()
+        .map(|(name, level, fields)| (*name, *level, fields.0.iter().map(|(k, v)| (*k, v.as_str())).collect()));
+    let expected = [
+        ("reader.open", Level::WARN, BTreeMap::from([("error_code", "wrong_generation")])),
+        (
+            "reader.open",
+            Level::DEBUG,
+            BTreeMap::from([("mode", "follow"), ("start_kind", "after"), ("cut_ordinal", "1")]),
+        ),
+        (
+            "reader.open",
+            Level::DEBUG,
+            BTreeMap::from([("mode", "follow"), ("start_kind", "since"), ("cut_ordinal", "1")]),
+        ),
+        (
+            "reader.failed",
+            Level::WARN,
+            BTreeMap::from([("operation", "probe"), ("error_code", "invalid_history")]),
+        ),
+        (
+            "reader.failed",
+            Level::WARN,
+            BTreeMap::from([("operation", "poll"), ("error_code", "invalid_history")]),
+        ),
+    ];
+    assert_eq!(actual.collect::<Vec<_>>(), expected);
+}

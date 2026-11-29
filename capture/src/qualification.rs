@@ -86,6 +86,131 @@ fn ordinals(rows: &[Record]) -> Vec<u64> {
     rows.iter().map(Record::ordinal).collect()
 }
 
+#[cfg(feature = "diagnostics")]
+#[test]
+fn worker_failures_and_recovery_keep_caller_dispatch_local() {
+    use std::sync::{Arc, Mutex};
+    use tracing::field;
+    use tracing_subscriber::layer::{Context, Layer};
+
+    #[derive(Default)]
+    struct Failure(std::collections::BTreeMap<&'static str, String>);
+    impl field::Visit for Failure {
+        fn record_str(&mut self, f: &field::Field, value: &str) {
+            self.0.insert(f.name(), value.into());
+        }
+        fn record_debug(&mut self, _: &field::Field, _: &dyn std::fmt::Debug) {
+            panic!("non-string failure field");
+        }
+    }
+
+    type Call = (&'static str, tracing::Level);
+    #[derive(Clone)]
+    struct Calls {
+        caller: thread::ThreadId,
+        events: Arc<Mutex<Vec<Call>>>,
+    }
+    impl<S: tracing::Subscriber> Layer<S> for Calls {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            let m = event.metadata();
+            // A legacy table-worker WARN would be visible if the dispatch
+            // were copied into that worker. Never install a global subscriber.
+            assert_eq!(m.target(), DIAGNOSTIC_TARGET);
+            assert!(event.is_root());
+            assert_eq!(thread::current().id(), self.caller);
+            if *m.level() == tracing::Level::WARN {
+                let mut f = Failure::default();
+                event.record(&mut f);
+                assert_eq!(f.0.len(), m.fields().len());
+                let (error_code, outcome) = match m.name() {
+                    "capture.initialize" => ("invalid", Some("failed")),
+                    "capture.start" => ("busy", Some("failed")),
+                    "capture.flush" => ("stopped", None),
+                    "capture.shutdown" => ("io", None),
+                    _ => panic!("unexpected diagnostic failure"),
+                };
+                assert_eq!(f.0.remove("error_code").as_deref(), Some(error_code));
+                assert_eq!(f.0.remove("outcome").as_deref(), outcome);
+                assert!(f.0.is_empty());
+            }
+            self.events.lock().unwrap().push((m.name(), *m.level()));
+        }
+    }
+
+    let d = scratch();
+    let root = d.path().join("root");
+    let id = Uuid::new_v4();
+    let mut cfg = Config::new("demo");
+    cfg.wal_flush_interval = HOUR;
+    cfg.table_write_interval = HOUR;
+    cfg.cleanup_interval = HOUR;
+    cfg.table_write_bytes = Some(1);
+    let calls = Calls {
+        caller: thread::current().id(),
+        events: Arc::default(),
+    };
+    let caller = tracing_subscriber::registry().with(calls.clone().with_filter(tracing_subscriber::filter::filter_fn(|m| {
+        m.is_event() && matches!(m.target(), DIAGNOSTIC_TARGET | "tracing_lance")
+    })));
+    tracing::subscriber::with_default(caller, || {
+        assert_eq!(initialize(&root, Uuid::nil()), Err(Error::Invalid));
+        initialize(&root, id).unwrap();
+        File::create_new(root.join("fixture-lose-reply")).unwrap();
+        let (layer, control) = start(&root, id, cfg.clone()).unwrap();
+        assert!(matches!(start(&root, id, cfg.clone()), Err(Error::Busy)));
+        let input = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
+        tracing::dispatcher::with_default(&input, || tracing::info!(target:"demo", n = 1u64));
+        assert_eq!(control.flush().unwrap(), 1);
+        // Wait on the observed worker outcome, never on a presumed elapsed time.
+        wait(|| control.progress().maintenance_errors == 1);
+        let sample = control.progress();
+        assert_eq!((sample.wal_ordinal, sample.maintenance_errors), (1, 1));
+        sample.emit_diagnostic();
+
+        // The next WAL publication fails before the second row can seal.
+        fs::create_dir(root.join("head.stage")).unwrap();
+        tracing::dispatcher::with_default(&input, || tracing::info!(target:"demo", n = 2u64));
+        drop(input);
+        assert_eq!(control.flush(), Err(Error::Stopped));
+        assert!(matches!(control.shutdown(), Err(Error::Io)));
+        fs::remove_dir(root.join("head.stage")).unwrap();
+        fs::remove_file(root.join("fixture-lose-reply")).unwrap();
+
+        let (layer, recovered) = start(&root, id, cfg.clone()).unwrap();
+        assert_eq!(recovered.progress().wal_ordinal, 1);
+        emit(layer, || tracing::info!(target:"demo", n = 3u64));
+        assert_eq!(recovered.flush().unwrap(), 2);
+        assert_eq!(recovered.shutdown().unwrap().wal_ordinal, 2);
+        let (_layer, implicit) = start(&root, id, cfg).unwrap();
+        drop(implicit); // No event from Drop; drains and joins as before.
+    });
+    const DEBUG: tracing::Level = tracing::Level::DEBUG;
+    const INFO: tracing::Level = tracing::Level::INFO;
+    const WARN: tracing::Level = tracing::Level::WARN;
+    assert_eq!(
+        *calls.events.lock().unwrap(),
+        [
+            ("capture.initialize", WARN),
+            ("capture.initialize", DEBUG),
+            ("capture.start", DEBUG),
+            ("capture.start", WARN),
+            ("capture.flush", DEBUG),
+            ("capture.progress", INFO),
+            ("capture.flush", WARN),
+            ("capture.shutdown", WARN),
+            ("capture.start", DEBUG),
+            ("capture.flush", DEBUG),
+            ("capture.shutdown", INFO),
+            ("capture.start", DEBUG),
+        ]
+    );
+    let mut reader = Reader::open(&root, id, Start::Beginning, Mode::Once).unwrap();
+    let rows = drain(&mut reader, 2);
+    assert_eq!(ordinals(&rows), [1, 2]);
+    assert_eq!(rows[0].row.fields_json, r#"[["n",1]]"#);
+    assert_eq!(rows[1].row.fields_json, r#"[["n",3]]"#);
+}
+
 #[test]
 fn public_capture_wal_table_and_independent_retirement() {
     let d = scratch();

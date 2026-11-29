@@ -91,6 +91,13 @@ impl Progress {
     pub fn unmaterialized_rows(self) -> u64 {
         self.wal_ordinal.saturating_sub(self.table_ordinal)
     }
+
+    /// Report this owned sample to the caller's subscriber. A live sample is
+    /// not an atomic cut, and emitting it does not touch the source or workers.
+    #[cfg(feature = "diagnostics")]
+    pub fn emit_diagnostic(self) {
+        crate::diagnostic::progress(self);
+    }
 }
 enum Message {
     Row(Vec<u8>),
@@ -139,6 +146,12 @@ impl Control {
     }
     /// FIFO barrier: seal all previously enqueued rows and return the WAL ordinal.
     pub fn flush(&self) -> Result<u64> {
+        let result = self.flush_inner();
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostic::flush(&result);
+        result
+    }
+    fn flush_inner(&self) -> Result<u64> {
         let (reply, rx) = mpsc::channel();
         self.sink
             .tx
@@ -160,8 +173,10 @@ impl Control {
         Ok(())
     }
     pub fn shutdown(mut self) -> Result<Progress> {
-        self.stop()?;
-        Ok(self.progress())
+        let result = self.stop().map(|()| self.progress());
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostic::shutdown(&result);
+        result
     }
 }
 impl Drop for Control {
@@ -336,6 +351,13 @@ fn maintain(root: Root, table: Table, cfg: &Config, stats: &Stats, wake: Receive
 
 /// Open a previously initialized capture root. Call outside a Tokio runtime.
 pub fn start(path: &Path, id: Uuid, cfg: Config) -> Result<(CaptureLayer, Control)> {
+    let result = start_inner(path, id, cfg);
+    #[cfg(feature = "diagnostics")]
+    crate::diagnostic::start(&result);
+    result
+}
+
+fn start_inner(path: &Path, id: Uuid, cfg: Config) -> Result<(CaptureLayer, Control)> {
     cfg.check()?;
     if tokio::runtime::Handle::try_current().is_ok() {
         return Err(Error::Invalid);

@@ -2,6 +2,8 @@
 //! Keep acceptance checkpoints in the consumer, not in this reader.
 
 mod archive;
+#[cfg(feature = "diagnostics")]
+mod diagnostic;
 #[cfg(test)]
 mod tests;
 mod token;
@@ -13,6 +15,10 @@ use uuid::Uuid;
 
 pub use token::Token;
 pub use tracing_lance_history::TraceRow;
+
+/// Exact `tracing` target for caller-side operation events (feature `diagnostics`).
+/// Select events only, and send them to a sink independent of capture.
+pub const DIAGNOSTIC_TARGET: &str = "tracing_lance::diagnostic";
 
 /// Safe classifications only. Display gives a short code, without a path,
 /// original argument, token, payload, or backend error chain.
@@ -199,6 +205,13 @@ impl Reader {
 
     /// Like [`Reader::open`], with explicit observation options.
     pub fn open_with_options(path: &Path, expected_generation: Uuid, start: Start, mode: Mode, options: ReaderOptions) -> Result<Self> {
+        let result = Self::open_inner(path, expected_generation, start, mode, options);
+        #[cfg(feature = "diagnostics")]
+        diagnostic::open(&result, start, mode);
+        result
+    }
+
+    fn open_inner(path: &Path, expected_generation: Uuid, start: Start, mode: Mode, options: ReaderOptions) -> Result<Self> {
         outside_runtime()?;
         let (examined, seeking) = match start {
             Start::Beginning => (0, None),
@@ -359,6 +372,8 @@ impl Reader {
             }
             Err(error) => {
                 self.failed = Some(error);
+                #[cfg(feature = "diagnostics")]
+                diagnostic::failed("probe", error);
                 Err(error)
             }
         }
@@ -393,6 +408,8 @@ impl Reader {
         self.can_probe_idle = self.once.is_none() && matches!(step, Ok(Step::AtTip(_)));
         if let Err(error) = step {
             self.failed = Some(error);
+            #[cfg(feature = "diagnostics")]
+            diagnostic::failed("poll", error);
         }
         step
     }

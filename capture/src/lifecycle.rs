@@ -26,6 +26,13 @@ fn mkdir(path: &Path) -> Result<()> {
 
 /// Create an exclusive new capture root, including an empty queryable Lance table.
 pub fn initialize(path: &Path, id: Uuid) -> Result<()> {
+    let result = initialize_inner(path, id);
+    #[cfg(feature = "diagnostics")]
+    crate::diagnostic::initialize(&result);
+    result
+}
+
+fn initialize_inner(path: &Path, id: Uuid) -> Result<()> {
     let parent = path.parent().ok_or(Error::Invalid)?;
     let p = fs::metadata(parent)?;
     if id.is_nil()
