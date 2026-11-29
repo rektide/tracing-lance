@@ -7,7 +7,7 @@ status: local-process-kill-qualified
 generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
 updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-29 }
 sources:
-  - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Point users to opt-in caller diagnostics and local routing examples }
+  - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Point users to opt-in diagnostics and the benchmark's hardware counter modes }
   - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: Connect reader users to the timeline experiment collection }
   - { resource: 'opencode://ses_dd6bdc959ffed4D7a2PfGlAOLW', title: Locate the checked local Criterion benchmarks and Cargo workflow }
   - { resource: 'opencode://ses_ddef207cfffe8OAl0jZktELvGq', title: Port MemWAL and implement the tracing layer, independent schedules and recovery tests }
@@ -69,3 +69,5 @@ Use the read-only `tracing-lance-reader` library or the [`tracing-lance tail` co
 ## Measure local capture and replay
 
 The [Criterion `local_io` suite](capture/benches/README.md) measures caller time, the WAL reply, and exact resume from retained or retired segments. It checks the work in optimized builds and is separate from the [latency experiment through SQLite commit](experiments/timeline-latency/README.md).
+
+On supported Linux hosts, set `TRACING_LANCE_PERF=instructions` or `TRACING_LANCE_PERF=cycles` to [count user-space hardware events](capture/benches/README.md#count-user-space-instructions-or-cycles) instead of wall time.
