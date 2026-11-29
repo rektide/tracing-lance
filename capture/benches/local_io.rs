@@ -293,6 +293,7 @@ fn local_io(c: &mut Criterion) {
     let mut group = flat_group(c, "replay_v1", Throughput::Elements(SUFFIX_ROWS));
     group.bench_function("wal_after65", |b| {
         let fixture = fixture.get_or_insert_with(ReplayFixture::seed);
+        assert!(!fixture.archived, "WAL replay requires a fixture that has not retired");
         b.iter_custom(|iters| sum_elapsed(iters, || fixture.resume()));
     });
     group.bench_function("archive_after65", |b| {
@@ -301,6 +302,7 @@ fn local_io(c: &mut Criterion) {
         if !fixture.archived {
             fixture.retire();
         }
+        assert!(fixture.archived, "archive replay requires a fully retired fixture");
         b.iter_custom(|iters| sum_elapsed(iters, || fixture.resume()));
     });
     group.finish();
