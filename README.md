@@ -20,7 +20,7 @@ sources:
 
 [`tracing-lance`](capture/README.md) is a `tracing_subscriber::Layer` for Rust applications. It queues selected events and span opens/closes for a local WAL writer. A separate worker periodically copies sealed batches to **`events.lance`**, an ordinary queryable Lance table. Cleanup runs on its own cadence and removes old WAL only after verifying the corresponding table rows. No global subscriber is installed.
 
-**Start here for the [four reader and timeline experiments](experiments/README.md):** crash recovery, backpressure, latency through commit, and lost replies. The guide links the recorded results and gives the [recommended first consumer build and its acceptance test](experiments/README.md#first-build-and-its-acceptance-test).
+The [local timeline implementation RFC](design/timeline/implementation0.gpt62a.md) proposes a queryable SQLite consumer and a [four-wave build roadmap](design/timeline/implementation0.gpt62a.md#delivery-waves). The [reader and timeline experiments](experiments/README.md) supply the evidence on crash recovery, backpressure, latency through commit, and lost replies.
 
 ```rust
 use std::time::Duration;

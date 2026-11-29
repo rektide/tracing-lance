@@ -25,6 +25,8 @@ sources:
 
 ## First build and its acceptance test
 
+The [implementation RFC](../design/timeline/implementation0.gpt62a.md) specifies the command, public SQL views, recovery rules and [delivery waves](../design/timeline/implementation0.gpt62a.md#delivery-waves).
+
 Start with finite replay through the [existing reader](../reader/README.md#library) into a queryable SQLite database. Bind the input to the configured capture root and generation. For each row in order, update the span or event and save its supplied `tl1` token in the same transaction. On restart, open after the token stored in that database. Use `(capture_id, span_id)` for a span and the event’s `parent_id` to attach it; preserve “no close observed” even when every sealed row has been accepted.
 
 The first end-to-end test has a concrete answer: open A, open B, record an event on A, close A. Kill the consumer on either side of the event commit, retire the segment, and restart. Both runs must show **one event on A, A closed, B with no observed close, and token 4**. Then add follow on the same acceptance path and check that the final seal reaches the view without a later write.
