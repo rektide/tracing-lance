@@ -7,6 +7,7 @@ status: local-process-observation
 generated: { by: 'model:openai/gpt-6.2-astra#high', at: 2026-11-29 }
 sources:
   - { resource: 'opencode://ses_ddb47e21bffesoFWiJiq2rz2eI', title: Build the synthetic capture and transactional sink and run the two kill boundaries across unlink }
+  - { resource: 'opencode://ses_ddaa4a1adffeWS3PxBITCTM8KF', title: Package the original crash evidence and verify a fresh acceptance run }
   - { resource: /design/reader/kubeless-assessment-handoff0.gpt62s.md, title: Question about distinguishing an uncertain outcome from durable acceptance }
   - { resource: /design/reader/handoff0.gpt62s.md, title: Proposed SQLite witness and overlapping-span timeline }
   - { resource: /reader/README.md, title: Exclusive resume and read authority across hot and retired ranges }
@@ -48,18 +49,8 @@ After unlink the driver opened each SQLite file, checked `integrity_check` and c
 
 ## Reuse this witness
 
-From `/home/rektide/src/tracing-lance` in this checkout:
+The [checked-in acceptance experiment](../../experiments/timeline-acceptance/README.md) has build and rerun commands and the exact transcript, ACK logs and four hot frames from `run-78l587xo`. It does not depend on the original ignored scratch.
 
-```sh
-umask 077
-S="$PWD/.test-agent/timeline-acceptance"
-bash "$S/build.sh"                 # optional: relink fixture.rs against recorded target/debug/deps
-python3 "$S/run.py"                 # fresh private run-*, generation and databases; assertions enabled
-cat "$S/run-78l587xo/transcript.txt" # the run reported here
-```
-
-The ignored scratch directory holds `README.md`, `fixture.rs`, `fixture`, `sink.py`, `run.py`, `build.sh`; `run-78l587xo/` retains the bound retired root, `hot.jsonl`, `cold.jsonl`, three databases, ACK logs and phase stderr. The driver runs `fixture seed ABS_ROOT GEN`, then `target/debug/tracing-lance tail --root ABS_ROOT --generation GEN --once | python3 sink.py DB GEN [--at 3 --stop pre|post]` under process control, then `fixture retire ABS_ROOT GEN`. It restarts with `--once --after TOKEN` only after checking the floor and directory. The build script records the exact rlib names; local scratch and binaries aren't part of the checkpoint.
-
-For the pressure/latency waves: the same `sink.py DB GEN --delay-ms N` delays each parsed frame before its transaction. Its ACK records `parsed` and `committed` on the host monotonic nanosecond clock; drain that output separately to avoid creating an accidental second bottleneck. For a held transaction `--stop pre --at N` parks until signaled. The [earlier paired trial](probe-trial0.gpt62a.md#two-followers-same-final-rename) supplies the interactive one-row-per-flush writer and `head.tip` rename bracket; its unparented events are supported by this sink. Use a new root and database for new traffic. Keep ordinal completeness checks as well as separate seal-to-parse and parse-to-commit measurements.
+For the pressure/latency waves: the [shared sink](../../experiments/common/sink.py) delays each parsed frame before its transaction with `--delay-ms N`. Its ACK records `parsed` and `committed` on the host monotonic nanosecond clock; drain that output separately to avoid creating an accidental second bottleneck. For a held transaction `--stop pre --at N` parks until signaled. The [earlier paired trial](probe-trial0.gpt62a.md#two-followers-same-final-rename) supplies the interactive one-row-per-flush writer and `head.tip` rename bracket; its unparented events are supported by this sink. Use a new root and database for new traffic. Keep ordinal completeness checks as well as separate seal-to-parse and parse-to-commit measurements.
 
 **Limit:** two sink process kills on one synthetic, stopped four-row source; cooperating producer, one writer per SQLite file. This establishes the [assessment's uncertain-outcome distinction](kubeless-assessment-handoff0.gpt62s.md#prospective-consumer-questions-not-findings) for local transactional effects. It does not cover machine power loss, side effects outside SQLite, a general unmatched-span policy, producer loss before sealing, a reader racing cleanup mid-copy, a full pipe, or follow-mode wake latency. No architecture comparison was run.

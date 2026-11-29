@@ -7,6 +7,7 @@ status: local-process-observation
 generated: { by: 'model:openai/gpt-6.2-astra#high', at: 2026-11-29 }
 sources:
   - { resource: 'opencode://ses_ddb3ea8c0ffeAaEDY647WTZYO4', title: Run and verify the paired sparse and burst comparisons through SQLite commit }
+  - { resource: 'opencode://ses_ddaa4a1adffeWS3PxBITCTM8KF', title: Package paired timing snapshots and check reanalysis and reruns }
   - { resource: /design/reader/timeline-acceptance0.gpt62a.md, title: Transactional sink and restart across retirement }
   - { resource: /design/reader/timeline-pressure0.gpt62a.md, title: In-flight ownership and limitations of pipe-based measurements }
   - { resource: /design/reader/probe-trial0.gpt62a.md, title: Original sparse source schedule and final-rename sampler }
@@ -80,16 +81,6 @@ Separately reran all four [CLI wait tests](../../reader/cli/src/wait/tests.rs): 
 
 ## Reproduce and decide
 
-From `/home/rektide/src/tracing-lance`, with the prior waves' local fixtures:
-
-```sh
-umask 077
-S="$PWD/.test-agent/timeline-latency"
-taskset -c 0-3 python3 "$S/run.py"           # new private run-*; all three pairs
-python3 "$S/stats.py" "$S/run-a0c7tzvh"      # recompute this receipt from the recorded rows
-target/debug/deps/tracing_lance-40ab5befe6628cf5 'wait::tests::' --test-threads=1
-```
-
-Ignored scratch contains `run.py`, `stats.py` and `run-a0c7tzvh/{sparse,burst,deep}/` with bound roots, `rows.json` (raw monotonic ns), finite JSONL, ACKs, stderr and SQLite files. All children inherited CPUs 0–3; one local Btrfs system, Linux `7.1.0-debplus.1`, Rust 1.99.0, Lance 14.0.3, Python 3.14.6, SQLite 3.53.4. Reused dev CLI SHA-256 `41f6add23c4f72ae7c54f3f35b62b426e36bd6743877e950c0251d6b13ca01e4`, `follow-probe-ab/sparse` SHA-256 `0a3797b8b82dd0d5d02bf8b34198642b90d52572c6fdbc4c17cd6b81ea4af3bb`, and `timeline-acceptance/sink.py` SHA-256 `b31eeaf6794a9254f70d0b304756c7ebf55122baf19efe0ec61425853efe7f37`. The paired processes share storage, caches and scheduler. One stream per condition; no population tail estimate, idle CPU measurement, large archive, concurrent retirement, or crash in this timing run. The [acceptance](timeline-acceptance0.gpt62a.md) and [pressure](timeline-pressure0.gpt62a.md) trials test those respective failure and ownership boundaries separately.
+The [checked-in timing experiment](../../experiments/timeline-latency/README.md) has commands for a fresh run and for recalculating this table from the original `run-a0c7tzvh` snapshots (raw monotonic nanoseconds). All children in the recorded run inherited CPUs 0–3; one local Btrfs system, Linux `7.1.0-debplus.1`, Rust 1.99.0, Lance 14.0.3, Python 3.14.6, SQLite 3.53.4. Reused dev CLI SHA-256 `41f6add23c4f72ae7c54f3f35b62b426e36bd6743877e950c0251d6b13ca01e4`, `follow-probe-ab/sparse` SHA-256 `0a3797b8b82dd0d5d02bf8b34198642b90d52572c6fdbc4c17cd6b81ea4af3bb`, and `timeline-acceptance/sink.py` SHA-256 `b31eeaf6794a9254f70d0b304756c7ebf55122baf19efe0ec61425853efe7f37`. The paired processes share storage, caches and scheduler. One stream per condition; no population tail estimate, idle CPU measurement, large archive, concurrent retirement, or crash in this timing run. The [acceptance](timeline-acceptance0.gpt62a.md) and [pressure](timeline-pressure0.gpt62a.md) trials test those respective failure and ownership boundaries separately.
 
 **Decision:** keep the simple loop and select the existing probe when sparse wake latency matters. Set a consumer seal-to-commit budget and idle CPU budget before changing drive policy: [strict probe previously cost more at idle](probe-trial0.gpt62a.md#cost-at-a-stopped-retired-three-row-root). Repeat on representative archive size, retirement traffic and sink service. If sparse rows miss the budget while prior-service overlap is negligible, isolate wake versus validation and compare another wake mechanism only at matched full-check cadence and matched correctness. If rows accumulate faster than commits, measure sink service and allowable batching or admission limits before touching wake. A separate driver would need a concrete duty that must progress while output is blocked and evidence the loop cannot meet it; these timers neither discharge such a duty nor change who owns the transaction.

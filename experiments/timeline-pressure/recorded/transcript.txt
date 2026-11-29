@@ -1,0 +1,51 @@
+run /home/rektide/src/tracing-lance/.test-agent/timeline-pressure/run-joowhnxh generation 374214bb-9739-4b15-9775-61728ab7d13d affinity [0, 1, 2, 3]
+seed seed Progress { enqueued: 193, dropped: 0, wal_ordinal: 193, table_ordinal: 0, unmaterialized_bytes: 221485, retired_segment: 0, maintenance_errors: 0, wal_failed: false } 
+source {'tip': {'seq': 4, 'end': 193}, 'phase': 'Idle'} {'point': {'seq': 0, 'end': 0}, 'deleting': False} seals [{'generation': '374214bb-9739-4b15-9775-61728ab7d13d', 'seq': 1, 'previous': 0, 'end': 64, 'sealed_us': 1795912834212997}, {'generation': '374214bb-9739-4b15-9775-61728ab7d13d', 'seq': 2, 'previous': 64, 'end': 128, 'sealed_us': 1795912834289184}, {'generation': '374214bb-9739-4b15-9775-61728ab7d13d', 'seq': 3, 'previous': 128, 'end': 192, 'sealed_us': 1795912834364369}, {'generation': '374214bb-9739-4b15-9775-61728ab7d13d', 'seq': 4, 'previous': 192, 'end': 193, 'sealed_us': 1795912834438285}]
+jsonl 248675 sha256 38a786d735b86d33e6b1fc1a108718cdb8f890c65a00d270563b27e56a5a7bb5 page2 95664 n72,73 4096 16771
+ref cli 3018003 sink 3018004 token None
+ref.sqlite prefix 193 events 190 reserved_by_sink False
+direct-keep cli None sink 3018084 token None
+direct-keep PAGE 1 64 count=64; PAGE 65 128 count=64; PARK pre n=71 in_transaction=True
+direct-keep.sqlite prefix 70 events 68 reserved_by_sink True
+pipe-keep cli 3019742 sink 3019743 token None
+pipe-keep pipe_bytes 8192 capacity 8192 wchan anon_pipe_write sys_write_fd 0x3 count 16771 full72 4096 prefix73 4096
+pipe-keep.sqlite prefix 70 events 68 reserved_by_sink True
+direct-drop cli None sink 3019751 token None
+direct-drop PAGE 1 64 count=64; PAGE 65 128 count=64; PARK pre n=71 in_transaction=True
+direct-drop.sqlite prefix 70 events 68 reserved_by_sink True
+direct-kill cli None sink 3019762 token None
+direct-kill PAGE 1 64 count=64; PAGE 65 128 count=64; PARK pre n=71 in_transaction=True
+direct-kill.sqlite prefix 70 events 68 reserved_by_sink True
+pipe-kill cli 3019773 sink 3019774 token None
+pipe-kill pipe_bytes 8192 capacity 8192 wchan anon_pipe_write sys_write_fd 0x3 count 16771 full72 4096 prefix73 4096
+pipe-kill.sqlite prefix 70 events 68 reserved_by_sink True
+exclusive gate acquired while all parked
+retire retire Progress { enqueued: 0, dropped: 0, wal_ordinal: 193, table_ordinal: 193, unmaterialized_bytes: 0, retired_segment: 4, maintenance_errors: 0, wal_failed: false } 
+source {'tip': {'seq': 4, 'end': 193}, 'phase': 'Idle'} {'point': {'seq': 4, 'end': 193}, 'deleting': False} seals []
+direct-keep PAGE 1 64 count=64; PAGE 65 128 count=64; PARK pre n=71 in_transaction=True
+direct-keep.sqlite prefix 70 events 68 reserved_by_sink True
+pipe-keep pipe_bytes 8192 capacity 8192 wchan anon_pipe_write sys_write_fd 0x3 count 16771 full72 4096 prefix73 4096
+pipe-keep.sqlite prefix 70 events 68 reserved_by_sink True
+direct-drop PAGE 1 64 count=64; PAGE 65 128 count=64; PARK pre n=71 in_transaction=True
+direct-drop.sqlite prefix 70 events 68 reserved_by_sink True
+direct-kill PAGE 1 64 count=64; PAGE 65 128 count=64; PARK pre n=71 in_transaction=True
+direct-kill.sqlite prefix 70 events 68 reserved_by_sink True
+pipe-kill pipe_bytes 8192 capacity 8192 wchan anon_pipe_write sys_write_fd 0x3 count 16771 full72 4096 prefix73 4096
+pipe-kill.sqlite prefix 70 events 68 reserved_by_sink True
+end direct-keep 0 None
+direct-keep.sqlite prefix 193 events 190 reserved_by_sink False
+end pipe-keep 0 0
+pipe-keep.sqlite prefix 193 events 190 reserved_by_sink False
+end direct-drop 0 None
+direct-drop.sqlite prefix 70 events 68 reserved_by_sink False
+direct-drop-reopen cli None sink 3021694 token tl1:374214bb-9739-4b15-9775-61728ab7d13d:70
+direct-drop.sqlite prefix 193 events 190 reserved_by_sink False
+end direct-kill -9 None
+direct-kill.sqlite prefix 70 events 68 reserved_by_sink False
+direct-kill-reopen cli None sink 3023628 token tl1:374214bb-9739-4b15-9775-61728ab7d13d:70
+direct-kill.sqlite prefix 193 events 190 reserved_by_sink False
+end pipe-kill -9 1
+pipe-kill.sqlite prefix 70 events 68 reserved_by_sink False
+pipe-kill-reopen cli 3023696 sink 3023697 token tl1:374214bb-9739-4b15-9775-61728ab7d13d:70
+pipe-kill.sqlite prefix 193 events 190 reserved_by_sink False
+PASS ref + 5 treatments, complete prefixes/effects and terminal cursor

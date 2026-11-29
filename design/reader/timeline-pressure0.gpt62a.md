@@ -7,6 +7,7 @@ status: local-process-observation
 generated: { by: 'model:openai/gpt-6.2-astra#high', at: 2026-11-29 }
 sources:
   - { resource: 'opencode://ses_ddb4421a3ffe6jVCVfVBNasox6', title: Run direct and saturated-pipe trials with concurrent retirement and compare their SQLite prefixes }
+  - { resource: 'opencode://ses_ddaa4a1adffeWS3PxBITCTM8KF', title: Preserve the original pipe measurements and verify a fresh six-arm run }
   - { resource: /design/reader/timeline-acceptance0.gpt62a.md, title: Four-row timeline sink and ambiguous commit control }
   - { resource: /design/reader/kubeless-assessment-handoff0.gpt62s.md, title: Ownership questions and revision-bound drive and custody precedents }
   - { resource: /reader/README.md, title: Contract for page ownership and resumption }
@@ -65,18 +66,8 @@ The [Walcap/Kubeless comparison](kubeless-assessment-handoff0.gpt62s.md#walcap-p
 
 ## Reproduce and hand off to timing
 
-From this checkout, on x86-64 Linux with same-user access to child `/proc`, 4 KiB pages and the local build artifacts:
+The [checked-in pressure experiment](../../experiments/timeline-pressure/README.md) has build and rerun commands and preserves the transcript, pipe measurement and selected frame bytes from `run-joowhnxh`. The original driver used CPUs 0–3; Linux `7.1.0-debplus.1`, Btrfs, Rust 1.99.0, Lance 14.0.3, Python 3.14.6, SQLite 3.53.4. Same dev CLI as wave 1, SHA-256 `41f6add23c4f72ae7c54f3f35b62b426e36bd6743877e950c0251d6b13ca01e4`.
 
-```sh
-umask 077
-S="$PWD/.test-agent/timeline-pressure"
-bash "$S/build.sh"                    # optional: relink the two scratch adapters
-python3 "$S/run.py"                    # fresh root, generation, files; keep assertions enabled
-cat "$S/run-joowhnxh/transcript.txt"   # recorded run, including PIDs and observations
-```
-
-Ignored scratch: `fixture.rs` (wave 1 seed/retire adapted to four seals), `direct.rs`, `sink.py`, `build.sh`, `run.py`; `run-joowhnxh/` retains the bound cold root, hot frames, pipe samples, six databases, ACKs and stderr. The driver used CPUs 0–3; Linux `7.1.0-debplus.1`, Btrfs, Rust 1.99.0, Lance 14.0.3, Python 3.14.6, SQLite 3.53.4. Same dev CLI as wave 1, SHA-256 `41f6add23c4f72ae7c54f3f35b62b426e36bd6743877e950c0251d6b13ca01e4`. Local build script names the rlibs and linker. These private scratch files do not ship with the receipt.
-
-**Wave 3:** use the [paired sparse writer and `head.tip` sampler](probe-trial0.gpt62a.md#two-followers-same-final-rename) in `.test-agent/follow-probe-ab/` and the normal buffered `.test-agent/timeline-acceptance/sink.py DB GEN [--delay-ms N]` on each follower. Avoid this pressure harness's byte-at-a-time read, `SIGSTOP`, and `/proc` sampling for latency. Join `parsed` and `committed` monotonic nanoseconds to the seal bracket by generation and ordinal; report seal-to-parse and seal-to-commit bounds, and per-row commit-minus-parse, before taking quantiles. Queueing from earlier transactions can appear **before parse**. Drain ACKs independently; compare full effects, tokens and final seal without a later wake. Keep warm-up, source cadence, sink delay, transaction mode, pipe size, and full-validation cadence explicit (strict on both gives 250 ms). Distinguish a sparse no-backlog comparison from an independently paced producer under pressure; waiting for both commits before the next seal cannot test accumulating backlog.
+**Wave 3:** use the [paired timing harness](../../experiments/timeline-latency/README.md) with the normal buffered sink on each follower. Avoid this pressure harness's byte-at-a-time read, `SIGSTOP`, and `/proc` sampling for latency. Join `parsed` and `committed` monotonic nanoseconds to the seal bracket by generation and ordinal; report seal-to-parse and seal-to-commit bounds, and per-row commit-minus-parse, before taking quantiles. Queueing from earlier transactions can appear **before parse**. Drain ACKs independently; compare full effects, tokens and final seal without a later wake. Keep warm-up, source cadence, sink delay, transaction mode, pipe size, and full-validation cadence explicit (strict on both gives 250 ms). Distinguish a sparse no-backlog comparison from an independently paced producer under pressure; waiting for both commits before the next seal cannot test accumulating backlog.
 
 **Limits:** one deliberately sized synthetic cut; one local process trial per treatment. No RSS or rate measurement, power-loss test, external effects, live watch timing, or asynchronous driver-detach implementation. Other frame sizes, reader buffering, pipe capacities and batching move the observed offsets. They do not turn partial bytes or an examined page into a committed prefix.

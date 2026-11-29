@@ -1,0 +1,17 @@
+run /home/rektide/src/tracing-lance/.test-agent/timeline-acceptance/run-78l587xo generation 4aa76434-1174-44fa-9cdb-d8bacb47fe38
+seed 0 seed Progress { enqueued: 4, dropped: 0, wal_ordinal: 4, table_ordinal: 0, unmaterialized_bytes: 899, retired_segment: 0, maintenance_errors: 0, wal_failed: false } 
+hot {'tip': {'seq': 1, 'end': 4}, 'phase': 'Idle'} {'point': {'seq': 0, 'end': 0}, 'deleting': False} ['segment-0000000000000001'] ['18446744073709551614.manifest']
+seal {'generation': '4aa76434-1174-44fa-9cdb-d8bacb47fe38', 'seq': 1, 'previous': 0, 'end': 4, 'sealed_us': 1795912525523191}
+reference after None cli_pid 2881200 rc 0 sink_pid 2881201 rc 0 acks [1, 2, 3, 4] 
+reference.sqlite prefix 4 spans [('7219d474-f936-4098-95ad-06497c291195', 1, 'A', 1, 4), ('7219d474-f936-4098-95ad-06497c291195', 2, 'B', 2, None)] events [('4aa76434-1174-44fa-9cdb-d8bacb47fe38', 3, '7219d474-f936-4098-95ad-06497c291195', 1, '[["message","synthetic mark"]]')] cursor [('4aa76434-1174-44fa-9cdb-d8bacb47fe38', 4, 'tl1:4aa76434-1174-44fa-9cdb-d8bacb47fe38:4')]
+pre after None cli_pid 2881208 rc 0 sink_pid 2881209 rc -9 acks [1, 2] PARK pre n=3 in_transaction=True
+post after None cli_pid 2881215 rc 0 sink_pid 2881216 rc -9 acks [1, 2] PARK post n=3 in_transaction=False
+retire 0 retire Progress { enqueued: 0, dropped: 0, wal_ordinal: 4, table_ordinal: 4, unmaterialized_bytes: 0, retired_segment: 1, maintenance_errors: 0, wal_failed: false } 
+cold {'tip': {'seq': 1, 'end': 4}, 'phase': 'Idle'} {'point': {'seq': 1, 'end': 4}, 'deleting': False} [] ['18446744073709551613.manifest', '18446744073709551614.manifest']
+pre.sqlite prefix 2 spans [('7219d474-f936-4098-95ad-06497c291195', 1, 'A', 1, None), ('7219d474-f936-4098-95ad-06497c291195', 2, 'B', 2, None)] events [] cursor [('4aa76434-1174-44fa-9cdb-d8bacb47fe38', 2, 'tl1:4aa76434-1174-44fa-9cdb-d8bacb47fe38:2')]
+pre-resume after tl1:4aa76434-1174-44fa-9cdb-d8bacb47fe38:2 cli_pid 2881240 rc 0 sink_pid 2881241 rc 0 acks [3, 4] 
+pre.sqlite prefix 4 spans [('7219d474-f936-4098-95ad-06497c291195', 1, 'A', 1, 4), ('7219d474-f936-4098-95ad-06497c291195', 2, 'B', 2, None)] events [('4aa76434-1174-44fa-9cdb-d8bacb47fe38', 3, '7219d474-f936-4098-95ad-06497c291195', 1, '[["message","synthetic mark"]]')] cursor [('4aa76434-1174-44fa-9cdb-d8bacb47fe38', 4, 'tl1:4aa76434-1174-44fa-9cdb-d8bacb47fe38:4')]
+post.sqlite prefix 3 spans [('7219d474-f936-4098-95ad-06497c291195', 1, 'A', 1, None), ('7219d474-f936-4098-95ad-06497c291195', 2, 'B', 2, None)] events [('4aa76434-1174-44fa-9cdb-d8bacb47fe38', 3, '7219d474-f936-4098-95ad-06497c291195', 1, '[["message","synthetic mark"]]')] cursor [('4aa76434-1174-44fa-9cdb-d8bacb47fe38', 3, 'tl1:4aa76434-1174-44fa-9cdb-d8bacb47fe38:3')]
+post-resume after tl1:4aa76434-1174-44fa-9cdb-d8bacb47fe38:3 cli_pid 2881245 rc 0 sink_pid 2881246 rc 0 acks [4] 
+post.sqlite prefix 4 spans [('7219d474-f936-4098-95ad-06497c291195', 1, 'A', 1, 4), ('7219d474-f936-4098-95ad-06497c291195', 2, 'B', 2, None)] events [('4aa76434-1174-44fa-9cdb-d8bacb47fe38', 3, '7219d474-f936-4098-95ad-06497c291195', 1, '[["message","synthetic mark"]]')] cursor [('4aa76434-1174-44fa-9cdb-d8bacb47fe38', 4, 'tl1:4aa76434-1174-44fa-9cdb-d8bacb47fe38:4')]
+PASS bytes 1451 sha256 67c13b2e300e1b402e84153975ffed331479248c6b1a121a846c50fbd1335975
