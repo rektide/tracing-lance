@@ -1,4 +1,4 @@
-use criterion::{Criterion, SamplingMode, Throughput, criterion_group, criterion_main};
+use criterion::{BenchmarkGroup, Criterion, SamplingMode, Throughput, criterion_group, criterion_main, measurement::WallTime};
 use serde_json::{Value, json};
 use std::{
     fs, io,
@@ -158,7 +158,9 @@ fn checked_full_replay(root: &Path, generation: Uuid, count: u64) -> Vec<Record>
     let capture_id = &records[0].row.capture_id;
     assert!(!Uuid::parse_str(capture_id).unwrap().is_nil());
     let mut previous_span = 0;
-    for (job, group) in records.chunks_exact(ROWS_PER_GROUP as usize).enumerate() {
+    let (groups, remainder) = records.as_chunks::<{ ROWS_PER_GROUP as usize }>();
+    assert!(remainder.is_empty(), "capture ended with an incomplete group");
+    for (job, group) in groups.iter().enumerate() {
         let job = job as u64;
         let span = group[0].row.span_id.expect("span open has an id");
         assert!(span > previous_span);
@@ -267,25 +269,28 @@ fn sum_elapsed(iterations: u64, mut once: impl FnMut() -> Duration) -> Duration 
     (0..iterations).map(|_| once()).sum()
 }
 
+fn flat_group<'a>(c: &'a mut Criterion, name: &str, unit: Throughput) -> BenchmarkGroup<'a, WallTime> {
+    let mut group = c.benchmark_group(name);
+    group.sampling_mode(SamplingMode::Flat).throughput(unit);
+    group
+}
+
 fn local_io(c: &mut Criterion) {
-    let mut group = c.benchmark_group("capture_v1");
-    group.throughput(Throughput::Elements(EMIT_ROWS));
+    let mut group = flat_group(c, "capture_v1", Throughput::Elements(EMIT_ROWS));
     group.bench_function("emit32", |b| b.iter_custom(|iters| sum_elapsed(iters, capture_iteration::<false>)));
     group.bench_function("emit32_flush", |b| b.iter_custom(|iters| sum_elapsed(iters, capture_iteration::<true>)));
     group.finish();
 
     let bytes: [[u8; PAYLOAD_BYTES]; APPEND_ROWS] = std::array::from_fn(|i| std::array::from_fn(|j| (i + j) as u8));
     let slices = std::array::from_fn(|i| bytes[i].as_slice());
-    let mut group = c.benchmark_group("memwal_v1");
-    group.throughput(Throughput::Bytes((APPEND_ROWS * PAYLOAD_BYTES) as u64));
+    let mut group = flat_group(c, "memwal_v1", Throughput::Bytes((APPEND_ROWS * PAYLOAD_BYTES) as u64));
     group.bench_function("first_append_32x256", |b| {
         b.iter_custom(|iters| sum_elapsed(iters, || append_iteration(&slices)))
     });
     group.finish();
 
     let mut fixture = None;
-    let mut group = c.benchmark_group("replay_v1");
-    group.throughput(Throughput::Elements(SUFFIX_ROWS));
+    let mut group = flat_group(c, "replay_v1", Throughput::Elements(SUFFIX_ROWS));
     group.bench_function("wal_after65", |b| {
         let fixture = fixture.get_or_insert_with(ReplayFixture::seed);
         b.iter_custom(|iters| sum_elapsed(iters, || fixture.resume()));
@@ -307,7 +312,6 @@ fn local_io(c: &mut Criterion) {
 criterion_group! {
     name = benches;
     config = Criterion::default()
-        .sampling_mode(SamplingMode::Flat)
         .sample_size(10)
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(3));
