@@ -3,3 +3,7 @@
 .dolt/
 *.db
 .beads-credential-key
+
+# Private experiment runs and local Rust builds.
+/.test-agent/
+/target/
