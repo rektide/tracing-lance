@@ -355,7 +355,9 @@ impl Reader {
     /// may race the sample. Keep an independent deadline for full polls.
     ///
     /// `true` stays latched until `poll` is called. The probe does not advance
-    /// the cursor or validate a new window. A source error stops this handle.
+    /// the cursor, validate a new window, or acquire the read gate. A source
+    /// error stops this handle. With `diagnostics`, the first latched failure
+    /// can invoke tracing subscriber callbacks synchronously before return.
     pub fn needs_poll(&mut self) -> Result<bool> {
         outside_runtime()?;
         if let Some(error) = self.failed {
@@ -395,8 +397,10 @@ impl Reader {
         Ok(floor != window.view.floor || head != window.head || self.seen_floor != window.view.floor || self.seen_head != window.head)
     }
 
-    /// Do bounded read work, without deliberate waits or downstream callbacks.
-    /// An error stops this handle; previously returned pages remain valid.
+    /// Do bounded read work without deliberately waiting or calling a row sink.
+    /// A source error stops this handle; previously returned pages remain valid.
+    /// With `diagnostics`, the first latched failure can invoke tracing
+    /// subscriber callbacks synchronously, after any read gate is released.
     /// OS and dataset metadata/I/O costs are not bounded by the page size.
     pub fn poll(&mut self) -> Result<Step> {
         outside_runtime()?;

@@ -7,7 +7,7 @@ status: locally-verified
 generated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-28 }
 updated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-29 }
 sources:
-  - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Document optional reader diagnostics and once-only failure events }
+  - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Document optional reader diagnostics, once-only failures, and subscriber callback timing }
   - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: 'Link the crash, pressure and latency witnesses for a local timeline sink' }
   - { resource: 'opencode://ses_dde5b54a0ffefdBmEOPyMVesmK', title: Implement the split, qualify live and resumed reads, and verify old capture roots in place }
   - { resource: 'opencode://ses_dde3055fdffeuorF9N1JostoRX', title: Implement and test reader options for archive endpoint checks and newer-head polling }
@@ -55,7 +55,7 @@ Each stdout frame is one compact UTF-8 JSON object followed by LF, with `generat
 
 ## Library
 
-Depend on `tracing-lance-reader` at the workspace path or reviewed revision. Run and drop it on a blocking thread outside Tokio. `Reader::open(&Path, Uuid, Start, Mode) -> Result<Reader, ReadError>` validates the root and opening cut. `Reader::poll(&mut self) -> Result<Step, ReadError>` runs no user callback, does not deliberately sleep, and returns no borrowed storage handles. Consumer code decides when to retry, stop, or save a position. For example, a finite resume with sink-managed acceptance:
+Depend on `tracing-lance-reader` at the workspace path or reviewed revision. Run and drop it on a blocking thread outside Tokio. `Reader::open(&Path, Uuid, Start, Mode) -> Result<Reader, ReadError>` validates the root and opening cut. `Reader::poll(&mut self) -> Result<Step, ReadError>` does not call a row sink or deliberately sleep, and returns no borrowed storage handles. Consumer code decides when to retry, stop, or save a position. For example, a finite resume with sink-managed acceptance:
 
 ```rust
 use std::{path::Path, thread, time::Duration};
@@ -98,7 +98,7 @@ fn replay(
 
 `Reader::needs_poll(&mut self) -> Result<bool, ReadError>` is optional for Follow waiters. After a full `AtTip`, it checks the source bindings and samples the retirement floor and sealed tip without reopening Lance or taking the gate lock. `false` means those two points still match the validated cut, **not** that the source has been validated again. The head's writer phase and the floor's deletion flag are not read boundaries. `true` means call `poll` and remains set until then; the probe never advances the cursor. Call on the same blocking thread as `poll`, and keep an independent monotonic deadline to call `poll` regardless of probe results: a Lance-only change can leave both points unchanged. A direct `poll` always retains its full semantics; `Once` cannot use the shortcut.
 
-The reader library's own default-off `diagnostics` feature emits root `reader.open` and once-per-handle `reader.failed` events on the caller's dispatch. Busy retries, successful idle checks and rows stay silent. See [operation fields and sink routing](../capture/routing.md#operation-events). This adds no CLI flags or output.
+The reader library's own default-off `diagnostics` feature emits root `reader.open` and once-per-handle `reader.failed` events on the caller's dispatch. A first latched failure from `poll` or `needs_poll` can call the subscriber synchronously before returning. `poll` releases any read gate first; `needs_poll` never acquires it. Busy retries, successful idle checks and rows stay silent. See [operation fields and sink routing](../capture/routing.md#operation-events). This adds no CLI flags or output.
 
 ## What authorizes a read
 
