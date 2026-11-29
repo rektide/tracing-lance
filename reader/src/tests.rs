@@ -270,7 +270,6 @@ fn probe_latches_work_without_installing_its_samples() {
     assert_eq!(follow.needs_poll(), Err(ReadError::InconsistentHistory), "floor cannot lie beyond head");
 }
 
-#[cfg(feature = "diagnostics")]
 #[test]
 fn caller_diagnostics_open_and_latch_once() {
     use crate::DIAGNOSTIC_TARGET;
@@ -352,6 +351,10 @@ fn caller_diagnostics_open_and_latch_once() {
         }
     });
     let actual = recorder.0.lock().unwrap();
+    if !cfg!(feature = "diagnostics") {
+        assert!(actual.is_empty(), "the default reader emits no operation events");
+        return;
+    }
     let actual = actual
         .iter()
         .map(|(name, level, fields)| (*name, *level, fields.0.iter().map(|(k, v)| (*k, v.as_str())).collect()));

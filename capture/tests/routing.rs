@@ -27,32 +27,32 @@ fn projected_fields() -> Value {
         "journal_boot_id": "00000000000000000000000000000000", "producer_target": demo::JOURNAL_OPS, "journal_priority": 3})
 }
 
-fn check_ops(actual: &[Value], rows: u64, retained_bytes: u64) {
+fn capture_ops(rows: u64, retained_bytes: u64) -> Vec<Value> {
+    if !cfg!(feature = "diagnostics") {
+        return Vec::new();
+    }
     let op = |name, level, fields| event(DIAGNOSTIC_TARGET, name, level, fields);
     let snapshot = |wal, bytes| {
         json!({"enqueued": rows, "dropped": 0, "wal_ordinal": wal, "table_ordinal": 0, "unmaterialized_bytes": bytes,
             "retired_segment": 0, "maintenance_errors": 0, "wal_failed": false})
     };
-    let mut expected = Vec::new();
-    if cfg!(feature = "diagnostics") {
-        expected.extend([
-            op("capture.initialize", "DEBUG", json!({"outcome": "ok"})),
-            op("capture.start", "DEBUG", json!({"outcome": "ok"})),
-            op("capture.progress", "INFO", snapshot(0, 0)),
-            op("capture.flush", "DEBUG", json!({"wal_ordinal": rows})),
-            op("capture.shutdown", "INFO", snapshot(rows, retained_bytes)),
-        ]);
-    }
-    // The reader feature can be enabled independently; its own suite asserts
-    // delivery, silence and latches. Assert the full schema here when composed.
-    if actual.last().is_some_and(|e| e["name"] == "reader.open") {
-        expected.push(op(
-            "reader.open",
-            "DEBUG",
-            json!({"mode": "once", "start_kind": "beginning", "cut_ordinal": rows}),
-        ));
-    }
-    assert_eq!(actual, expected);
+    vec![
+        op("capture.initialize", "DEBUG", json!({"outcome": "ok"})),
+        op("capture.start", "DEBUG", json!({"outcome": "ok"})),
+        op("capture.progress", "INFO", snapshot(0, 0)),
+        op("capture.flush", "DEBUG", json!({"wal_ordinal": rows})),
+        op("capture.shutdown", "INFO", snapshot(rows, retained_bytes)),
+    ]
+}
+
+fn without_reader_open(path: &Path) -> Vec<Value> {
+    // This harness runs in all four feature combinations; Cargo doesn't expose
+    // dependency feature cfgs here. The gated example test asserts the exact
+    // reader frame in each composed route. Ignore only that callsite here.
+    read(path)
+        .into_iter()
+        .filter(|e| e["target"] != DIAGNOSTIC_TARGET || e["name"] != "reader.open")
+        .collect()
 }
 
 #[test]
@@ -68,12 +68,11 @@ fn external_routes_only_select_exact_event_metadata() {
     }
     let record = event(demo::RECORD_TARGET, "journal.record", "INFO", projected_fields());
     assert_eq!(read(&file("records")), std::slice::from_ref(&record));
-    let ops = read(&file("ops"));
-    check_ops(&ops, 0, 0);
-    let mut union = ops;
+    let mut union = capture_ops(0, 0);
+    assert_eq!(without_reader_open(&file("ops")), union);
     // Traffic in both routes occurs after start and before the report.
     union.insert(if cfg!(feature = "diagnostics") { 2 } else { 0 }, record);
-    assert_eq!(read(&file("both")), union);
+    assert_eq!(without_reader_open(&file("both")), union);
 }
 
 fn check_record(record: &Record, ordinal: u64) {
@@ -95,7 +94,7 @@ fn lance_records_and_ops_do_not_feed_back() {
     let ops = d.path().join("ops");
     let run = demo::split(&d.path().join("observed"), Some(demo::Output::create(&ops).unwrap())).unwrap();
     let silent = demo::split(&d.path().join("silent"), None).unwrap();
-    check_ops(&read(&ops), 1, run.progress.unmaterialized_bytes);
+    assert_eq!(without_reader_open(&ops), capture_ops(1, run.progress.unmaterialized_bytes));
     for run in [run, silent] {
         assert_eq!((run.progress.wal_ordinal, run.progress.enqueued, run.progress.dropped), (1, 1, 0));
         let [record] = run.rows.as_slice() else {

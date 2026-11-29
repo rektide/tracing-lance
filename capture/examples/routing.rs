@@ -33,3 +33,30 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn composed_routes_include_reader_open() {
+    use serde_json::{Value, json};
+
+    // Cargo only runs this example's test harness with both features enabled.
+    let dir = demo::scratch(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.test-agent/routing")).unwrap();
+    let file = |name| dir.path().join(name);
+    let output = |name| demo::Output::create(&file(name)).unwrap();
+    demo::shared(&file("shared-source"), output("both")).unwrap();
+    demo::external_split(&file("external-source"), output("records"), output("external-ops")).unwrap();
+    demo::split(&file("lance-source"), Some(output("lance-ops"))).unwrap();
+    for (outlet, count, cut_ordinal) in [("both", 7, 0), ("external-ops", 6, 0), ("lance-ops", 6, 1)] {
+        let text = fs::read_to_string(file(outlet)).unwrap();
+        let frames: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(frames.len(), count, "{outlet}");
+        assert_eq!(
+            frames.last(),
+            Some(&json!({
+                "target": tracing_lance_reader::DIAGNOSTIC_TARGET, "name": "reader.open", "level": "DEBUG", "root": true,
+                "fields": {"mode": "once", "start_kind": "beginning", "cut_ordinal": cut_ordinal},
+            })),
+            "{outlet}"
+        );
+    }
+}

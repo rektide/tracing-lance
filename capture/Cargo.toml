@@ -41,6 +41,7 @@ path = "benches/local_io/perf_probe.rs"
 [[example]]
 name = "routing"
 required-features = ["diagnostics", "tracing-lance-reader/diagnostics"]
+test = true
 
 [lints]
 workspace = true
