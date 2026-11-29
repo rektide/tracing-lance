@@ -137,6 +137,53 @@ fn lance_union_captures_journal_span_but_not_as_record_parent() {
 }
 
 #[test]
+fn record_projection_accepts_16_declared_fields_and_rejects_17() {
+    let d = scratch();
+    let run = demo::store(
+        &d.path().join("source"),
+        None,
+        |m| {
+            if !demo::is_record(m) {
+                return false;
+            }
+            let growth = m.fields().field("extension").is_some();
+            assert_eq!(m.fields().len(), if growth { 17 } else { 16 });
+            true
+        },
+        || {
+            demo::record(None);
+            // Same v1 shape plus a declared but unpopulated field. Use a
+            // distinct timestamp so replay proves which callsite survived.
+            tracing::event!(name: "journal.record", target: demo::RECORD_TARGET, parent: None, tracing::Level::INFO,
+                schema_version = 1u64,
+                journal_realtime_usec = 99u64,
+                journal_monotonic_usec = 1u64,
+                journal_boot_id = "00000000000000000000000000000000",
+                producer_target = demo::JOURNAL_OPS,
+                journal_priority = 3u64,
+                journal_message = None::<&str>,
+                message_id = None::<&str>,
+                jl_span_version = None::<u64>,
+                jl_span_phase = None::<&str>,
+                jl_trace_id = None::<&str>,
+                jl_span_id = None::<&str>,
+                jl_parent_span_id = None::<&str>,
+                jl_span_name = None::<&str>,
+                jl_start_unix_usec = None::<u64>,
+                jl_elapsed_usec = None::<u64>,
+                extension = None::<u64>,
+            );
+        },
+    )
+    .unwrap();
+    assert_eq!((run.progress.wal_ordinal, run.progress.enqueued, run.progress.dropped), (1, 1, 1));
+    let [record] = run.rows.as_slice() else {
+        panic!("expected only the supported projection")
+    };
+    check_record(record, 1);
+}
+
+#[test]
 fn oversized_projected_record_is_one_whole_drop() {
     let d = scratch();
     let run = demo::store(&d.path().join("source"), None, demo::is_record, || {
