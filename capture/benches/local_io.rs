@@ -24,11 +24,21 @@ const EMIT_ROWS: u64 = 32;
 const SEGMENT_ROWS: u64 = 64;
 const SEGMENTS: u64 = 3;
 const REPLAY_ROWS: u64 = SEGMENTS * SEGMENT_ROWS;
-const AFTER: u64 = 65;
+const AFTER: u64 = SEGMENT_ROWS + 1;
 const SUFFIX_ROWS: u64 = REPLAY_ROWS - AFTER;
 const POLL_BUDGET: usize = 32;
 const APPEND_ROWS: usize = 32;
 const PAYLOAD_BYTES: usize = 256;
+
+// Keep the literal v1 IDs and their workloads in sync across baseline runs.
+const _: () = {
+    assert!(EMIT_ROWS == 32, "emit32 must admit 32 rows");
+    assert!(
+        APPEND_ROWS == 32 && PAYLOAD_BYTES == 256,
+        "first_append_32x256 must append 32 slices of 256 bytes"
+    );
+    assert!(AFTER == 65 && REPLAY_ROWS == 192, "after65 must replay ordinals 66 through 192");
+};
 
 fn fresh_root() -> (TempDir, PathBuf) {
     let scratch = tempfile::Builder::new().prefix("local-io-").tempdir().unwrap();
