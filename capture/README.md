@@ -5,7 +5,9 @@ description: Application-facing capture semantics, table commit and WAL deletion
 resource: /capture/README.md
 status: local-process-kill-qualified
 generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
+updated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-29 }
 sources:
+  - { resource: 'opencode://ses_dd647fef5ffexb00VO73LhgdaF', title: Connect the capture contract to a matched fmt and archive comparison }
   - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Link capture controls to the operation-event schema and routing guide }
   - { resource: 'opencode://ses_ddef207cfffe8OAl0jZktELvGq', title: Continuing the storage port to implement tracing capture, materialization, independent cleanup and recovery qualification }
   - { resource: 'opencode://ses_de8eae350ffelJDroAHGGr9FHe', title: Integrate the table byte trigger, timer reset and retry behavior into the operator contract }
@@ -20,6 +22,8 @@ sources:
 Create a new root with `tracing_lance::initialize(path, generation)` once. Use `uuid::Uuid` for the generation. For every run, `start` returns a layer and a blocking `Control`. Attach one capture layer per `Registry` and supply the subscriber wherever the application emits; `with_default` is thread-scoped. Initialization, startup, hot reads, flush and shutdown belong on a blocking thread outside a Tokio runtime. See the [setup](../README.md) and [runnable example](examples/timed.rs).
 
 ### What gets captured
+
+For a side-by-side example of what `fmt` displays and Lance actually stores from the same span and events, see the [Rust tracing API comparison](../design/tracing/api-peers0.gpt62a.md#same-application-calls-two-outputs).
 
 `Config::new("my_app")` selects `my_app` and its `my_app::…` targets. The selection is local to this layer; other layers retain their own filtering. Use an application namespace, not a backend crate: the worker's `tracing_lance` diagnostics and storage instrumentation must never feed the capture path. Selected rows and table contents are private to the operator.
 
