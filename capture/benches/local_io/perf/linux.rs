@@ -14,10 +14,12 @@ pub struct Meter {
 impl Meter {
     pub fn open(event: Event) -> Result<Self, String> {
         let name = event.name();
-        let mut tasks =
-            fs::read_dir("/proc/self/task").map_err(|err| format!("{name}: cannot verify perf thread coverage via /proc/self/task: {err}. {WALL_COMMAND}"))?;
+        let coverage_error = |err| format!("{name}: cannot verify perf thread coverage via /proc/self/task: {err}. {WALL_COMMAND}");
+        let mut tasks = fs::read_dir("/proc/self/task").map_err(coverage_error)?;
         let leader = std::process::id().to_string();
-        if !matches!(tasks.next(), Some(Ok(task)) if task.file_name() == leader.as_str()) || tasks.next().is_some() {
+        let first = tasks.next().transpose().map_err(coverage_error)?;
+        let second = tasks.next().transpose().map_err(coverage_error)?;
+        if !first.is_some_and(|task| task.file_name() == leader.as_str()) || second.is_some() {
             return Err(format!(
                 "{name}: perf requires only the initial thread at attachment; cannot verify complete thread coverage. {WALL_COMMAND}"
             ));
@@ -130,6 +132,19 @@ impl ValueFormatter for Event {
 #[allow(dead_code, unused_imports)] // Cargo also sets cfg(test) on the harness-free bench binary.
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_attachment_with_a_preexisting_helper_without_probing_the_pmu() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let helper = std::thread::spawn(move || {
+            let _ = wait.recv();
+        });
+        let result = Meter::open(Event::Instructions);
+        drop(release);
+        helper.join().unwrap();
+        let error = result.err().expect("attached in a multithreaded process");
+        assert!(error.contains("requires only the initial thread"), "{error}");
+    }
 
     fn snapshot(count: u64, time_enabled: u64, time_running: u64) -> CountAndTime {
         CountAndTime {
