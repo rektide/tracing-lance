@@ -7,6 +7,7 @@ status: locally-verified
 generated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-28 }
 updated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-29 }
 sources:
+  - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Document optional reader diagnostics and once-only failure events }
   - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: 'Link the crash, pressure and latency witnesses for a local timeline sink' }
   - { resource: 'opencode://ses_dde5b54a0ffefdBmEOPyMVesmK', title: Implement the split, qualify live and resumed reads, and verify old capture roots in place }
   - { resource: 'opencode://ses_dde3055fdffeuorF9N1JostoRX', title: Implement and test reader options for archive endpoint checks and newer-head polling }
@@ -96,6 +97,8 @@ fn replay(
 `Step::Rows(Vec<Record>)` is nonempty and owned; `record.row` is the original typed `TraceRow`. `record.segment`, `record.generation()`, `record.ordinal()` and `record.token()` expose its position. `Token::new(generation, ordinal)`, `FromStr` and `Display` use the same address as `--after`. `Start::SinceUs(u64)` takes UTC microseconds since epoch. `Step::Progress` means poll again without waiting. By default it includes the case where the shared gate saw a newer head than the drained cut; this is a reason to resample, not permission to read from that head. `Step::AtTip(u64)` in follow and `Step::Done(u64)` in once report the validated cut, **not** acceptance tokens. `Step::Contended` requests a delayed retry; an open that could not validate the cut can return `ReadError::SourceBusy`. A returned page advances the in-memory scan, not the sink. On partial acceptance, keep consuming the same page or abandon it and reopen after the last accepted token. After a source error, reopen to retry; earlier pages are unaffected.
 
 `Reader::needs_poll(&mut self) -> Result<bool, ReadError>` is optional for Follow waiters. After a full `AtTip`, it checks the source bindings and samples the retirement floor and sealed tip without reopening Lance or taking the gate lock. `false` means those two points still match the validated cut, **not** that the source has been validated again. The head's writer phase and the floor's deletion flag are not read boundaries. `true` means call `poll` and remains set until then; the probe never advances the cursor. Call on the same blocking thread as `poll`, and keep an independent monotonic deadline to call `poll` regardless of probe results: a Lance-only change can leave both points unchanged. A direct `poll` always retains its full semantics; `Once` cannot use the shortcut.
+
+The reader library's own default-off `diagnostics` feature emits root `reader.open` and once-per-handle `reader.failed` events on the caller's dispatch. Busy retries, successful idle checks and rows stay silent. See [operation fields and sink routing](../capture/routing.md#operation-events). This adds no CLI flags or output.
 
 ## What authorizes a read
 

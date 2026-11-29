@@ -6,6 +6,7 @@ resource: /capture/README.md
 status: local-process-kill-qualified
 generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
 sources:
+  - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Link capture controls to the operation-event schema and routing guide }
   - { resource: 'opencode://ses_ddef207cfffe8OAl0jZktELvGq', title: Continuing the storage port to implement tracing capture, materialization, independent cleanup and recovery qualification }
   - { resource: 'opencode://ses_de8eae350ffelJDroAHGGr9FHe', title: Integrate the table byte trigger, timer reset and retry behavior into the operator contract }
   - { resource: 'opencode://ses_dde5b54a0ffefdBmEOPyMVesmK', title: Separate shared history from capture and qualify the new reader alongside existing recovery cuts }
@@ -47,6 +48,8 @@ Admission caps are 16 declared fields, 128 bytes per field name, 1,024 per strin
 WAL intake runs on its own thread. Archive and cleanup share one maintenance owner and interleave at segment boundaries using independent monotonic deadlines; slow I/O can delay either, so these intervals aren't latency guarantees. Restart reconstructs pending bytes from the verified WAL suffix, so an early pass can start without another event. Each segment append adds data files and a manifest version; it does not rewrite existing data. Changing the cadence does not reduce the file count because a pass still appends each segment separately. Table history and data accumulate. No hard total byte cap, indexing or compaction.
 
 `Control::progress()` reports per-run admissions/drops and cumulative durable ordinals. `unmaterialized_rows()` measures verified WAL minus verified table progress, not queue length; `unmaterialized_bytes` is the byte counter used for the early trigger. A live table error increments `maintenance_errors`, leaves the unverified WAL in place and waits a full table interval before retrying. The retry checks for a committed receipt instead of assuming the prior append failed. WAL failure stops intake; `flush()`/`shutdown()` report failure. Exclude the old owner and reopen to determine what actually landed; do not replay tracing calls blindly. A successful `flush()` covers *enqueued* rows before its FIFO barrier. `shutdown()` stops admission, drains and seals the remaining queue and joins workers, without requiring a table write. A closed layer can only drop new rows. Crashing before shutdown carries no such guarantee.
+
+The default-off `diagnostics` feature adds root events for explicit operations, plus `Progress::emit_diagnostic()` for an owned sample. See the [operation schema and routing guide](routing.md); these events cannot be captured by this layer.
 
 ### What authorizes deletion
 

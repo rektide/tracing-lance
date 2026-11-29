@@ -38,5 +38,9 @@ harness = false
 name = "local_io_perf_probe"
 path = "benches/local_io/perf_probe.rs"
 
+[[example]]
+name = "routing"
+required-features = ["diagnostics", "tracing-lance-reader/diagnostics"]
+
 [lints]
 workspace = true

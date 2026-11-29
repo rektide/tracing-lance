@@ -7,6 +7,7 @@ status: local-process-kill-qualified
 generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
 updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-29 }
 sources:
+  - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Point users to opt-in caller diagnostics and local routing examples }
   - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: Connect reader users to the timeline experiment collection }
   - { resource: 'opencode://ses_dd6bdc959ffed4D7a2PfGlAOLW', title: Locate the checked local Criterion benchmarks and Cargo workflow }
   - { resource: 'opencode://ses_ddef207cfffe8OAl0jZktELvGq', title: Port MemWAL and implement the tracing layer, independent schedules and recovery tests }
@@ -58,6 +59,8 @@ cargo +stable run --locked -p tracing-lance --example timed -- "$demo/root"
 ```
 
 See the [capture and recovery contract](capture/README.md) for limits, defaults and process-kill evidence, and the [MemWAL port receipt](storage/memwal/README.md) for the lower-level conditional publication boundary.
+
+To observe capture or reader operations in a separate sink, opt into [caller-side diagnostics and exact routing](capture/routing.md). The offline example shows shared and separate outputs for Journallogue-shaped records and local diagnostics, as well as a Lance records-only route.
 
 ## Replay or follow a capture
 
