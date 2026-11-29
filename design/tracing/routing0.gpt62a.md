@@ -6,6 +6,7 @@ resource: /design/tracing/routing0.gpt62a.md
 status: proposed
 generated: { by: 'model:openai/gpt-6.2-astra#high', at: 2026-11-29 }
 sources:
+  - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Link the reviewed design forward to the implemented routing guide }
   - { resource: 'opencode://ses_dd678bdcdffeQGcl1E2RmOQsRw', title: Design caller-side diagnostics and exercise shared and split routes against the upstream record emitter }
   - { resource: 'file:///home/rektide/src/journallogue/journal/emit/src/lib.rs', title: Journallogue v1 projection and public metadata selectors }
   - { resource: 'file:///home/rektide/src/journallogue/ingest/cli/README.md', title: Host composition and disclosure rules }
@@ -16,6 +17,8 @@ sources:
 ---
 
 # Two kinds of observation, one routing decision
+
+For current behavior and runnable examples, see the [implemented routing guide](../../capture/routing.md). This proposal preserves the original design and handoff.
 
 At `5127c90f`, tracing-lance can **consume** an application's tracing events, but tells a scoped subscriber little about operating the capture or reading the result. Add one exact target for those **operations**. Keep the archive a terminal destination for selected input; emit operation results on the calling thread to an independent sink. One subscriber can handle both jobs. It need not send both kinds of event to the same place.
 
