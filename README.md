@@ -20,6 +20,8 @@ sources:
 
 [`tracing-lance`](capture/README.md) is a `tracing_subscriber::Layer` for Rust applications. It queues selected events and span opens/closes for a local WAL writer. A separate worker periodically copies sealed batches to **`events.lance`**, an ordinary queryable Lance table. Cleanup runs on its own cadence and removes old WAL only after verifying the corresponding table rows. No global subscriber is installed.
 
+**Start here for the [four reader and timeline experiments](experiments/README.md):** crash recovery, backpressure, latency through commit, and lost replies. The guide links the recorded results and gives the [recommended first consumer build and its acceptance test](experiments/README.md#first-build-and-its-acceptance-test).
+
 ```rust
 use std::time::Duration;
 use tracing_lance::{Config, start};
@@ -59,5 +61,3 @@ See the [capture and recovery contract](capture/README.md) for limits, defaults 
 ## Replay or follow a capture
 
 Use the read-only `tracing-lance-reader` library or the [`tracing-lance tail` command](reader/README.md#command). They follow sealed rows across the table and WAL by generation and ordinal. Use `--since` for a captured-time starting point, `--after` for exact restart, and `--once` for a fixed opening cut. Follow polls today; the [reader handoff](design/reader/handoff0.gpt62s.md) explains the proposed file-watch backend and what to build next.
-
-The [timeline experiments](experiments/README.md) follow rows into the consuming process: which effects survive a crash, what a blocked pipe retains, and how long a sealed row takes to commit.
