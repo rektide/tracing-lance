@@ -6,7 +6,7 @@ resource: /capture/routing.md
 status: implemented
 generated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-29 }
 sources:
-  - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Implement and qualify capture and reader diagnostics and journal record routing }
+  - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Qualify diagnostic and record routing, resolve the field-limit test, and clarify startup lock lifetime }
   - { resource: /design/tracing/routing0.gpt62a.md, title: Routing design, worker boundary and build handoff }
   - { resource: 'https://github.com/rektide/journallogue/blob/ebe33b313619da06023073c25f4f38dbaeae15bc/journal/emit/src/lib.rs', title: Journallogue v1 projection and selectors }
 ---
@@ -17,7 +17,7 @@ Capture selects **input** to archive. Local diagnostics describe **operations on
 
 ## Operation events
 
-Events have an explicit root parent and carry only the primitive fields below. Dispatch is synchronous on the **calling thread**, after the operation's internal critical sections, barrier wait or joins. Scope the subscriber around the operations of interest, not just around input emission. The subscriber can delay the return; telemetry is not a second receipt. Never synchronously drive a reader or control from its subscriber. In particular, successful `start` still holds the lifetime owner lock and waiting on that owner from the subscriber can deadlock.
+Events have an explicit root parent and carry only the primitive fields below. Dispatch is synchronous on the **calling thread**, after the operation's internal critical sections, barrier wait or joins. Scope the subscriber around the operations of interest, not just around input emission. The subscriber can delay the return; telemetry is not a second receipt. Never synchronously drive a reader or control from its subscriber. A successful `start` still holds the lifetime owner lock. Even a failed `start` does not guarantee immediate release: if the maintenance thread fails to spawn after the WAL thread started, the WAL thread can retain the lock until it exits. Do not wait for ownership or retry startup inside the subscriber.
 
 | Call | Event name and fields |
 | --- | --- |
