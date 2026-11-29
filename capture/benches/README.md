@@ -1,20 +1,22 @@
 ---
 type: ProjectGuide
 title: Checked local tracing-lance benchmarks
-description: Criterion workload boundaries, correctness checks, and Cargo workflows for local tracing capture, WAL publication, and exact resume.
+description: Checked Criterion workloads and Cargo workflows for measuring wall time or Linux hardware events during local capture, WAL publication, and exact resume.
 resource: /capture/benches/README.md
 status: implemented
 generated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-29 }
 updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-29 }
 sources:
   - { resource: 'opencode://ses_dd6bdc959ffed4D7a2PfGlAOLW', title: Implement and verify the five Wave 1 cases and clarify baseline comparisons after review }
+  - { resource: 'opencode://ses_dd6968d1bffeGIRaar86735VBD', title: Implement and verify process-thread hardware counters in both Criterion drivers }
   - { resource: /design/performance/criterion0.gpt62a.md, title: Fixed workload, timing and correctness specification }
+  - { resource: /design/performance/perf0.gpt62a.md, title: Perf scope, endpoints and acceptance checks }
   - { resource: /capture/benches/local_io.rs, title: Criterion target and executable correctness checks }
 ---
 
 # Measure local I/O with Criterion
 
-[`local_io`](local_io.rs) uses real synthetic traces and disk-backed storage; it is not the [consumer latency experiment](../../experiments/timeline-latency/README.md). Read the time estimates per operation alongside Criterion’s throughput (rows/s for `Elements`, input bytes/s for `Bytes`).
+[`local_io`](local_io.rs) uses real synthetic traces and disk-backed storage; it is not the [consumer latency experiment](../../experiments/timeline-latency/README.md). By default it reports wall time per operation, with throughput in rows/s or input bytes/s.
 
 | Criterion ID | Timed operation | Throughput units per operation |
 | --- | --- | ---: |
@@ -58,3 +60,35 @@ cargo +stable bench --locked -p tracing-lance --bench local_io -- --baseline bef
 The first usable Wave 1 baseline was measured at `1dca0080`. On that same revision, an archive-only rerun against the full-suite baseline reported about 15% slower archive replay on a shared host. The rerun skipped WAL measurements on the same fixture, changing the cache history, and host load was not controlled. That comparison is not evidence of a regression.
 
 Keep the revision, lockfile identity, toolchain, build flags/profile, CPU model and affinity, filesystem/device and Criterion settings with reported estimates. Correctness is a gate; rerun noisy results under matched conditions instead of imposing a CI timing threshold. Change the ID version if a workload, its units or timer endpoints change. See the [workload design](../../design/performance/criterion0.gpt62a.md) for the full fixture and assertion contract.
+
+## Count user-space instructions or cycles
+
+Use wall time for latency; use hardware counters to estimate CPU work inside the same checked intervals. Set `TRACING_LANCE_PERF` to exactly `instructions` (retired instructions) or `cycles` (hardware CPU cycles, not elapsed ticks). Unset it for wall time; that path opens no perf fd. Events run one at a time, so running both costs two suites and does not produce paired IPC measurements.
+
+With the same disk-backed scratch setup:
+
+```sh
+perf stat -e instructions:u,cycles:u -- true  # Optional PMU/access preflight, not a scope check.
+TRACING_LANCE_PERF=instructions cargo +stable bench --locked -p tracing-lance --bench local_io -- --test
+TRACING_LANCE_PERF=instructions cargo +stable criterion --locked -p tracing-lance --bench local_io
+TRACING_LANCE_PERF=cycles cargo +stable bench --locked -p tracing-lance --bench local_io -- --save-baseline before
+TRACING_LANCE_PERF=cycles cargo +stable bench --locked -p tracing-lance --bench local_io -- --baseline before
+```
+
+The benchmark needs no `perf` CLI. The counter requires a supported Linux target and a kernel with thread-only event inheritance (5.13+). It attaches to the initial thread before Criterion, fixtures or worker pools start, verifies that no other threads already exist, and inherits within the benchmark process, not into subprocesses. It does not count kernel or hypervisor work. If opening fails, the benchmark names the event and reports the OS error: check PMU availability, `perf_event_paranoid`, or container seccomp/capabilities. A failed read, zero count, overflow, or partial PMU scheduling also fails the run instead of scaling or falling back. To use ordinary wall time, run `env -u TRACING_LANCE_PERF cargo +stable bench --locked -p tracing-lance --bench local_io` instead.
+
+The counter runs continuously, but only differences between the two snapshots inside each existing window are reported. The reads aggregate threads successively, not atomically. This includes incidental concurrent user-space work near the endpoints: `emit32` counts overlapping worker activity but does not wait for it, while `emit32_flush` runs through the reply. Do not subtract the two counts to price sealing. Seeding, retirement, verification (including full WAL replay), and teardown remain outside the reported intervals. Snapshot overhead varies with thread count and activity; do not subtract a fixed cost.
+
+Perf groups begin with `perf_threads_u_<event>_v1_`, for example `perf_threads_u_instructions_v1_capture_v1/emit32`. Use the prefixed IDs for filtering and compare the **same event and scope** across revisions. Named baselines and cargo-criterion history are isolated by these IDs. Record the kernel and event alongside the host and run settings above.
+
+Read the displayed **units**, not Criterion's fixed `time` and `thrpt` labels. Estimates are events per operation; normalized estimates are events per row (32 or 127) or events per input byte (8,192). Warm-up and collection times still refer to elapsed wall time. Criterion assumes throughput is a rate: it can print normalized confidence bounds in reverse order, and its reciprocal `thrpt` change percentages do not describe cost changes. Use the per-operation change (the `time` line) for both; normalization by a fixed row or byte count preserves that percentage. Do not use the legacy `bencher` output format, which assumes nanoseconds. `cargo criterion --message-format json` reports the actual event unit.
+
+For stack attribution, a separate `perf record -e cycles:u -g -- "$bench_binary" --bench --profile-time 5 --exact capture_v1/emit32_flush` on the optimized binary with the selector unset samples the **whole filtered harness**, including repeated setup, verification and cleanup. It does not assign stacks exclusively to the flush interval.
+
+### Hardware qualification
+
+Wave 2 was checked on a Ryzen 7 5800X (affinity 0–15), Linux `7.1.0-debplus.1`, `perf_event_paranoid=2`, no effective capabilities, and Btrfs on NVMe. The optimized build used stable Rust 1.99.0 and `lld`. Both events passed all five smokes, including a separate archive-only invocation. A process-local seccomp denial returned the event name and `EACCES` through both Cargo drivers without changing host policy.
+
+In an optimized helper probe, the instruction meter saw about 6.0M instructions for work between the reads, both with the worker still alive at the end read and with it already joined. The same loop strictly outside the reads left about 2k instructions in the window. Median time for 500 empty read pairs was about 0.35–0.54 µs with no helpers and 1.54–1.58 µs with 32 waiting helpers, across the two events. These are scope and overhead checks, not baselines or speedup claims.
+
+`cargo criterion` reported ten samples for each instruction workload, and stored distinct history IDs for wall time, instructions and cycles. On that shared host the typical instruction counts were roughly 282k (emit), 970k (emit and flush), 148k (append), 2.20M (WAL replay) and 8.41M (archive replay) per operation. These observations check the reporting path, not reference values for another checkout or host.

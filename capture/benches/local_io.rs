@@ -1,8 +1,12 @@
-use criterion::{BenchmarkGroup, Criterion, SamplingMode, Throughput, criterion_group, criterion_main, measurement::WallTime};
+use criterion::{
+    BenchmarkGroup, Criterion, SamplingMode, Throughput,
+    measurement::{Measurement, WallTime},
+};
 use serde_json::{Value, json};
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    process::ExitCode,
     thread,
     time::{Duration, Instant},
 };
@@ -13,6 +17,9 @@ use tracing_lance_memwal as memwal;
 use tracing_lance_reader::{Mode, Reader, Record, Start, Step, Token};
 use tracing_subscriber::prelude::*;
 use uuid::Uuid;
+
+#[path = "local_io/perf.rs"]
+mod perf;
 
 const TARGET: &str = "bench_app";
 const MESSAGE: &str = concat!(
@@ -84,17 +91,17 @@ fn check_progress(progress: Progress, enqueued: u64, wal: u64, table: u64, floor
     assert!(!progress.wal_failed && progress.maintenance_errors == 0, "{progress:?}");
 }
 
-fn capture_iteration<const FLUSH_TIMED: bool>() -> Duration {
+fn capture_iteration<M: Measurement, const FLUSH_TIMED: bool>(meter: &M) -> M::Value {
     let (scratch, root) = fresh_root();
     let generation = Uuid::new_v4();
     initialize(&root, generation).unwrap();
     let (layer, control) = start(&root, generation, capture_config()).unwrap();
     let subscriber = tracing_subscriber::registry().with(layer);
     let (elapsed, flushed) = tracing::subscriber::with_default(subscriber, || {
-        let clock = Instant::now();
+        let started = meter.start();
         emit_groups(0, EMIT_ROWS / ROWS_PER_GROUP);
         let reply = if FLUSH_TIMED { Some(control.flush()) } else { None };
-        (clock.elapsed(), reply)
+        (meter.end(started), reply)
     });
     let reply = flushed.unwrap_or_else(|| control.flush());
     assert_eq!(reply.unwrap(), EMIT_ROWS);
@@ -104,7 +111,7 @@ fn capture_iteration<const FLUSH_TIMED: bool>() -> Duration {
     elapsed
 }
 
-fn append_iteration(slices: &[&[u8]; APPEND_ROWS]) -> Duration {
+fn append_iteration<M: Measurement>(meter: &M, slices: &[&[u8]; APPEND_ROWS]) -> M::Value {
     let (scratch, root) = fresh_root();
     let feed = memwal::Feed::new(Uuid::new_v4(), Uuid::new_v4()).unwrap();
     memwal::initialize(&root, feed).unwrap();
@@ -112,9 +119,9 @@ fn append_iteration(slices: &[&[u8]; APPEND_ROWS]) -> Duration {
     let empty = writer.head().unwrap();
     assert_eq!((empty.entry_position(), empty.ordinal()), (0, 0));
 
-    let clock = Instant::now();
+    let started = meter.start();
     let reply = writer.append(slices);
-    let elapsed = clock.elapsed();
+    let elapsed = meter.end(started);
 
     let head = reply.unwrap();
     let end = (1, APPEND_ROWS as u64);
@@ -133,11 +140,11 @@ fn append_iteration(slices: &[&[u8]; APPEND_ROWS]) -> Duration {
     elapsed
 }
 
-fn replay_once(root: &Path, generation: Uuid, start: Start, tip: u64, count: u64) -> (Duration, Vec<Vec<Record>>) {
+fn replay_once<M: Measurement>(meter: &M, root: &Path, generation: Uuid, start: Start, tip: u64, count: u64) -> (M::Value, Vec<Vec<Record>>) {
     // No more than one page per row; keep each page owned until after Done.
     let mut pages = Vec::with_capacity(count as usize);
     let mut rows = 0;
-    let clock = Instant::now();
+    let started = meter.start();
     let mut reader = Reader::open(root, generation, start, Mode::Once).unwrap();
     for _ in 0..POLL_BUDGET {
         match reader.poll().unwrap() {
@@ -149,7 +156,7 @@ fn replay_once(root: &Path, generation: Uuid, start: Start, tip: u64, count: u64
             }
             Step::Progress => {}
             Step::Done(done) => {
-                let elapsed = clock.elapsed();
+                let elapsed = meter.end(started);
                 assert_eq!(done, tip);
                 assert_eq!(rows, count);
                 drop(reader);
@@ -163,7 +170,8 @@ fn replay_once(root: &Path, generation: Uuid, start: Start, tip: u64, count: u64
 }
 
 fn checked_full_replay(root: &Path, generation: Uuid, count: u64) -> Vec<Record> {
-    let (_, pages) = replay_once(root, generation, Start::Beginning, count, count);
+    // This is a correctness check, not a perf interval, even during perf runs.
+    let (_, pages) = replay_once(&WallTime, root, generation, Start::Beginning, count, count);
     let records: Vec<_> = pages.into_iter().flatten().collect();
     let capture_id = &records[0].row.capture_id;
     assert!(!Uuid::parse_str(capture_id).unwrap().is_nil());
@@ -264,8 +272,8 @@ impl ReplayFixture {
         self.archived = true;
     }
 
-    fn resume(&self) -> Duration {
-        let (elapsed, pages) = replay_once(&self.root, self.generation, self.start, REPLAY_ROWS, SUFFIX_ROWS);
+    fn resume<M: Measurement>(&self, meter: &M) -> M::Value {
+        let (elapsed, pages) = replay_once(meter, &self.root, self.generation, self.start, REPLAY_ROWS, SUFFIX_ROWS);
         for (actual, expected) in pages.iter().flatten().zip(&self.reference[AFTER as usize..]) {
             assert_eq!(actual.token(), expected.token());
             assert_eq!(actual.segment, expected.segment);
@@ -275,36 +283,41 @@ impl ReplayFixture {
     }
 }
 
-fn sum_elapsed(iterations: u64, mut once: impl FnMut() -> Duration) -> Duration {
-    (0..iterations).map(|_| once()).sum()
+fn sum_intervals<M: Measurement>(meter: &M, iterations: u64, mut once: impl FnMut() -> M::Value) -> M::Value {
+    // iter_custom measures wall time separately for calibration; it does not call start/end.
+    (0..iterations).fold(meter.zero(), |sum, _| meter.add(&sum, &once()))
 }
 
-fn flat_group<'a>(c: &'a mut Criterion, name: &str, unit: Throughput) -> BenchmarkGroup<'a, WallTime> {
-    let mut group = c.benchmark_group(name);
+fn flat_group<'a, M: Measurement>(c: &'a mut Criterion<M>, prefix: &str, name: &str, unit: Throughput) -> BenchmarkGroup<'a, M> {
+    let mut group = c.benchmark_group(format!("{prefix}{name}"));
     group.sampling_mode(SamplingMode::Flat).throughput(unit);
     group
 }
 
-fn local_io(c: &mut Criterion) {
-    let mut group = flat_group(c, "capture_v1", Throughput::Elements(EMIT_ROWS));
-    group.bench_function("emit32", |b| b.iter_custom(|iters| sum_elapsed(iters, capture_iteration::<false>)));
-    group.bench_function("emit32_flush", |b| b.iter_custom(|iters| sum_elapsed(iters, capture_iteration::<true>)));
+fn local_io<M: Measurement>(c: &mut Criterion<M>, meter: &M, prefix: &str) {
+    let mut group = flat_group(c, prefix, "capture_v1", Throughput::Elements(EMIT_ROWS));
+    group.bench_function("emit32", |b| {
+        b.iter_custom(|iters| sum_intervals(meter, iters, || capture_iteration::<M, false>(meter)))
+    });
+    group.bench_function("emit32_flush", |b| {
+        b.iter_custom(|iters| sum_intervals(meter, iters, || capture_iteration::<M, true>(meter)))
+    });
     group.finish();
 
     let bytes: [[u8; PAYLOAD_BYTES]; APPEND_ROWS] = std::array::from_fn(|i| std::array::from_fn(|j| (i + j) as u8));
     let slices = std::array::from_fn(|i| bytes[i].as_slice());
-    let mut group = flat_group(c, "memwal_v1", Throughput::Bytes((APPEND_ROWS * PAYLOAD_BYTES) as u64));
+    let mut group = flat_group(c, prefix, "memwal_v1", Throughput::Bytes((APPEND_ROWS * PAYLOAD_BYTES) as u64));
     group.bench_function("first_append_32x256", |b| {
-        b.iter_custom(|iters| sum_elapsed(iters, || append_iteration(&slices)))
+        b.iter_custom(|iters| sum_intervals(meter, iters, || append_iteration(meter, &slices)))
     });
     group.finish();
 
     let mut fixture = None;
-    let mut group = flat_group(c, "replay_v1", Throughput::Elements(SUFFIX_ROWS));
+    let mut group = flat_group(c, prefix, "replay_v1", Throughput::Elements(SUFFIX_ROWS));
     group.bench_function("wal_after65", |b| {
         let fixture = fixture.get_or_insert_with(ReplayFixture::seed);
         assert!(!fixture.archived, "WAL replay requires a fixture that has not retired");
-        b.iter_custom(|iters| sum_elapsed(iters, || fixture.resume()));
+        b.iter_custom(|iters| sum_intervals(meter, iters, || fixture.resume(meter)));
     });
     group.bench_function("archive_after65", |b| {
         // This callback can also be selected without running the WAL arm.
@@ -313,7 +326,7 @@ fn local_io(c: &mut Criterion) {
             fixture.retire();
         }
         assert!(fixture.archived, "archive replay requires a fully retired fixture");
-        b.iter_custom(|iters| sum_elapsed(iters, || fixture.resume()));
+        b.iter_custom(|iters| sum_intervals(meter, iters, || fixture.resume(meter)));
     });
     group.finish();
     if let Some(fixture) = fixture {
@@ -321,12 +334,71 @@ fn local_io(c: &mut Criterion) {
     }
 }
 
-criterion_group! {
-    name = benches;
-    config = Criterion::default()
+fn run<M: Measurement>(c: Criterion<M>, meter: &M, prefix: &str) {
+    let mut c = c
         .sample_size(10)
         .warm_up_time(Duration::from_secs(1))
-        .measurement_time(Duration::from_secs(3));
-    targets = local_io
+        .measurement_time(Duration::from_secs(3))
+        .configure_from_args();
+    local_io(&mut c, meter, prefix);
+    c.final_summary();
 }
-criterion_main!(benches);
+
+fn run_selected() -> Result<(), String> {
+    let selector = std::env::var_os(perf::SELECTOR);
+    let Some(event) = perf::select(selector.as_deref())? else {
+        run(Criterion::default(), &WallTime, "");
+        return Ok(());
+    };
+    // In perf mode attach on the initial thread before constructing Criterion or any fixtures.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "loongarch64",
+            target_arch = "powerpc64",
+            target_arch = "riscv64",
+            target_arch = "x86",
+            target_arch = "x86_64"
+        )
+    ))]
+    {
+        let meter = &perf::linux::Meter::open(event)?;
+        eprintln!(
+            "local_io: reporting user-space {} per operation, not time. Criterion's 'thrpt' estimates are cost per row/input byte; ignore its reciprocal 'thrpt' change percentages.",
+            event.name()
+        );
+        run(
+            Criterion::default().with_measurement(meter),
+            &meter,
+            &format!("perf_threads_u_{}_v1_", event.name()),
+        );
+        Ok(())
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "loongarch64",
+            target_arch = "powerpc64",
+            target_arch = "riscv64",
+            target_arch = "x86",
+            target_arch = "x86_64"
+        )
+    )))]
+    Err(format!(
+        "{}: perf counters are not supported on this target. {}",
+        event.name(),
+        perf::WALL_COMMAND
+    ))
+}
+
+fn main() -> ExitCode {
+    match run_selected() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("local_io: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

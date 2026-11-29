@@ -23,6 +23,9 @@ criterion = "0.8"
 tempfile = "3"
 tracing-lance-reader = { path = "../reader" }
 
+[target.'cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "loongarch64", target_arch = "powerpc64", target_arch = "riscv64", target_arch = "x86", target_arch = "x86_64")))'.dev-dependencies]
+perf-event = { version = "=0.4.9", default-features = false }
+
 [[bench]]
 name = "local_io"
 harness = false
