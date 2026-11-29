@@ -5,7 +5,9 @@ description: Source pointers, a baseline, and open questions for a human-run com
 resource: /design/reader/kubeless-assessment-handoff0.gpt62s.md
 status: assessment-input
 generated: { by: 'model:openai/gpt-6.2-sol#medium', at: 2026-11-28 }
+updated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-29, note: 'Connect the three subsequent consumer experiments' }
 sources:
+  - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: Commission three sequential Astra experiments and join their evidence against the Walcap comparison }
   - { resource: 'opencode://ses_ddb70e4b8ffeC3FZyJA9IYZLQW', title: Scout source witnesses and prepare the human assessment handoff }
   - { resource: 'file:///home/rektide/src/kubeless/doc/consumer/walcap.md', title: Walcap consumer account navigation }
   - { resource: 'file:///home/rektide/src/kubeless/doc/consumer/walcap4.glm53m.md', title: Historical receiving cut and proposed custody sharing }
@@ -44,3 +46,13 @@ The [prior handoff](handoff0.gpt62s.md#what-to-build-and-what-to-measure) sketch
 ```text
 Read /home/rektide/src/tracing-lance/design/reader/kubeless-assessment-handoff0.gpt62s.md and inspect its cited code at the recorded cuts (or identify revision drift). Assess the Walcap/Kubeless parallels against the current tracing-lance blocking reader and simple CLI loop, with a prospective overlapping-span timeline that applies effects and tracks a resume token. Separate wake/drive, validated read authority, and durable sink acceptance. Explain what is equivalent, different, SQLite/WAL-specific, or unsupported by evidence; include backpressure, the independent full check, and crash/restart across retirement. Name observations that would distinguish the cases. Stay read-only; do not assume Kubeless adoption or choose an architecture.
 ```
+
+## What the timeline experiments established
+
+The three waves used the existing reader and a local SQLite sink that committed each effect and its `after` token together. They did not run a Kubeless adapter.
+
+1. [Crash on either side of commit](timeline-acceptance0.gpt62a.md) (`f65c1441`). The last ACK was 2 in both runs. After the source segment was unlinked, the recovered databases requested different suffixes: `3,4` before commit and `4` after commit. Both matched the uninterrupted timeline, including B with no observed close. Reading the sink's own token resolved the lost reply.
+2. [Stop a transaction with a page or a pipe in flight](timeline-pressure0.gpt62a.md) (`4b895ced`). SQLite was at 70, the embedded reader held a page through 128, and the CLI had written all of 72 and part of 73. Capture unlinked all four segments while the sinks were stopped. Continuing the live work or discarding it and reopening from the durable token gave the same 193 effects. No separate consumer duty was needed to let source retirement progress.
+3. [Time publication through sink commit](timeline-latency0.gpt62a.md) (`9a27398d`). At equal 250 ms full-check deadlines, the 50 ms probe cut sparse p95 seal-to-commit from 258–259 ms to 63–64 ms (40 pairs). With 11.4 seals/s and 3.7 commits/s per sink, both modes reached about 10.5 s p95. The median fraction of each row's wait that overlapped earlier rows' sink service was at least 95.2%. The final seal committed without another write in every arm.
+
+**Where the Walcap comparison goes next:** try a destination whose effect and local cursor cannot share a transaction. Let it perform one effect, then withhold the reply. What exact operation can a replacement consumer look up, and what must it leave pending if the destination still cannot say? This would exercise the reason for Walcap's check-only successor. For the local timeline, the next performance question is what delay and idle cost the intended user can tolerate on a representative archive.

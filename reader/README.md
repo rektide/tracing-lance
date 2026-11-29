@@ -5,8 +5,9 @@ description: Read-only library and JSONL command for exact resume and captured-t
 resource: /reader/README.md
 status: locally-verified
 generated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-28 }
-updated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-28 }
+updated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-29 }
 sources:
+  - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: 'Link the crash, pressure and latency witnesses for a local timeline sink' }
   - { resource: 'opencode://ses_dde5b54a0ffefdBmEOPyMVesmK', title: Implement the split, qualify live and resumed reads, and verify old capture roots in place }
   - { resource: 'opencode://ses_dde3055fdffeuorF9N1JostoRX', title: Implement and test reader options for archive endpoint checks and newer-head polling }
   - { resource: 'opencode://ses_ddb8e5371ffe67670Xf5mtMPNY', title: Implement and qualify the advisory sealed-tip probe and opt-in timer policy }
@@ -122,6 +123,8 @@ The [reader probe tests](src/tests.rs) count zero archive observations across 12
 The [CLI fake-clock tests](cli/src/wait/tests.rs) exercise deadline priority after early and late timer wakes. With a real source and unchanged registers, they remove the tip's seal and observe a full-check failure at the selected deadline: 250 ms in default poll, 2 s in probe, and 250 ms in strict probe. A final seal after an unchanged probe survives gate contention and drains the same JSONL as finite replay, with no new write after unlock. The [CLI subprocess fixture](cli/tests/tail.rs) parses complete frames, resumes after the accepted token, and checks closed pipes in default and probe runs. At `76d37acc`, 31 active workspace tests passed; the two ignored process entrypoints were exercised by their parent tests.
 
 In the [paired timer trial](../design/reader/probe-trial0.gpt62a.md), both modes delivered the same 40 sparse frames. Probe reduced local p95 seal-to-frame latency from about 245 ms to 49 ms. On a stopped, three-row capture it used less idle CPU with default checks, but more with `--check-archive-predecessors`. The [reader correctness review](../design/reader/probe-review0.gpt62s.md) and [wait-policy review](../design/reader/probe-review0.glm53m.md) approved the opt-in trial.
+
+The [timeline sink experiments](../design/reader/kubeless-assessment-handoff0.gpt62s.md#what-the-timeline-experiments-established) follow those rows through a local SQLite commit: recovering after a lost commit reply, resuming a stalled page or pipe after unlink, and measuring seal-to-commit latency with and without a backlog.
 
 ```sh
 umask 077
