@@ -1,14 +1,17 @@
 //! Shared local source binding and observation format for native tracing-lance.
 mod archive;
+mod read_metrics;
 mod source;
 mod wal;
 mod wire;
+#[cfg(feature = "read-diagnostics")]
+pub use read_metrics::ReadMetrics;
 
 pub use archive::{
     ArchiveCoverage, ArchiveOwner, ArchivePolicy, ArchivePosition, ArchiveProgress, ArchiveReceipt, ArchiveShardError, ArchiveView, RECEIPT_KEY,
 };
 pub use source::{ChangeProbe, Source};
-pub use wal::{HotEntry, HotRead, RunDiscovery, RunIssue, RunRegistration};
+pub use wal::{ExtentSample, HotEntry, HotRead, RunDiscovery, RunIssue, RunRegistration};
 pub use wire::{FieldItem, FieldLayout, FieldValue, MAX_BYTES, MAX_FIELD_NAME, MAX_FIELDS, MAX_PAYLOAD, MAX_TEXT, Observation, TableLayout};
 
 use serde::{Deserialize, Serialize};
@@ -56,6 +59,8 @@ pub enum Error {
     Integrity(String),
     #[error("maintenance owner busy")]
     Busy,
+    #[error("native directory visit limit exceeded")]
+    SampleLimit,
     #[error("local I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("Lance: {0}")]

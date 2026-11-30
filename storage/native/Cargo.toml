@@ -4,6 +4,9 @@ edition.workspace = true
 version.workspace = true
 publish.workspace = true
 
+[features]
+read-diagnostics = []
+
 [dependencies]
 arrow-array = "58"
 arrow-buffer = "58"

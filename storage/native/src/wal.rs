@@ -1,5 +1,5 @@
 //! Qualification of the pinned local native WAL protocol, shared by read and maintenance.
-use crate::{ArchivePosition, CaptureId, Error, Observation, Occurrence, Result, Source, integrity};
+use crate::{ArchivePosition, CaptureId, Error, Observation, Occurrence, Result, Source, integrity, read_metrics::count};
 use arrow_array::RecordBatch;
 use lance::dataset::mem_wal::{
     ShardManifestStore, WalTailer,
@@ -19,6 +19,7 @@ pub(crate) const EPOCH: u64 = 1;
 pub(crate) const MAX_ENTRY_ROWS: u64 = 4096;
 // Generous wire-format ceiling over the producer's bounded Arrow IPC batch.
 const MAX_WAL_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_DIRENTS: usize = 1_048_576;
 pub(crate) type Rows = Vec<(Occurrence, Observation)>;
 
 #[derive(Debug, Default)]
@@ -39,6 +40,13 @@ pub enum RunRegistration {
     Absent,
     Incomplete,
     Registered,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtentSample {
+    Registered { max_entry: u64 },
+    Incomplete,
+    Absent,
 }
 
 #[derive(Debug)]
@@ -80,8 +88,8 @@ impl Source {
     /// Verified native registrations and isolated per-run issues. A source-wide
     /// binding or namespace enumeration failure is returned separately as Err.
     pub async fn discover_runs(&self) -> Result<RunDiscovery> {
-        self.check_bound_root()?;
-        self.check_registration_root()?;
+        count!(self, discoveries);
+        self.check_read_namespace()?;
         let mut report = RunDiscovery::default();
         for run in self.native_run_ids()? {
             match self.run_registration(run).await {
@@ -90,10 +98,12 @@ impl Source {
                 Err(error) => report.issues.push(RunIssue { run, error }),
             }
         }
+        self.check_read_namespace()?;
         Ok(report)
     }
 
     pub async fn run_registration(&self, run: CaptureId) -> Result<RunRegistration> {
+        count!(self, registration_checks);
         self.check_bound_root()?;
         let shard = self.shard_dir(run);
         if !wal_dir_present(self, &shard)? {
@@ -121,7 +131,7 @@ impl Source {
         // Inspect exact versions ourselves. The native latest finder can stop
         // at a gap, and v1 product shards never update their registration.
         if wal_dir_present(self, &manifest)? {
-            for item in fs::read_dir(&manifest)? {
+            for item in bounded_dirents(fs::read_dir(&manifest)?, MAX_DIRENTS) {
                 let item = item?;
                 if let Some(name) = item.file_name().to_str()
                     && let Some(v) = parse_bit_reversed_filename(name)
@@ -152,6 +162,22 @@ impl Source {
         Ok(RunRegistration::Registered)
     }
 
+    /// One bounded streaming name sample, not validation of an entry or a
+    /// sequence frontier. A concurrently retired name remains evidence.
+    pub async fn sample_hot_extent(&self, run: CaptureId) -> Result<ExtentSample> {
+        count!(self, extent_samples);
+        self.check_read_namespace()?;
+        let result = match self.run_registration(run).await? {
+            RunRegistration::Registered => ExtentSample::Registered {
+                max_entry: inventory(self, run, 0)?.max,
+            },
+            RunRegistration::Incomplete => ExtentSample::Incomplete,
+            RunRegistration::Absent => ExtentSample::Absent,
+        };
+        self.check_read_namespace()?;
+        Ok(result)
+    }
+
     /// Read exactly `entry`, whose first sequence must be `after_seq + 1`.
     /// Returns an owned bounded entry even if maintenance unlinks it afterward.
     pub async fn read_hot(&self, run: CaptureId, entry: NonZeroU64, after_seq: u64) -> Result<HotRead> {
@@ -160,6 +186,24 @@ impl Source {
             return Ok(HotRead::Unregistered(status));
         }
         self.read_hot_registered(run, entry, after_seq).await
+    }
+
+    /// Read a slot for which the caller already has independent physical
+    /// evidence (e.g. an opening sample). Confirm an initial miss by reopening
+    /// the exact same slot, without inventorying the whole suffix. Two misses
+    /// still require archive reconciliation by the caller.
+    pub async fn read_hot_expected(&self, run: CaptureId, entry: NonZeroU64, after_seq: u64) -> Result<HotRead> {
+        let status = self.run_registration(run).await?;
+        if status != RunRegistration::Registered {
+            return Ok(HotRead::Unregistered(status));
+        }
+        let tailer = self.wal_tailer(run).await?;
+        for _ in 0..2 {
+            if let Some(wal) = read_wal(self, &tailer, run, entry.get(), after_seq).await? {
+                return Ok(HotRead::Entry(wal));
+            }
+        }
+        Ok(HotRead::IdleTip)
     }
 
     pub(crate) async fn read_hot_registered(&self, run: CaptureId, entry: NonZeroU64, after_seq: u64) -> Result<HotRead> {
@@ -171,7 +215,7 @@ impl Source {
         let dir = self.path().join("_mem_wal");
         let mut ids = Vec::new();
         if wal_dir_present(self, &dir)? {
-            for item in fs::read_dir(dir)? {
+            for item in bounded_dirents(fs::read_dir(dir)?, MAX_DIRENTS) {
                 let item = item?;
                 if let Some(name) = item.file_name().to_str()
                     && let Ok(run) = name.parse::<CaptureId>()
@@ -220,12 +264,16 @@ pub(crate) async fn read_next(
 }
 
 pub(crate) async fn read_wal(source: &Source, tailer: &WalTailer, run: CaptureId, entry: u64, after_seq: u64) -> Result<Option<HotEntry>> {
+    count!(source, hot_attempts);
     let Some(object) = wal_object(source, run, entry)? else {
         return Ok(None);
     };
     if object.len() > MAX_WAL_OBJECT_BYTES {
         return Err(integrity("native WAL object exceeds its IPC size limit"));
     }
+    // Lance 14.0.3 returns None for a typed get NotFound, not for errors
+    // reading the body from an acquired local fd. Never reinterpret the latter
+    // via a pathname stat: unlink cannot erase an opened inode's bytes.
     let Some(wal) = tailer.read_entry(entry).await? else {
         return Ok(None);
     };
@@ -253,6 +301,7 @@ pub(crate) async fn read_wal(source: &Source, tailer: &WalTailer, run: CaptureId
             rows.push((key, row));
         }
     }
+    count!(source, hot_entries);
     Ok(Some(HotEntry {
         position: ArchivePosition {
             entry,
@@ -270,20 +319,26 @@ pub(crate) struct Inventory {
 }
 
 pub(crate) fn inventory(source: &Source, run: CaptureId, through: u64) -> Result<Inventory> {
+    count!(source, inventories);
     let path = source.wal_file(run, 1);
     let dir = wal_dir(&path);
     let mut found = Inventory { count: 0, max: through };
     if !wal_dir_present(source, dir)? {
         return Ok(found);
     }
-    for file in fs::read_dir(dir)? {
+    for file in bounded_dirents(fs::read_dir(dir)?, MAX_DIRENTS) {
         let file = file?;
         let name = file.file_name();
         let Some(pos) = name.to_str().and_then(physical_position) else {
             continue;
         };
-        if !file.file_type()?.is_file() {
-            return Err(integrity("non-regular canonical WAL path"));
+        match file.file_type() {
+            Ok(ty) if ty.is_file() => (),
+            // On filesystems needing a stat for d_type, retain evidence from
+            // the name already sampled even if unlink won that stat.
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            Ok(_) => return Err(integrity("non-regular canonical WAL path")),
+            Err(e) => return Err(e.into()),
         }
         if pos > through {
             found.count += 1;
@@ -291,6 +346,23 @@ pub(crate) fn inventory(source: &Source, run: CaptureId, through: u64) -> Result
         }
     }
     Ok(found)
+}
+
+fn bounded_dirents<T>(iter: impl Iterator<Item = std::io::Result<T>>, max: usize) -> impl Iterator<Item = Result<T>> {
+    iter.take(max + 1)
+        .enumerate()
+        .map(move |(index, item)| if index == max { Err(Error::SampleLimit) } else { Ok(item?) })
+}
+
+#[cfg(test)]
+#[test]
+fn directory_visit_cap_includes_irrelevant_names() {
+    assert_eq!(bounded_dirents([Ok("stage"), Ok("junk")].into_iter(), 2).count(), 2);
+    let mut names = bounded_dirents([Ok("stage"), Ok("junk"), Ok("irrelevant"), Ok("unvisited")].into_iter(), 2);
+    assert_eq!(names.next().unwrap().unwrap(), "stage");
+    assert_eq!(names.next().unwrap().unwrap(), "junk");
+    assert!(matches!(names.next(), Some(Err(Error::SampleLimit))));
+    assert!(names.next().is_none());
 }
 
 pub(crate) fn physical_position(name: &str) -> Option<u64> {

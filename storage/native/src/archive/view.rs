@@ -1,6 +1,7 @@
 use super::{ArchiveCoverage, ArchiveReceipt, RECEIPT_KEY, compare_wal};
 use crate::{
     CaptureId, Observation, Occurrence, Result, Source, integrity,
+    read_metrics::count,
     source::{DirStamp, GENESIS_VERSION},
     wal::{Rows, read_wal},
     wire::digest_rows,
@@ -41,6 +42,7 @@ pub struct ArchiveView {
 
 impl ArchiveView {
     pub async fn open(source: &Source) -> Result<Self> {
+        count!(source, strict_opens);
         let head_sample = source.archive_stamp()?;
         let latest = source.open_dataset().await?;
         source.validate_genesis(&latest).await?;
@@ -58,6 +60,7 @@ impl ArchiveView {
     /// Verify new transactions, sharing the already verified immutable prefix.
     /// A quiet refresh reopens the manifest but does not scan historical rows.
     pub async fn refresh(&self) -> Result<Self> {
+        count!(self.source, archive_refreshes);
         let head_sample = self.source.archive_stamp()?;
         self.extend(self.source.open_dataset().await?, head_sample).await
     }
@@ -85,6 +88,16 @@ impl ArchiveView {
         self.commits(run).last().map_or(ArchiveCoverage::default(), |c| c.receipt.through)
     }
 
+    /// Exact verified receipt boundary at this physical slot; slot zero is
+    /// the empty prefix, including for runs not in the catalog.
+    pub fn coverage_at_entry(&self, run: CaptureId, entry: u64) -> Option<ArchiveCoverage> {
+        if entry == 0 {
+            return Some(ArchiveCoverage::default());
+        }
+        let end = self.commit_at_entry(run, entry)?.receipt.through;
+        (end.through_entry == entry).then_some(end)
+    }
+
     /// Range receipts for this run, in sequence order, with their base versions.
     pub fn receipts(&self, run: CaptureId) -> impl ExactSizeIterator<Item = (u64, &ArchiveReceipt)> + '_ {
         self.commits(run).iter().map(|c| (c.version, &c.receipt))
@@ -100,6 +113,7 @@ impl ArchiveView {
         let Some(commit) = self.commit_at_seq(run, next) else {
             return Ok(None);
         };
+        count!(self.source, cold_reads);
         let mut rows = scan(&self.source, &self.dataset, commit).await?;
         rows.drain(..(next - commit.receipt.previous.through_seq - 1) as usize);
         Ok(Some(rows))
@@ -306,6 +320,7 @@ async fn read_commit(prior: &Dataset, at: &Dataset) -> Result<Commit> {
 }
 
 async fn scan(source: &Source, dataset: &Dataset, commit: &Commit) -> Result<Rows> {
+    count!(source, archive_body_reads);
     let receipt = &commit.receipt;
     let fragments = dataset
         .fragments()

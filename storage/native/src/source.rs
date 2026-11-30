@@ -60,6 +60,8 @@ pub struct Source {
     layout: TableLayout,
     schema: SchemaRef,
     root: (u64, u64),
+    #[cfg(feature = "read-diagnostics")]
+    pub(crate) reads: Arc<crate::read_metrics::Counters>,
 }
 
 impl Source {
@@ -92,6 +94,8 @@ impl Source {
             layout,
             schema,
             root,
+            #[cfg(feature = "read-diagnostics")]
+            reads: Arc::default(),
         };
         make_private_dir(&source.control())?;
         make_private_dir(&source.control().join("runs"))?;
@@ -137,6 +141,8 @@ impl Source {
             layout,
             schema,
             root,
+            #[cfg(feature = "read-diagnostics")]
+            reads: Arc::default(),
         };
         source.ensure_dataset(&dataset)?;
         check_private_dir(&source.control())?;
@@ -148,6 +154,20 @@ impl Source {
 
     pub fn id(&self) -> SourceId {
         self.id
+    }
+
+    #[cfg(feature = "read-diagnostics")]
+    pub fn read_metrics(&self) -> crate::ReadMetrics {
+        self.reads.snapshot()
+    }
+
+    /// Check shared namespace/binding after a potentially run-local error.
+    /// An absent (never initialized) shard namespace is permitted.
+    pub fn check_read_namespace(&self) -> Result<()> {
+        self.check_bound_root()?;
+        self.check_registration_root()?;
+        self.membership_stamp()?;
+        Ok(())
     }
     pub fn path(&self) -> &Path {
         &self.path
