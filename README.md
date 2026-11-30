@@ -5,6 +5,11 @@ producer start gets its own native WAL shard and fresh run ID. An independent
 archive owner publishes those rows to the same base table for ordinary Lance
 queries. See the [capture guide](capture/README.md) for setup, mapping and limits.
 
+The [native/2 schema reference](SCHEMA.md) lists every column and explains which
+Rust `tracing` callbacks and values survive capture. The [epic and ticket
+outline](ROADMAP.md) maps the qualified build to its evidence and proposes the
+next work on tracing fidelity, span queries, archive operations and long histories.
+
 `(capture_id, producer_seq)` is the occurrence address in both tiers. The
 worker assigns consecutive sequences after admission; clocks and duplicate
 payloads don't affect identity. A native `WalTailer` can observe durable rows
