@@ -64,11 +64,11 @@ trees and the standalone stale-fd/retirement witness passed.
 
 The [opt-in cost harness](../../experiments/native-tail-checks/perf/README.md)
 provides the locked rerun command, raw distributions, input hashes, and exact
-row digests. It does not run in the default suite. In the full recorded build
-snapshot, strict audit at 1,024 entries took 14.914 s and whole replay after open
-took 5.619 s (warm kernel cache, unoptimized); forty unchanged checks at each
-history tier read zero historical bodies. At 64 runs the quiet B was delivered
-with 212 hot A pages still pending. Split replay verified 262,144 rows in 4,096
+row digests. It does not run in the default suite. At `2446e883`, strict audit
+at 1,024 entries took 12.227 s and whole replay after open took 5.194 s (warm
+kernel cache, unoptimized); forty unchanged checks at each history tier read
+zero historical bodies. At 64 runs the quiet B was delivered with 184 hot A
+pages still pending. Split replay verified 262,144 rows in 4,096
 pages, with one peak live delivery extent and 64 rows per offered vector;
 130 real CLI frames matched byte-for-byte across owner-driven retirement.
 These are descriptive, input-hashed measurements, not release-mode budgets.

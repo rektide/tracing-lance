@@ -149,3 +149,30 @@ the 64 saved pages remained intact after reader drop. In the separate frame
 fixture both saved pages survived physical WAL retirement and reader drop.
 All 130 hot/cold CLI frames matched byte-for-byte by key; see the
 [frame digest](recorded/frames.sha256).
+
+## Full rerun at product `2446e883`
+
+[Revision and machine](recorded-2446/revision.txt), [input file hashes](recorded-2446/inputs.sha256),
+[raw CSV (gzip)](recorded-2446/raw.csv.gz), [percentiles](recorded-2446/summary.csv),
+[binary hashes](recorded-2446/executables.sha256) and [130-frame digest](recorded-2446/frames.sha256).
+The reader, CLI and native product sources were committed; the opt-in harness
+files were uncommitted and are identified by their hashes. The later
+`da9a91b1` scheduler fix affects only Follow after an advisory refresh.
+
+| One-row entries | Native strict open | Streaming WAL cut sample | Whole replay after open |
+| ---: | ---: | ---: | ---: |
+| 1 | 13.35 ms | 0.98 ms | 7.23 ms |
+| 64 | 468.72 ms | 0.38 ms | 322.62 ms |
+| 256 | 2.900 s | 0.85 ms | 2.327 s |
+| 1,024 | 12.227 s | 7.53 ms | 5.194 s |
+
+At 1,024 the after-last reader spent 12.217 s opening and 0.155 ms draining
+zero rows; the unchanged refresh p50/p95/max was 9.76/11.14/12.75 ms. Forty
+unchanged checks at each tier read zero historical bodies. Quiet tick
+p50/p95/max was 0.069/0.675/2.213 ms (one run) and 0.723/0.937/32.436 ms
+(64), with two forced quiet rounds in each case and no history body scan.
+B arrived after A's 72nd flood page with 184 A pages still pending, 47 native
+visits after B's append and within A's 64-call turn bound. Split replay took
+221.65 s: 262,144 rows, 4,096 offers and hot decodes, one live delivery extent,
+64-row vectors with capacity 64, caller peak 65 pages. All 130 CLI frames again
+matched byte-for-byte by key before and after owner-driven physical retirement.
