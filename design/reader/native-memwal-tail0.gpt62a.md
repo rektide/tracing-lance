@@ -16,7 +16,7 @@ sources:
 
 # Tail work directly from Lance MemWAL
 
-**Start the architecture assessment with the [upstream-first handoff and copyable prompt](upstream-first-handoff0.gpt62a.md#copyable-starter-prompt).** The delivery sketch below records a prior proposal. Whether a consumer needs a scanner, a WAL tailer, an explicitly stored occurrence address, or a combination is the question under investigation.
+**The [multi-producer implementation design](../tracing/native-capture0.gpt62a.md) supersedes this delivery sketch.** The new tail promises resume on retained WAL. Automatic resume across retirement, discussed below, is the stronger historical proposal. See the [upstream-first research handoff](upstream-first-handoff0.gpt62a.md#copyable-starter-prompt) for the distinguishing tests.
 
 **Goal:** start a read-only follower, publish a trace event, and see it in that follower while `events.lance` is still empty. A follower that goes away and resumes later must see the same ordered suffix, even if those events have since moved to the table. The storage system is Lance. SQLite is excluded from the product; its only use in this repository is in preserved experiments.
 
