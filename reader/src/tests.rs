@@ -1,385 +1,382 @@
-use super::{Mode, ReadError, Reader, ReaderOptions, Start, Step, Token};
-use std::{
-    cell::{Cell, RefCell},
-    fs,
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
-    rc::Rc,
-    thread,
-    time::{Duration, Instant},
-};
-use tracing_lance::{Config, initialize, start};
-use tracing_lance_history::Point;
-use tracing_subscriber::prelude::*;
-use uuid::Uuid;
+use super::*;
+use lance::dataset::mem_wal::{WalAppender, util::wal_entry_filename};
+use std::{fs, num::NonZeroU64, path::PathBuf};
+use tracing_lance_native::{ArchiveOwner, ArchivePolicy};
 
-thread_local! {
-    static BEFORE_REFRESH_GATE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
-    static ARCHIVE_OBSERVES: Cell<usize> = const { Cell::new(0) };
+struct Fixture {
+    _dir: tempfile::TempDir,
+    source: Source,
 }
 
-pub(super) fn archive_observed() {
-    ARCHIVE_OBSERVES.set(ARCHIVE_OBSERVES.get() + 1);
-}
+impl Fixture {
+    fn new() -> Self {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.test-agent/tail-unit");
+        fs::create_dir_all(&scratch).unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let source = Source::create(dir.path().join("events.lance"), Default::default()).unwrap();
+        Self { _dir: dir, source }
+    }
 
-pub(super) fn before_refresh_gate() {
-    if let Some(publish) = BEFORE_REFRESH_GATE.take() {
-        publish();
+    fn reader(&self, after: &Bookmark, mode: Mode) -> Reader {
+        Reader::open(self.source.path(), self.source.id(), after, mode).unwrap()
+    }
+
+    fn book(&self) -> Bookmark {
+        Bookmark::empty(self.source.id())
+    }
+
+    fn archive(&self, steps: usize) -> ArchiveOwner {
+        let mut owner = ArchiveOwner::open(
+            &self.source,
+            ArchivePolicy {
+                max_entries_per_step: 128,
+                max_retirements_per_step: 128,
+                max_stage_visits_per_step: 0,
+                min_retention: Duration::ZERO,
+            },
+        )
+        .unwrap();
+        for _ in 0..steps {
+            assert!(owner.step().unwrap().shard_errors.is_empty());
+        }
+        owner
+    }
+
+    fn slot(&self, run: CaptureId, entry: u64) -> PathBuf {
+        self.source
+            .path()
+            .join("_mem_wal")
+            .join(run.to_string())
+            .join("wal")
+            .join(wal_entry_filename(entry))
     }
 }
 
-fn scratch() -> tempfile::TempDir {
-    let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.test-agent/reader");
-    fs::create_dir_all(&scratch).unwrap();
-    tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(scratch.canonicalize().unwrap())
-        .unwrap()
+struct Writer {
+    wal: WalAppender,
+    rt: Runtime,
+    _guard: fs::File,
+    run: CaptureId,
+    last: u64,
+    entry: u64,
 }
 
-fn hot_config() -> Config {
-    let mut config = Config::for_target_root("demo");
-    config.wal_flush_interval = Duration::from_secs(3600);
-    config.table_write_interval = config.wal_flush_interval;
-    config.cleanup_interval = config.wal_flush_interval;
-    config.table_write_bytes = None;
-    config
-}
-
-#[test]
-fn refresh_observes_new_seal_without_extending_the_sampled_cut() {
-    let scratch = scratch();
-    let root = scratch.path().join("root");
-    let id = Uuid::from_u128(44);
-    initialize(&root, id).unwrap();
-    let (layer, control) = start(&root, id, hot_config()).unwrap();
-    let control = Rc::new(control);
-    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
-    let publish = move |ordinal| {
-        tracing::dispatcher::with_default(&dispatch, || tracing::info!(target: "demo", ordinal));
-        assert_eq!(control.flush_wal().unwrap(), ordinal);
-    };
-    let publish_before_gate = |ordinal| {
-        let publish = publish.clone();
-        assert!(BEFORE_REFRESH_GATE.replace(Some(Box::new(move || publish(ordinal)))).is_none());
-    };
-    publish(1);
-    let mut follow = Reader::open(&root, id, Start::Beginning, Mode::Follow).unwrap();
-    assert!(follow.needs_poll().unwrap());
-    assert!(matches!(follow.poll().unwrap(), Step::Rows(rows) if rows.len() == 1 && rows[0].ordinal() == 1));
-    assert!(follow.needs_poll().unwrap());
-    assert!(matches!(follow.poll().unwrap(), Step::AtTip(1)));
-    let gate = fs::File::open(root.join("read-gate")).unwrap();
-    gate.lock().unwrap();
-    let observations = ARCHIVE_OBSERVES.get();
-    for _ in 0..128 {
-        assert!(!follow.needs_poll().unwrap(), "idle probes do not take the gate");
-    }
-    assert_eq!(ARCHIVE_OBSERVES.get(), observations);
-    assert!(matches!(follow.poll().unwrap(), Step::Contended));
-    assert_eq!(ARCHIVE_OBSERVES.get(), observations + 1);
-    drop(gate);
-    assert!(follow.needs_poll().unwrap());
-    // Flush through the real writer after the refresh samples H=1, but before
-    // it takes the shared gate. The gate observes h=2 and validates only H=1.
-    publish_before_gate(2);
-    assert!(matches!(follow.poll().unwrap(), Step::Progress), "newer gate head must not report idle");
-    assert_eq!(follow.examined, 1);
-    assert_eq!(follow.window.as_ref().unwrap().head.end, 1);
-    assert_eq!(follow.seen_head.end, 2);
-    assert!(follow.needs_poll().unwrap());
-    assert!(matches!(follow.poll().unwrap(), Step::Progress)); // Validate the new cut.
-    let window = follow.window.as_ref().unwrap();
-    assert_eq!(window.head.end, 2);
-    assert_eq!(window.head, follow.seen_head);
-    assert_eq!(window.view.floor, follow.seen_floor);
-    assert!(follow.needs_poll().unwrap(), "even a fresh window is not idle after Progress");
-    assert!(matches!(follow.poll().unwrap(), Step::Rows(rows) if rows.len() == 1 && rows[0].ordinal() == 2));
-    assert!(matches!(follow.poll().unwrap(), Step::AtTip(2)));
-
-    // The same interleaving during Once open still freezes the sampled cut.
-    publish_before_gate(3);
-    let mut once = Reader::open(&root, id, Start::Beginning, Mode::Once).unwrap();
-    assert_eq!(once.seen_head.end, 3);
-    assert!(once.needs_poll().unwrap());
-    assert!(matches!(once.poll().unwrap(), Step::Rows(rows) if rows.len() == 1 && rows[0].ordinal() == 1));
-    assert!(matches!(once.poll().unwrap(), Step::Rows(rows) if rows.len() == 1 && rows[0].ordinal() == 2));
-    assert!(matches!(once.poll().unwrap(), Step::Done(2)));
-    assert!(once.needs_poll().unwrap());
-
-    let opt_out = ReaderOptions::default().reobserve_newer_head(false);
-    let mut follow = Reader::open_with_options(&root, id, Start::Beginning, Mode::Follow, opt_out).unwrap();
-    for ordinal in 1..=3 {
-        assert!(matches!(follow.poll().unwrap(), Step::Rows(rows) if rows.len() == 1 && rows[0].ordinal() == ordinal));
-    }
-    publish_before_gate(4);
-    assert!(matches!(follow.poll().unwrap(), Step::AtTip(3)));
-    assert_eq!(follow.window.as_ref().unwrap().head.end, 3);
-    assert_eq!(follow.seen_head.end, 4);
-    assert!(follow.needs_poll().unwrap(), "seen head cannot substitute for validated head");
-    assert_eq!(follow.examined, 3);
-    assert_eq!(follow.window.as_ref().unwrap().head.end, 3);
-    assert!(matches!(follow.poll().unwrap(), Step::Progress));
-    assert!(matches!(follow.poll().unwrap(), Step::Rows(rows) if rows.len() == 1 && rows[0].ordinal() == 4));
-    assert!(matches!(follow.poll().unwrap(), Step::AtTip(4)));
-
-    publish_before_gate(5);
-    let after_four = Start::After(Token::new(id, 4).unwrap());
-    let mut once = Reader::open_with_options(&root, id, after_four, Mode::Once, opt_out).unwrap();
-    assert_eq!(once.seen_head.end, 5);
-    assert!(matches!(once.poll().unwrap(), Step::Done(4)));
-}
-
-#[test]
-fn idle_probe_distinguishes_floor_seen_under_gate_from_validated_floor() {
-    fn wait_until(mut ready: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !ready() {
-            assert!(Instant::now() < deadline, "capture maintenance did not finish");
-            thread::sleep(Duration::from_millis(10));
+impl Writer {
+    fn new(source: &Source) -> Self {
+        let rt = Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let mut guard = None;
+        let (run, wal) = rt.block_on(source.claim_writer(&mut guard, None)).unwrap();
+        Self {
+            wal,
+            rt,
+            _guard: guard.unwrap(),
+            run,
+            last: 0,
+            entry: 0,
         }
     }
 
-    let scratch = scratch();
-    let root = scratch.path().join("root");
-    let id = Uuid::new_v4();
-    initialize(&root, id).unwrap();
-    let append = |config, ordinal| {
-        let (layer, control) = start(&root, id, config).unwrap();
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || tracing::info!(target: "demo", ordinal));
-        assert_eq!(control.flush_wal().unwrap(), ordinal);
-        control
-    };
-    let mut archive_first = hot_config();
-    archive_first.table_write_bytes = Some(1);
-    let control = append(archive_first, 1);
-    wait_until(|| control.progress().table_ordinal == 1);
-    assert_eq!(control.shutdown().unwrap().retired_segment, 0);
-    assert_eq!(append(hot_config(), 2).shutdown().unwrap().table_ordinal, 1);
-
-    let tip = Point { seq: 2, end: 2 };
-    let retired = Point { seq: 1, end: 1 };
-    let mut follow = Reader::open(&root, id, Start::After(Token::new(id, tip.end).unwrap()), Mode::Follow).unwrap();
-    assert!(matches!(follow.poll().unwrap(), Step::AtTip(2)));
-    assert!(!follow.needs_poll().unwrap());
-    assert!(
-        BEFORE_REFRESH_GATE
-            .replace(Some(Box::new(move || {
-                // Retire the archived predecessor after F → L → H, before the gate.
-                // The sampled endpoint is still retained, so refresh can return AtTip.
-                let mut cleanup = hot_config();
-                cleanup.wal_retention = Duration::ZERO;
-                cleanup.cleanup_interval = Duration::from_millis(10);
-                let (_layer, control) = start(&root, id, cleanup).unwrap();
-                wait_until(|| control.progress().retired_segment == 1);
-                assert_eq!(control.shutdown().unwrap().retired_segment, 1);
-            })))
-            .is_none()
-    );
-
-    assert!(matches!(follow.poll().unwrap(), Step::AtTip(2)));
-    let window = follow.window.as_ref().unwrap();
-    assert_eq!(window.view.floor, Point::ZERO);
-    assert_eq!(window.head, tip);
-    assert_eq!(follow.seen_floor, retired);
-    assert_eq!(follow.seen_head, tip);
-    assert_eq!(follow.root.floor().unwrap().point, follow.seen_floor);
-    assert_eq!(follow.root.head().unwrap().tip, follow.seen_head);
-    assert!(follow.needs_poll().unwrap(), "seen floor cannot substitute for validated floor");
-    assert!(matches!(follow.poll().unwrap(), Step::AtTip(2)));
-    assert_eq!(follow.window.as_ref().unwrap().view.floor, retired);
-    assert!(!follow.needs_poll().unwrap());
+    fn append(&mut self, source: &Source, n: usize) {
+        let first = self.last + 1;
+        let rows: Vec<_> = (first..first + n as u64)
+            .map(|seq| Observation {
+                captured_us: 10 - seq % 10,
+                kind: format!("ext-{seq}"),
+                ..Default::default()
+            })
+            .collect();
+        let batch = source
+            .layout()
+            .encode(source.schema().clone(), self.run, NonZeroU64::new(first).unwrap(), &rows)
+            .unwrap();
+        self.entry += 1;
+        assert_eq!(self.rt.block_on(self.wal.append(vec![batch])).unwrap().entry_position, self.entry);
+        self.last += n as u64;
+    }
 }
 
-#[test]
-fn idle_probe_checks_bindings_and_errors_stop_the_handle() {
-    for name in ["root", "read-gate", "events.lance", "identity", "head"] {
-        let scratch = scratch();
-        let root = scratch.path().join("root");
-        let id = Uuid::new_v4();
-        initialize(&root, id).unwrap();
-        let mut follow = Reader::open(&root, id, Start::Beginning, Mode::Follow).unwrap();
-        assert!(matches!(follow.poll().unwrap(), Step::AtTip(0)));
-        let path = if name == "root" { root.clone() } else { root.join(name) };
-        let saved = scratch.path().join("saved");
-        fs::rename(&path, &saved).unwrap(); // keep the old inode alive
-        match name {
-            "root" => initialize(&path, id).unwrap(), // even a replacement with the same UUID
-            "events.lance" => fs::create_dir(&path).unwrap(),
-            "read-gate" => {
-                fs::File::create_new(&path).unwrap();
+fn drain(reader: &mut Reader) -> (Vec<Record>, Vec<RunFailure>, bool) {
+    let (mut rows, mut failures) = (Vec::new(), Vec::new());
+    for _ in 0..512 {
+        match reader.step().unwrap() {
+            Step::Rows(page) => {
+                assert!((1..=64).contains(&page.len()));
+                assert_eq!(page.capacity(), page.len());
+                rows.extend(page);
             }
-            "identity" | "head" => fs::write(&path, b"invalid").unwrap(),
-            _ => unreachable!(),
+            Step::Progress => (),
+            Step::RunFailed(failure) => failures.push(failure),
+            Step::Done => return (rows, failures, true),
+            Step::Partial => return (rows, failures, false),
+            Step::Idle(_) => panic!("finite reader idled"),
         }
-        let error = if matches!(name, "identity" | "head") {
-            ReadError::InconsistentHistory
-        } else {
-            ReadError::RootBinding
-        };
-        assert_eq!(follow.needs_poll(), Err(error), "{name}");
-        match name {
-            "root" => fs::rename(&path, scratch.path().join("replacement")).unwrap(),
-            "events.lance" => fs::remove_dir(&path).unwrap(),
-            _ => fs::remove_file(&path).unwrap(),
-        }
-        fs::rename(&saved, &path).unwrap();
-        assert_eq!(follow.needs_poll(), Err(error));
-        assert_eq!(follow.poll().err(), Some(error));
     }
+    panic!("finite reader did not finish within the scheduled turn bound")
 }
 
-#[test]
-fn runtime_refusal_does_not_poison_probe_or_poll() {
-    let scratch = scratch();
-    let root = scratch.path().join("root");
-    let id = Uuid::new_v4();
-    initialize(&root, id).unwrap();
-    let mut follow = Reader::open(&root, id, Start::Beginning, Mode::Follow).unwrap();
-    assert!(matches!(follow.poll().unwrap(), Step::AtTip(0)));
-    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-    rt.block_on(async {
-        assert_eq!(follow.needs_poll(), Err(ReadError::InvalidRuntime));
-        assert_eq!(follow.poll().err(), Some(ReadError::InvalidRuntime));
-    });
-    assert!(!follow.needs_poll().unwrap());
-    assert!(matches!(follow.poll().unwrap(), Step::AtTip(0)));
-}
-
-#[test]
-fn probe_latches_work_without_installing_its_samples() {
-    let scratch = scratch();
-    let root = scratch.path().join("root");
-    let id = Uuid::new_v4();
-    initialize(&root, id).unwrap();
-    let mut follow = Reader::open(&root, id, Start::Beginning, Mode::Follow).unwrap();
-    assert!(matches!(follow.poll().unwrap(), Step::AtTip(0)));
-    let original = fs::read(root.join("head")).unwrap();
-    // Inject a well-formed hint with no seal behind it; it is not a new cut.
-    fs::write(root.join("head"), br#"{"tip":{"seq":1,"end":1},"phase":"Ready"}"#).unwrap();
-    assert!(follow.needs_poll().unwrap());
-    assert_eq!(follow.seen_head.end, 0);
-    assert_eq!(follow.examined, 0);
-    assert_eq!(follow.window.as_ref().unwrap().head.end, 0);
-    fs::write(root.join("head"), original).unwrap();
-    assert!(follow.needs_poll().unwrap(), "a later unchanged sample cannot clear demand");
-    assert!(matches!(follow.poll().unwrap(), Step::AtTip(0)));
-    assert!(!follow.needs_poll().unwrap());
-
-    fs::write(root.join("floor"), br#"{"point":{"seq":1,"end":1},"deleting":false}"#).unwrap();
-    assert_eq!(follow.needs_poll(), Err(ReadError::InconsistentHistory), "floor cannot lie beyond head");
-}
-
-#[test]
-fn caller_diagnostics_open_and_latch_once() {
-    use crate::DIAGNOSTIC_TARGET;
-    use std::{
-        collections::BTreeMap,
-        sync::{Arc, Mutex},
-    };
-    use tracing::{Event, Level, Subscriber, field};
-    use tracing_subscriber::{Layer, filter::filter_fn, layer::Context};
-
-    #[derive(Default)]
-    struct Fields(BTreeMap<&'static str, String>);
-    impl field::Visit for Fields {
-        fn record_str(&mut self, f: &field::Field, value: &str) {
-            self.0.insert(f.name(), value.to_owned());
-        }
-        fn record_u64(&mut self, f: &field::Field, value: u64) {
-            assert_eq!(f.name(), "cut_ordinal");
-            self.0.insert(f.name(), value.to_string());
-        }
-        fn record_debug(&mut self, _: &field::Field, _: &dyn std::fmt::Debug) {
-            panic!("non-primitive diagnostic field");
-        }
-    }
-    type Recorded = (&'static str, Level, Fields);
-    #[derive(Clone, Default)]
-    struct Recorder(Arc<Mutex<Vec<Recorded>>>);
-    impl<S: Subscriber> Layer<S> for Recorder {
-        fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
-            assert!(event.is_root());
-            let mut fields = Fields::default();
-            event.record(&mut fields);
-            assert_eq!(fields.0.len(), event.metadata().fields().len());
-            self.0.lock().unwrap().push((event.metadata().name(), *event.metadata().level(), fields));
-        }
-    }
-
-    let scratch = scratch();
-    let root = scratch.path().join("private-path");
-    let id = Uuid::new_v4();
-    initialize(&root, id).unwrap();
-    let (layer, control) = start(&root, id, hot_config()).unwrap();
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || tracing::info!(target: "demo", n = 1u64));
-    assert_eq!(control.flush_wal().unwrap(), 1);
-    control.shutdown().unwrap();
-
-    let recorder = Recorder::default();
-    let ops = recorder.clone().with_filter(filter_fn(|m| m.is_event() && m.target() == DIAGNOSTIC_TARGET));
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(ops), || {
-        let gate = fs::File::open(root.join("read-gate")).unwrap();
-        gate.lock().unwrap();
-        assert_eq!(Reader::open(&root, id, Start::Beginning, Mode::Follow).err(), Some(ReadError::SourceBusy));
-        drop(gate);
-        assert_eq!(
-            Reader::open(&root, Uuid::new_v4(), Start::Beginning, Mode::Follow).err(),
-            Some(ReadError::WrongGeneration)
-        );
-        let mut probe = Reader::open(&root, id, Start::After(Token::new(id, 1).unwrap()), Mode::Follow).unwrap();
-        let mut poll = Reader::open_with_options(&root, id, Start::SinceUs(u64::MAX), Mode::Follow, ReaderOptions::default()).unwrap();
-        assert!(matches!(poll.poll(), Ok(Step::Progress)));
-        for _ in 0..8 {
-            for reader in [&mut probe, &mut poll] {
-                assert!(matches!(reader.poll(), Ok(Step::AtTip(1))));
-                assert!(!reader.needs_poll().unwrap());
-            }
-        }
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        rt.block_on(async {
-            assert_eq!(probe.needs_poll(), Err(ReadError::InvalidRuntime));
-            assert_eq!(poll.poll().err(), Some(ReadError::InvalidRuntime));
-        });
-        assert!(!probe.needs_poll().unwrap());
-        fs::write(root.join("head"), "private-invalid-register").unwrap();
-        assert_eq!(probe.needs_poll(), Err(ReadError::InconsistentHistory));
-        assert_eq!(poll.poll().err(), Some(ReadError::InconsistentHistory));
-        for reader in [&mut probe, &mut poll] {
-            assert_eq!(reader.needs_poll(), Err(ReadError::InconsistentHistory));
-            assert_eq!(reader.poll().err(), Some(ReadError::InconsistentHistory));
-        }
-    });
-    let actual = recorder.0.lock().unwrap();
-    if !cfg!(feature = "diagnostics") {
-        assert!(actual.is_empty(), "the default reader emits no operation events");
-        return;
-    }
-    let actual = actual
+fn assert_run(rows: &[Record], run: CaptureId, expected: impl IntoIterator<Item = u64>) {
+    let actual: Vec<_> = rows
         .iter()
-        .map(|(name, level, fields)| (*name, *level, fields.0.iter().map(|(k, v)| (*k, v.as_str())).collect()));
-    let expected = [
-        ("reader.open", Level::WARN, BTreeMap::from([("error_code", "wrong_generation")])),
-        (
-            "reader.open",
-            Level::DEBUG,
-            BTreeMap::from([("mode", "follow"), ("start_kind", "after"), ("cut_ordinal", "1")]),
-        ),
-        (
-            "reader.open",
-            Level::DEBUG,
-            BTreeMap::from([("mode", "follow"), ("start_kind", "since"), ("cut_ordinal", "1")]),
-        ),
-        (
-            "reader.failed",
-            Level::WARN,
-            BTreeMap::from([("operation", "probe"), ("error_code", "invalid_history")]),
-        ),
-        (
-            "reader.failed",
-            Level::WARN,
-            BTreeMap::from([("operation", "poll"), ("error_code", "invalid_history")]),
-        ),
-    ];
-    assert_eq!(actual.collect::<Vec<_>>(), expected);
+        .filter(|r| r.advance.occurrence.capture_id == run)
+        .map(|r| (r.advance.occurrence.producer_seq.get(), r.row.kind.clone(), r.row.captured_us))
+        .collect();
+    assert_eq!(
+        actual,
+        expected.into_iter().map(|seq| (seq, format!("ext-{seq}"), 10 - seq % 10)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn genesis_empty_and_stage_only_are_not_publications() {
+    let f = Fixture::new();
+    assert!(matches!(f.reader(&f.book(), Mode::Once).step().unwrap(), Step::Done));
+    let mut w = Writer::new(&f.source);
+    assert!(drain(&mut f.reader(&f.book(), Mode::Once)).2);
+    w.append(&f.source, 1);
+    let slot = f.slot(w.run, 1);
+    fs::rename(&slot, slot.with_extension("arrow.tmp.3c3b89c8518b4c3b89c8518b3c3b89c8#1")).unwrap();
+    let (rows, failures, done) = drain(&mut f.reader(&f.book(), Mode::Once));
+    assert!(rows.is_empty() && failures.is_empty() && done);
+    fs::create_dir(&slot).unwrap();
+    let (rows, failures, done) = drain(&mut f.reader(&f.book(), Mode::Once));
+    assert!(rows.is_empty() && !done);
+    assert_eq!(
+        failures,
+        [RunFailure {
+            run: w.run,
+            class: RunFailureClass::SampleFailed
+        }]
+    );
+}
+
+#[test]
+fn closing_pin_covers_commit_and_retirement_during_open_without_extending_membership() {
+    let f = Fixture::new();
+    let mut a = Writer::new(&f.source);
+    a.append(&f.source, 2);
+    let run_a = a.run;
+    let mut a = Some(a);
+    let mut late = None;
+    let mut reader = Reader::open_with_gate(f.source.path(), f.source.id(), &f.book(), Mode::Once, |run, sample| {
+        assert_eq!((run, sample), (run_a, ExtentSample::Registered { max_entry: 1 }));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut a = a.take().unwrap();
+                a.append(&f.source, 3);
+                drop(a);
+                let mut b = Writer::new(&f.source);
+                late = Some(b.run);
+                b.append(&f.source, 1);
+                drop(b);
+                let owner = f.archive(3);
+                assert_eq!(owner.view().coverage(run_a).through_entry, 2);
+                assert!(!f.slot(run_a, 1).exists() && !f.slot(run_a, 2).exists());
+                assert!(!f.slot(late.unwrap(), 1).exists());
+            })
+            .join()
+            .unwrap()
+        });
+    })
+    .unwrap();
+    let (rows, failures, done) = drain(&mut reader);
+    assert!(failures.is_empty() && done);
+    assert_run(&rows, run_a, 1..=5);
+    assert_eq!(rows.len(), 5);
+}
+
+#[test]
+fn post_open_pin_ahead_of_cut_uses_exact_receipt_while_late_writer_keeps_appending() {
+    let f = Fixture::new();
+    let mut a = Writer::new(&f.source);
+    a.append(&f.source, 2);
+    let run_a = a.run;
+    let mut reader = f.reader(&f.book(), Mode::Once);
+    a.append(&f.source, 3);
+    a.append(&f.source, 4);
+    drop(a);
+    let owner = f.archive(3);
+    assert_eq!(owner.view().coverage(run_a).through_seq, 9);
+    assert_eq!(owner.view().coverage_at_entry(run_a, 1).unwrap().through_seq, 2);
+    assert!(!f.slot(run_a, 1).exists());
+    let mut late = Writer::new(&f.source);
+    let mut rows = Vec::new();
+    for _ in 0..8 {
+        late.append(&f.source, 1);
+        match reader.step().unwrap() {
+            Step::Progress => (),
+            Step::Rows(page) => rows.extend(page),
+            Step::Done => {
+                assert_eq!(rows.len(), 2);
+                assert_run(&rows, run_a, 1..=2);
+                return;
+            }
+            step => panic!("unexpected step: {step:?}"),
+        }
+    }
+    panic!("opening cut was extended")
+}
+
+#[test]
+fn follow_quiet_b_and_new_c_precede_completion_of_deep_cold_a() {
+    let f = Fixture::new();
+    let mut a = Writer::new(&f.source);
+    let run_a = a.run;
+    for _ in 0..24 {
+        a.append(&f.source, 1);
+    }
+    drop(a);
+    let owner = f.archive(47);
+    assert_eq!(owner.view().coverage(run_a).through_seq, 24);
+    assert!(!f.slot(run_a, 24).exists());
+    drop(owner);
+    let mut b = Writer::new(&f.source);
+    let mut follow = f.reader(&f.book(), Mode::Follow);
+    let mut rows = Vec::new();
+    let t0 = follow.full_due - FULL_INTERVAL;
+    for _ in 0..4 {
+        if let Step::Rows(page) = follow.step_at(t0).unwrap() {
+            rows.extend(page);
+        }
+    }
+    // No post-open data or archive change was needed to finish B's own E=0.
+    assert_eq!(rows.iter().filter(|r| r.advance.occurrence.capture_id == b.run).count(), 0);
+    let mut c = Writer::new(&f.source);
+    c.append(&f.source, 1);
+    let run_c = c.run;
+    drop(c);
+    let owner = f.archive(1);
+    assert!(!f.slot(run_c, 1).exists());
+    // Exercise late receipt-only membership; no registration is listed for C.
+    fs::rename(f.slot(run_c, 1).parent().unwrap().parent().unwrap(), f._dir.path().join("hide-c")).unwrap();
+    b.append(&f.source, 1);
+    // Freeze all advisory samples across these turns, including changes
+    // caused by the archive commit. Only authoritative rounds can admit C
+    // and unpark lagging B here.
+    follow.global_probe = Some(f.source.probe_changes(None).unwrap());
+    follow.probe_due = t0 + Duration::from_secs(60);
+    #[cfg(feature = "diagnostics")]
+    let initial = follow.metrics();
+    for second in 1..=3 {
+        for _ in 0..4 {
+            match follow.step_at(t0 + Duration::from_secs(second)).unwrap() {
+                Step::Rows(page) => rows.extend(page),
+                Step::Progress => (),
+                step => panic!("backlog present, got {step:?}"),
+            }
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        let end = follow.metrics();
+        assert_eq!(end.full_checks - initial.full_checks, 3);
+        assert_eq!(end.discoveries - initial.discoveries, 3);
+        assert_eq!(end.archive_refreshes - initial.archive_refreshes, 3);
+    }
+    assert_eq!(owner.view().coverage(run_c).through_seq, 1);
+    assert_run(&rows, b.run, [1]);
+    assert_run(&rows, run_c, [1]);
+    let a_rows = rows.len() as u64 - 2;
+    assert!((1..24).contains(&a_rows));
+    assert_run(&rows, run_a, 1..=a_rows);
+}
+
+#[test]
+fn bound_errors_are_distinct_and_once_partial_keeps_healthy_sibling() {
+    let f = Fixture::new();
+    let mut a = Writer::new(&f.source);
+    let mut b = Writer::new(&f.source);
+    for _ in 0..3 {
+        a.append(&f.source, 1);
+    }
+    b.append(&f.source, 1);
+    let mut damaged = Writer::new(&f.source);
+    damaged.append(&f.source, 1);
+    fs::write(f.slot(damaged.run, 1), b"invalid ipc body").unwrap();
+    let incomplete = Writer::new(&f.source);
+    let run_incomplete = incomplete.run;
+    drop(incomplete);
+    fs::remove_dir_all(f.slot(run_incomplete, 1).parent().unwrap().parent().unwrap().join("manifest")).unwrap();
+    let unknown = CaptureId(uuid::Uuid::new_v4());
+    fs::remove_file(f.slot(a.run, 2)).unwrap();
+    let mut book = f.book();
+    book.positions.extend([(a.run, 3), (unknown, 1), (run_incomplete, 1)]);
+    let (rows, issues, done) = drain(&mut f.reader(&book, Mode::Once));
+    assert!(!done);
+    assert_eq!(rows.len(), 1);
+    assert_run(&rows, b.run, [1]);
+    let issues: BTreeMap<_, _> = issues.into_iter().map(|f| (f.run, f.class)).collect();
+    assert_eq!(
+        issues,
+        BTreeMap::from([
+            (a.run, RunFailureClass::UncoveredSlot),
+            (damaged.run, RunFailureClass::HotReadFailed),
+            (unknown, RunFailureClass::UnknownRun),
+            (run_incomplete, RunFailureClass::RunUnavailable),
+        ])
+    );
+    let foreign = Bookmark::empty(SourceId(uuid::Uuid::new_v4()));
+    assert!(matches!(
+        Reader::open(f.source.path(), f.source.id(), &foreign, Mode::Once),
+        Err(ReadError::ForeignBookmark)
+    ));
+}
+
+#[test]
+fn ahead_at_open_is_not_cured_by_later_publication() {
+    let f = Fixture::new();
+    let mut a = Writer::new(&f.source);
+    a.append(&f.source, 1);
+    let after: Bookmark = format!("tlb1:{}:{}=2", f.source.id(), a.run).parse().unwrap();
+    let mut follow = f.reader(&after, Mode::Follow);
+    a.append(&f.source, 2);
+    assert!(matches!(follow.step().unwrap(), Step::RunFailed(RunFailure { run, class: RunFailureClass::AheadOfCut }) if run == a.run));
+    assert!(matches!(follow.step().unwrap(), Step::Idle(_)));
+}
+
+#[test]
+fn held_page_survives_retirement_and_reader_drop_then_cold_mid_extent_resumes() {
+    let f = Fixture::new();
+    let mut writer = Writer::new(&f.source);
+    let run = writer.run;
+    writer.append(&f.source, 65);
+    let mut book = f.book();
+    let mut reader = f.reader(&book, Mode::Once);
+    let Step::Rows(page) = reader.step().unwrap() else { panic!("first hot page") };
+    assert_eq!(page.len(), 64);
+    for row in &page[..41] {
+        book.accept(row.advance).unwrap();
+    }
+    drop(reader);
+    drop(writer);
+    let owner = f.archive(1);
+    assert!(!f.slot(run, 1).exists());
+    drop(owner);
+    assert_run(&page, run, 1..=64);
+    let (cold, issues, done) = drain(&mut f.reader(&book, Mode::Once));
+    assert!(issues.is_empty() && done);
+    assert_run(&cold, run, 42..=65);
+    let data = fs::read_dir(f.source.path().join("data")).unwrap().next().unwrap().unwrap().path();
+    fs::remove_file(data).unwrap();
+    assert!(matches!(
+        Reader::open(f.source.path(), f.source.id(), &book, Mode::Once),
+        Err(ReadError::Archive)
+    ));
+}
+
+#[test]
+fn known_registration_regression_is_not_fresh_cold_only() {
+    let f = Fixture::new();
+    let mut w = Writer::new(&f.source);
+    w.append(&f.source, 1);
+    let run = w.run;
+    drop(w);
+    let _owner = f.archive(1);
+    let mut follow = f.reader(&f.book(), Mode::Follow);
+    fs::rename(f.slot(run, 1).parent().unwrap().parent().unwrap(), f._dir.path().join("hidden-shard")).unwrap();
+    assert!(
+        matches!(follow.step_at(follow.full_due).unwrap(), Step::RunFailed(RunFailure { run: failed, class: RunFailureClass::RegistrationRegressed }) if failed == run)
+    );
+    let (rows, issues, done) = drain(&mut f.reader(&f.book(), Mode::Once));
+    assert!(issues.is_empty() && done);
+    assert_run(&rows, run, [1]);
 }

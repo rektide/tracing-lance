@@ -1,8 +1,8 @@
 # Native source and archive
 
-`tracing-lance-native` is the shared producer, maintenance and future tail
-format. It does not implement bookmark serialization, delivery acceptance,
-following or the CLI.
+`tracing-lance-native` is the shared producer, maintenance and tail format.
+See the [reader guide](../../reader/README.md) for bookmark serialization,
+delivery/acceptance, following and the CLI.
 
 A table binds its format, incarnation, canonical path and field codec in
 Lance schema metadata. **Pre-release format break:** `native/2` removes the
@@ -47,6 +47,12 @@ A lost reply is resolved by the matching receipt, never a second side log.
   failure is a separate outer `Err`. Do not turn partial or source-wide failure
   into an empty result or report successful finite completion with unresolved
   errors. Receipt-only runs remain visible at an archive pin.
+- `Source::sample_hot_extent(run)` returns a registered run's maximum
+  canonical physical name, or reports incomplete/absent registration. It
+  streams native names without opening WAL bodies. A sampled name that races
+  unlink remains evidence; the closing archive pin and verified reads resolve
+  it. Discovery/inventory guard all dirents (including irrelevant names) at
+  1,048,576 per directory traversal. Exceeding a guard is not an empty cut.
 - `Source::run_registration(run)` distinguishes `Absent`, `Incomplete`, and
   `Registered`. `Source::read_hot(run, entry, after_seq)` validates that same
   registration and the exact native entry, including its epoch, schema and
@@ -55,12 +61,16 @@ A lost reply is resolved by the matching receipt, never a second side log.
   evidence the read opens the **same** slot again. If it still misses,
   `SuccessorEvidence` requires the caller to refresh archive coverage for the
   same unaccepted key before reporting an uncovered hole. An integrity or I/O
-  error is not EOF. No read takes the maintenance/run lock or mutates storage.
+  error is not EOF. `read_hot_expected` confirms an exact slot twice on a miss
+  when the caller already has independent physical evidence. No read takes
+  the maintenance/run lock or mutates storage.
 - `ArchiveView::{open, refresh}` verify and pin the receipt catalog and base
   snapshot together. `read_cold(run, next_seq)` returns the contiguous suffix
   of one verified receipt (up to 4,096 rows), or `None` beyond the pin. It
   never scans or sorts the whole table for a page. A caller can retain an old
   pin on refresh error but must not advance using unverified newer coverage.
+  `coverage_at_entry` looks up an exact physical receipt boundary without
+  traversing history, so a newer pin cannot extend a finite opening cut.
   Union receipt runs, discovery runs and any caller-resumed runs. Do not
   consume rows merely because they were fetched or a newer pin covers them.
 - `Source::probe_changes(None | Some(run))` returns an opaque, comparable

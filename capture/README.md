@@ -150,7 +150,7 @@ cause such as native persistence failure or fencing, not native error text,
 paths, or payloads. The cause does not settle whether the attempt landed. Don't
 retry that range or resume that run; verify storage. A fresh run is independent.
 
-## Archive and future tail
+## Archive and tail
 
 Open `ArchiveOwner::open(&source, policy)` in one maintenance process, and
 repeatedly call `step()`, including when producers are idle. Inspect returned
@@ -160,16 +160,12 @@ and a contiguous per-run receipt in one Lance commit. Reclaim is optional and
 conservative: a still-live run's last slot remains; an owner's restart derives
 coverage from the commits, never from a stop or a maximum sequence.
 
-`ArchiveView::open(&source).await` verifies and pins base history, with
-`dataset()`, `runs()`, `coverage(run)` and `receipts(run)`. `refresh()` verifies
-only new commits on the immutable prefix. For a run last accepted through `n`,
-read ordered keys `n+1` onwards from verified base coverage, then use
-`through_entry + 1` as the next physical WAL position. Union archived and
-native run discovery; `runs()` also knows archive-only runs. Native discovery
-separates healthy runs from per-run issues, which aren't successful completion.
-A read racing retirement must refresh and retry the same logical key. It is not
-bookmark expiry. See the [format guide](../storage/native/README.md) for the
-verified cold and hot read contracts.
+Use [`tracing-lance tail`](../reader/README.md) for replay, follow and
+resumption from a caller-owned bookmark. The reader verifies both tiers and
+reads the same next occurrence when a WAL extent is archived and retired;
+physical retirement does not expire a bookmark. The
+[format guide](../storage/native/README.md) describes the underlying pinned
+archive and validated hot storage APIs.
 
 Only private local Linux directories, one filesystem, and the unchanged product
 history are supported. Never move a live table, truncate WAL, reserve a run

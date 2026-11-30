@@ -10,12 +10,13 @@ worker assigns consecutive sequences after admission; clocks and duplicate
 payloads don't affect identity. A native `WalTailer` can observe durable rows
 before any base commit. A fresh plain table query sees only archived rows.
 
-The workspace contains `tracing-lance` (subscriber and control) and
-`tracing-lance-native` (shared format, source and pinned archive catalog).
-There is no supported end-user tail or bookmark CLI yet. The previous reader,
-CLI, envelope WAL and history format are historical source outside the
-workspace. Open old roots with their original revision. There is no automatic
-format migration, SQLite, Kubeless or OpenTelemetry runtime.
+The [reader and `tracing-lance tail`](reader/README.md) replay archived and hot
+rows, resume after a caller-owned per-run bookmark, and follow new publications.
+Use `tracing-lance tail --dataset "$DATASET" --source-id "$SOURCE" --once`
+to drain a finite opening cut, or omit `--once` to follow. The workspace shares
+`tracing-lance-native` across capture and read-only consumption. Old envelope
+WAL and history crates remain excluded; open old roots with their original
+revision. No automatic format migration, SQLite, Kubeless or OTel runtime.
 
 ```sh
 mkdir -p .test-agent/native-demo

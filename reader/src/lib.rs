@@ -1,510 +1,558 @@
-//! Blocking, read-only replay and follow of a local tracing-lance generation.
-//! Keep acceptance checkpoints in the consumer, not in this reader.
+//! Read-only, per-run replay and follow for a bound local `native/2` dataset.
+//! A row is offered, not accepted. Persist a caller-owned [`Bookmark`] only
+//! after handling its corresponding occurrences successfully.
 
-mod archive;
-#[cfg(feature = "diagnostics")]
-mod diagnostic;
+mod bookmark;
+mod cursor;
 #[cfg(test)]
 mod tests;
-mod token;
 
-use crate::archive::{Archive, View};
-use std::path::Path;
-use tracing_lance_history::{Error as HistoryError, GateRead, Point, Root, Seal, decode_rows};
-use uuid::Uuid;
+pub use bookmark::{AcceptError, Advance, BookParseError, Bookmark, MAX_BOOK_BYTES};
+pub use tracing_lance_native::{CaptureId, FieldItem, FieldValue, Observation, Occurrence, SourceId, SpanKey};
 
-pub use token::Token;
-pub use tracing_lance_history::TraceRow;
+use cursor::{Cursor, Visit};
+use std::{
+    collections::{BTreeMap, VecDeque, btree_map::Entry},
+    ops::Bound::{Excluded, Unbounded},
+    path::Path,
+    time::{Duration, Instant},
+};
+use tokio::runtime::{Builder, Handle, Runtime};
+use tracing_lance_native::{ArchiveView, ChangeProbe, Error as NativeError, ExtentSample, RunDiscovery, RunRegistration, Source};
 
-/// Exact `tracing` target for caller-side operation events (feature `diagnostics`).
-/// Select events only, and send them to a sink independent of capture.
-pub const DIAGNOSTIC_TARGET: &str = "tracing_lance::diagnostic";
+const MAX_MEMBERS: usize = bookmark::MAX_BOOK_POSITIONS;
+const MAX_PAGE_ROWS: usize = 64;
+const POLL: Duration = Duration::from_millis(50);
+const FULL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Safe classifications only. Display gives a short code, without a path,
-/// original argument, token, payload, or backend error chain.
-#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ReadError {
-    #[error("invalid_root")]
-    InvalidRoot,
-    #[error("invalid_token")]
-    InvalidToken,
-    #[error("invalid_runtime")]
-    InvalidRuntime,
-    #[error("source_missing")]
-    SourceMissing,
-    #[error("wrong_generation")]
-    WrongGeneration,
-    #[error("root_binding")]
-    RootBinding,
-    #[error("ahead_of_tip")]
-    AheadOfTip,
-    #[error("invalid_history")]
-    InconsistentHistory,
-    #[error("invalid_archive")]
-    InvalidArchive,
-    #[error("invalid_wal")]
-    InvalidWal,
-    #[error("source_io")]
-    SourceIo,
-    #[error("source_busy")]
-    SourceBusy,
-}
-
-impl From<HistoryError> for ReadError {
-    fn from(error: HistoryError) -> Self {
-        match error {
-            HistoryError::InvalidRoot => Self::InvalidRoot,
-            HistoryError::Missing => Self::SourceMissing,
-            HistoryError::Generation => Self::WrongGeneration,
-            HistoryError::Binding => Self::RootBinding,
-            HistoryError::Io => Self::SourceIo,
-            HistoryError::History | HistoryError::Gap(_) => Self::InconsistentHistory,
-            HistoryError::Archive => Self::InvalidArchive,
-            HistoryError::Wal(_) => Self::InvalidWal,
-        }
-    }
-}
-type Result<T> = std::result::Result<T, ReadError>;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Start {
-    Beginning,
-    After(Token),
-    /// Include the first ordinal with this captured epoch time or later;
-    /// then include every later ordinal regardless of its time.
-    SinceUs(u64),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
     Follow,
-    /// Stop at the sealed tip validated on open.
     Once,
 }
 
-/// Optional observation policies for [`Reader::open_with_options`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReaderOptions {
-    check_archive_predecessors: bool,
-    reobserve_newer_head: bool,
-}
-
-impl Default for ReaderOptions {
-    fn default() -> Self {
-        Self {
-            check_archive_predecessors: false,
-            reobserve_newer_head: true,
-        }
-    }
-}
-
-impl ReaderOptions {
-    /// Check the predecessor of each distinct non-genesis archive endpoint
-    /// (latest and floor) on open and refresh. Off by default. This may read
-    /// additional commit metadata, but does not audit skipped history or rows.
-    #[must_use]
-    pub fn check_archive_predecessors(mut self, enabled: bool) -> Self {
-        self.check_archive_predecessors = enabled;
-        self
-    }
-
-    /// In Follow, return [`Step::Progress`] rather than [`Step::AtTip`] when
-    /// a refresh confirms the drained cut but sees a newer head under the
-    /// gate. On by default. This never extends the cut and has no effect in Once.
-    #[must_use]
-    pub fn reobserve_newer_head(mut self, enabled: bool) -> Self {
-        self.reobserve_newer_head = enabled;
-        self
-    }
-}
-
-pub struct Record {
-    pub segment: u64,
-    pub row: TraceRow,
-    address: Token,
-}
-impl Record {
-    pub fn token(&self) -> Token {
-        self.address
-    }
-    pub fn ordinal(&self) -> u64 {
-        self.address.ordinal()
-    }
-    pub fn generation(&self) -> Uuid {
-        self.address.generation()
-    }
-}
-
+#[derive(Debug)]
 pub enum Step {
-    /// A nonempty owned page of up to 64 records. The in-memory scan position
-    /// has advanced over it; this does not acknowledge downstream acceptance.
     Rows(Vec<Record>),
-    /// Poll again without waiting: made progress without returning records,
-    /// or observed a newer head that still needs validation.
     Progress,
-    /// Follow is at a validated tip (last sealed ordinal), not EOF. By default
-    /// the refresh did not observe a newer head; see [`ReaderOptions::reobserve_newer_head`].
-    AtTip(u64),
-    /// Once has reached the frozen opening cut (last sealed ordinal).
-    Done(u64),
-    /// Gate contention or retirement racing this attempt. Wait, then poll again.
-    Contended,
+    Idle(Duration),
+    RunFailed(RunFailure),
+    Done,
+    Partial,
 }
 
-/// One ordinal cursor over verified cold and sealed hot capture history.
-/// Open, poll, probe and drop on a blocking thread outside a Tokio runtime.
+#[derive(Debug, Clone)]
+pub struct Record {
+    pub advance: Advance,
+    pub row: Observation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("{class} {run}")]
+pub struct RunFailure {
+    pub run: CaptureId,
+    pub class: RunFailureClass,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum RunFailureClass {
+    #[error("unknown_run")]
+    UnknownRun,
+    #[error("run_unavailable")]
+    RunUnavailable,
+    #[error("registration_regressed")]
+    RegistrationRegressed,
+    #[error("registration_invalid")]
+    RegistrationInvalid,
+    #[error("sample_limit")]
+    SampleLimit,
+    #[error("sample_failed")]
+    SampleFailed,
+    #[error("ahead_of_cut")]
+    AheadOfCut,
+    #[error("uncovered_slot")]
+    UncoveredSlot,
+    #[error("hot_read_failed")]
+    HotReadFailed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ReadError {
+    #[error("foreign_bookmark")]
+    ForeignBookmark,
+    #[error("runtime_context")]
+    RuntimeContext,
+    #[error("runtime")]
+    Runtime,
+    #[error("binding")]
+    Binding,
+    #[error("archive")]
+    Archive,
+    #[error("namespace")]
+    Namespace,
+    #[error("sample_limit")]
+    SampleLimit,
+    #[error("member_limit")]
+    MemberLimit,
+}
+
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReaderMetrics {
+    pub registration_checks: u64,
+    pub discoveries: u64,
+    pub inventories: u64,
+    pub extent_samples: u64,
+    pub hot_attempts: u64,
+    pub hot_entries: u64,
+    pub cold_reads: u64,
+    pub archive_body_reads: u64,
+    pub strict_opens: u64,
+    pub archive_refreshes: u64,
+    pub full_checks: u64,
+    pub visits: u64,
+    pub pages: u64,
+    /// Peak live decoded delivery extents, not buffers used by Lance itself.
+    pub max_entry_buffers: u64,
+    pub max_offered_capacity: u64,
+    pub bind_time: Duration,
+    pub strict_open_time: Duration,
+    pub cut_time: Duration,
+}
+
+enum Member {
+    Healthy(Box<Cursor>),
+    Inactive,
+}
+
+#[derive(Default)]
+struct Candidate {
+    registered: bool,
+    offered: u64,
+    sample: Option<ExtentSample>,
+    issue: Option<RunFailureClass>,
+}
+
+/// Single synchronous driver. Open, step and drop on a blocking thread
+/// outside an async Tokio context. Holds no producer or maintenance lock.
 pub struct Reader {
-    root: Root,
-    archive: Archive,
-    options: ReaderOptions,
-    window: Option<Window>,
-    seen_floor: Point,
-    seen_head: Point,
-    seen_table: Option<Seal>,
-    endpoint: Option<Seal>,
-    boundary: Option<Point>,
-    walk: Option<Point>,
-    examined: u64,
-    seeking: Option<u64>,
-    once: Option<u64>,
-    failed: Option<ReadError>,
-    can_probe_idle: bool,
-}
-
-struct Window {
-    view: View,
-    head: Point,
-}
-
-fn outside_runtime() -> Result<()> {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        return Err(ReadError::InvalidRuntime);
-    }
-    Ok(())
-}
-
-/// The order of two supplied points may depend on which version was sampled
-/// first; either way the coordinates must admit both points on one chain.
-fn compatible(a: Point, b: Point) -> Result<()> {
-    if a.seq <= b.seq {
-        a.through(b)?
-    } else {
-        b.through(a)?
-    }
-    Ok(())
+    rt: Runtime,
+    source: Source,
+    pin: ArchiveView,
+    mode: Mode,
+    members: BTreeMap<CaptureId, Member>,
+    queue: VecDeque<CaptureId>,
+    failures: VecDeque<RunFailure>,
+    partial: bool,
+    stopped: Option<ReadError>,
+    full_due: Instant,
+    probe_due: Instant,
+    global_probe: Option<ChangeProbe>,
+    probe_after: Option<CaptureId>,
+    remaining: usize,
+    made_progress: bool,
+    #[cfg(feature = "diagnostics")]
+    metrics: ReaderMetrics,
+    buffers: cursor::ExtentMeter,
 }
 
 impl Reader {
-    /// The canonical absolute root and expected generation are independently
-    /// supplied, even for `Start::After`. Opening never initializes a source.
-    /// Uses default options. On `SourceBusy`, wait briefly and retry the open.
-    pub fn open(path: &Path, expected_generation: Uuid, start: Start, mode: Mode) -> Result<Self> {
-        Self::open_with_options(path, expected_generation, start, mode, ReaderOptions::default())
+    pub fn open(path: &Path, expected: SourceId, after: &Bookmark, mode: Mode) -> Result<Self, ReadError> {
+        Self::open_with_gate(path, expected, after, mode, |_, _| ())
     }
 
-    /// Like [`Reader::open`], with explicit observation options.
-    pub fn open_with_options(path: &Path, expected_generation: Uuid, start: Start, mode: Mode, options: ReaderOptions) -> Result<Self> {
-        let result = Self::open_inner(path, expected_generation, start, mode, options);
+    // The gate is statically empty in production. Tests drive actual writer
+    // and owner operations immediately after identified name samples.
+    fn open_with_gate(
+        path: &Path,
+        expected: SourceId,
+        after: &Bookmark,
+        mode: Mode,
+        mut sampled: impl FnMut(CaptureId, ExtentSample),
+    ) -> Result<Self, ReadError> {
+        if expected != after.source_id() {
+            return Err(ReadError::ForeignBookmark);
+        }
+        if Handle::try_current().is_ok() {
+            return Err(ReadError::RuntimeContext);
+        }
         #[cfg(feature = "diagnostics")]
-        diagnostic::open(&result, start, mode);
-        result
-    }
-
-    fn open_inner(path: &Path, expected_generation: Uuid, start: Start, mode: Mode, options: ReaderOptions) -> Result<Self> {
-        outside_runtime()?;
-        let (examined, seeking) = match start {
-            Start::Beginning => (0, None),
-            Start::SinceUs(t) => (0, Some(t)),
-            Start::After(token) => {
-                if token.generation() != expected_generation {
-                    return Err(ReadError::WrongGeneration);
-                }
-                (token.ordinal(), None)
-            }
+        let started = Instant::now();
+        let rt = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|_| ReadError::Runtime)?;
+        let source = rt.block_on(Source::open_async(path, expected)).map_err(|_| ReadError::Binding)?;
+        #[cfg(feature = "diagnostics")]
+        let bound = Instant::now();
+        let global_probe = if mode == Mode::Follow {
+            Some(source.probe_changes(None).map_err(namespace)?)
+        } else {
+            None
         };
-        let root = Root::open(path, expected_generation)?;
-        let archive = Archive::new(&root)?;
-        let mut this = Self {
-            root,
-            archive,
-            options,
-            window: None,
-            seen_floor: Point::ZERO,
-            seen_head: Point::ZERO,
-            seen_table: None,
-            endpoint: None,
-            boundary: None,
-            walk: None,
-            examined,
-            seeking,
-            once: None,
-            failed: None,
-            can_probe_idle: false,
-        };
-        if !this.refresh(true)? {
-            return Err(ReadError::SourceBusy);
+        let mut pin = rt.block_on(ArchiveView::open(&source)).map_err(|_| ReadError::Archive)?;
+        #[cfg(feature = "diagnostics")]
+        let pinned = Instant::now();
+        let discovery = rt.block_on(source.discover_runs()).map_err(namespace)?;
+        let mut candidates = BTreeMap::new();
+        for run in pin.runs() {
+            add_candidate(&mut candidates, run)?;
         }
-        let cut = this.window.as_ref().unwrap().head.end;
-        if examined > cut {
-            return Err(ReadError::AheadOfTip);
+        for run in discovery.runs {
+            add_candidate(&mut candidates, run)?.registered = true;
         }
-        if mode == Mode::Once {
-            this.once = Some(cut);
+        for issue in discovery.issues {
+            add_candidate(&mut candidates, issue.run)?.issue = Some(registration_issue(&issue.error));
         }
-        Ok(this)
-    }
-
-    fn refresh(&mut self, opening: bool) -> Result<bool> {
-        // Only the writer's proved retirement floor moves the cold/hot cut.
-        // F → L → H is ordered even though these files are not read atomically.
-        self.root.recheck()?;
-        let floor = self.root.floor()?.point;
-        self.seen_floor.through(floor)?;
-        let view = self.archive.observe(floor, opening, self.options.check_archive_predecessors)?;
-        for previous in view.predecessors.into_iter().flatten() {
-            let anchors = [
-                Some(floor),
-                Some(self.seen_floor),
-                Some(self.seen_head),
-                self.seen_table.map(Seal::point),
-                self.boundary,
-            ];
-            for anchor in anchors.into_iter().flatten() {
-                compatible(previous, anchor).map_err(|_| ReadError::InvalidArchive)?;
-            }
+        for (&run, &seq) in &after.positions {
+            add_candidate(&mut candidates, run)?.offered = seq;
         }
-        self.seen_floor = floor;
-        if let Some(s) = self.seen_table {
-            s.point().through(view.latest.point())?;
-            if s.seq == view.latest.seq && s != view.latest {
-                return Err(ReadError::InvalidArchive);
-            }
-        }
-        self.seen_table = Some(view.latest);
-        let head = self.root.head()?.tip;
-        view.latest.point().through(head)?;
-        self.seen_head.through(head)?;
-        self.seen_head = head;
-        if let Some(prior) = self.boundary {
-            compatible(prior, floor)?;
-            prior.through(head)?;
-        }
-        if head.seq > floor.seq {
-            #[cfg(test)]
-            tests::before_refresh_gate();
-            match self.root.try_hot(head.seq, None)? {
-                GateRead::Contended => return Ok(false),
-                GateRead::Observed { floor: f, head: h, seal, .. } => {
-                    self.observe_gate(f, h)?;
-                    if let Some(s) = seal {
-                        if s.point() != head {
-                            return Err(ReadError::InconsistentHistory);
-                        }
-                        Self::check_seal(&view, head, s)?;
-                        self.remember_endpoint(s)?;
-                    } else if head.seq <= view.latest.seq {
-                        self.archive.visible_point(&view, head)?;
-                    } else {
-                        // Retired between sampling L and taking the shared
-                        // gate. Try a fresh ordered sample on the next call.
-                        return Ok(false);
+        for (&run, candidate) in &mut candidates {
+            if candidate.issue.is_none() {
+                match rt.block_on(source.sample_hot_extent(run)) {
+                    Ok(sample) => {
+                        candidate.sample = Some(sample);
+                        sampled(run, sample);
+                    }
+                    Err(e) => {
+                        source.check_read_namespace().map_err(namespace)?;
+                        candidate.issue = Some(if matches!(e, NativeError::SampleLimit) {
+                            RunFailureClass::SampleLimit
+                        } else {
+                            RunFailureClass::SampleFailed
+                        });
                     }
                 }
             }
         }
-        self.root.recheck()?;
-        self.archive.recheck()?;
-        self.window = Some(Window { view, head });
-        Ok(true)
-    }
+        pin = rt.block_on(pin.refresh()).map_err(|_| ReadError::Archive)?;
+        source.check_read_namespace().map_err(namespace)?;
 
-    fn remember_endpoint(&mut self, s: Seal) -> Result<()> {
-        if self.endpoint.is_some_and(|old| old.seq == s.seq && old != s) {
-            return Err(ReadError::InconsistentHistory);
-        }
-        self.endpoint = Some(s);
-        Ok(())
-    }
-
-    fn check_seal(view: &View, head: Point, seal: Seal) -> Result<()> {
-        let previous = seal.predecessor()?;
-        view.floor.through(previous)?;
-        seal.point().through(head)?;
-        compatible(view.latest.point(), previous)?;
-        compatible(view.latest.point(), seal.point())?;
-        if seal.seq == view.latest.seq && seal != view.latest {
-            return Err(ReadError::InvalidArchive);
-        }
-        Ok(())
-    }
-
-    fn observe_gate(&mut self, floor: Point, head: Point) -> Result<()> {
-        self.seen_floor.through(floor)?;
-        self.seen_head.through(head)?;
-        compatible(self.seen_table.unwrap().point(), floor)?;
-        self.seen_floor = floor;
-        self.seen_head = head;
-        Ok(())
-    }
-
-    /// Advise a Follow waiter whether to call [`Self::poll`] now. Only after
-    /// a full [`Step::AtTip`] can this return `false`: the sampled retirement
-    /// floor and sealed tip points still match the validated window. This is
-    /// not an idle step or a check of the archive's contents, and publication
-    /// may race the sample. Keep an independent deadline for full polls.
-    ///
-    /// `true` stays latched until `poll` is called. The probe does not advance
-    /// the cursor, validate a new window, or acquire the read gate. A source
-    /// error stops this handle. With `diagnostics`, the first latched failure
-    /// can invoke tracing subscriber callbacks synchronously before return.
-    pub fn needs_poll(&mut self) -> Result<bool> {
-        outside_runtime()?;
-        if let Some(error) = self.failed {
-            return Err(error);
-        }
-        if !self.can_probe_idle {
-            return Ok(true);
-        }
-        match self.probe_idle() {
-            Ok(false) => Ok(false),
-            Ok(true) => {
-                self.can_probe_idle = false;
-                Ok(true)
-            }
-            Err(error) => {
-                self.failed = Some(error);
-                #[cfg(feature = "diagnostics")]
-                diagnostic::failed("probe", error);
-                Err(error)
-            }
-        }
-    }
-
-    fn probe_idle(&self) -> Result<bool> {
-        let Some(window) = &self.window else {
-            return Ok(true);
-        };
-        self.root.recheck()?;
-        self.archive.recheck()?;
-        let floor = self.root.floor()?.point;
-        let head = self.root.head()?.tip;
-        floor.through(head)?;
-        self.seen_floor.through(floor)?;
-        self.seen_head.through(head)?;
-        // Gate observations can be newer than the cut actually validated.
-        // Neither those observations nor these samples authorize a read.
-        Ok(floor != window.view.floor || head != window.head || self.seen_floor != window.view.floor || self.seen_head != window.head)
-    }
-
-    /// Do bounded read work without deliberately waiting or calling a row sink.
-    /// A source error stops this handle; previously returned pages remain valid.
-    /// With `diagnostics`, the first latched failure can invoke tracing
-    /// subscriber callbacks synchronously, after any read gate is released.
-    /// OS and dataset metadata/I/O costs are not bounded by the page size.
-    pub fn poll(&mut self) -> Result<Step> {
-        outside_runtime()?;
-        if let Some(error) = self.failed {
-            return Err(error);
-        }
-        self.can_probe_idle = false;
-        let step = self.poll_inner();
-        self.can_probe_idle = self.once.is_none() && matches!(step, Ok(Step::AtTip(_)));
-        if let Err(error) = step {
-            self.failed = Some(error);
+        let now = Instant::now();
+        let mut reader = Self {
+            rt,
+            source,
+            pin,
+            mode,
+            global_probe,
+            members: BTreeMap::new(),
+            queue: VecDeque::new(),
+            failures: VecDeque::new(),
+            partial: false,
+            stopped: None,
+            full_due: now + FULL_INTERVAL,
+            probe_due: now + POLL,
+            probe_after: None,
+            remaining: 0,
+            made_progress: false,
             #[cfg(feature = "diagnostics")]
-            diagnostic::failed("poll", error);
-        }
-        step
-    }
-
-    fn poll_inner(&mut self) -> Result<Step> {
-        if self.once == Some(self.examined) {
-            return Ok(Step::Done(self.examined));
-        }
-        self.root.recheck()?;
-        self.archive.recheck()?;
-        if self.window.as_ref().is_none_or(|w| w.head.end == self.examined) {
-            // Refresh does at most one gate observation for its endpoint.
-            if !self.refresh(false)? {
-                return Ok(Step::Contended);
-            }
-            let validated = self.window.as_ref().unwrap().head;
-            // This hint can bypass an idle wait, but only a validated window
-            // (or the frozen Once cut) can bound reads.
-            let retry = self.options.reobserve_newer_head && validated != self.seen_head;
-            return Ok(if validated.end == self.examined && !retry {
-                Step::AtTip(self.examined)
-            } else {
-                Step::Progress
-            });
-        }
-        let first = self.examined.checked_add(1).ok_or(ReadError::InconsistentHistory)?;
-        let w = self.window.as_ref().unwrap();
-        let cut = self.once.unwrap_or(w.head.end);
-        if first <= w.view.floor.end {
-            let (seal, rows) = self.archive.cold_page(&w.view, first, cut, self.boundary)?;
-            return self.accept(seal, first, rows);
-        }
-
-        let mut prior = w.view.floor;
-        if let Some(hint) = self.walk.or(self.boundary) {
-            compatible(prior, hint)?;
-            if hint.seq > prior.seq {
-                prior = hint;
-            }
-        }
-        let seq = prior.seq.checked_add(1).ok_or(ReadError::InconsistentHistory)?;
-        let GateRead::Observed { floor, head, seal, payloads } = self.root.try_hot(seq, Some(first))? else {
-            return Ok(Step::Contended);
+            metrics: ReaderMetrics {
+                bind_time: bound - started,
+                strict_open_time: pinned - bound,
+                cut_time: now - pinned,
+                ..ReaderMetrics::default()
+            },
+            buffers: cursor::ExtentMeter::default(),
         };
-        self.observe_gate(floor, head)?;
-        let Some(s) = seal else {
-            // Re-plan the same next ordinal against a newly proven floor.
-            self.window = None;
-            return Ok(Step::Contended);
-        };
-        let w = self.window.as_ref().unwrap();
-        Self::check_seal(&w.view, w.head, s)?;
-        if s.predecessor()? != prior || first <= s.previous || self.endpoint.is_some_and(|e| e.seq == s.seq && e != s) {
-            return Err(ReadError::InconsistentHistory);
-        }
-        if first > s.end {
-            self.walk = Some(s.point());
-            return Ok(Step::Progress);
-        }
-        let rows = decode_rows(&payloads.ok_or(ReadError::InvalidWal)?).map_err(|_| ReadError::InvalidWal)?;
-        // The copy is owned and the gate is already closed. A concurrent
-        // retire cannot invalidate it or be held up by the table take or sink.
-        if s.seq <= w.view.latest.seq {
-            self.archive.compare_overlap(&w.view, s, &rows)?;
-        }
-        let skip = (first - 1 - s.previous) as usize;
-        let count = (s.end.min(cut) - (first - 1)) as usize;
-        self.accept(s, first, rows.into_iter().skip(skip).take(count).collect())
-    }
-
-    fn accept(&mut self, seal: Seal, first: u64, rows: Vec<TraceRow>) -> Result<Step> {
-        let cut = self.once.unwrap_or(self.window.as_ref().unwrap().head.end);
-        let end = seal.end.min(cut);
-        if Some(rows.len() as u64) != end.checked_sub(first - 1).filter(|&n| n != 0) {
-            return Err(ReadError::InconsistentHistory);
-        }
-        let mut records = Vec::new();
-        for (i, row) in rows.into_iter().enumerate() {
-            if self.seeking.is_some_and(|since| row.captured_us < since) {
+        for (run, candidate) in candidates {
+            if let Some(class) = candidate.issue {
+                reader.quarantine(run, class)?;
                 continue;
             }
-            self.seeking = None;
-            records.push(Record {
-                segment: seal.seq,
-                row,
-                address: Token::new(seal.generation, first + i as u64)?,
+            let archived = reader.pin.coverage(run).through_entry;
+            let (registered, hot) = match candidate.sample.expect("sample or issue") {
+                ExtentSample::Registered { max_entry } => (true, max_entry),
+                ExtentSample::Absent if !candidate.registered && archived > 0 => (false, 0),
+                status => {
+                    let class = if candidate.registered {
+                        RunFailureClass::RegistrationRegressed
+                    } else if status == ExtentSample::Incomplete {
+                        RunFailureClass::RunUnavailable
+                    } else {
+                        RunFailureClass::UnknownRun
+                    };
+                    reader.quarantine(run, class)?;
+                    continue;
+                }
+            };
+            reader.admit(run, Cursor::new(candidate.offered, Some(archived.max(hot)), registered))?;
+        }
+        Ok(reader)
+    }
+
+    /// One bounded replay/follow visit. Does not sleep. An outer error stops
+    /// this handle; an isolated `RunFailed` leaves other runs readable.
+    pub fn step(&mut self) -> Result<Step, ReadError> {
+        if let Some(err) = self.stopped {
+            return Err(err);
+        }
+        if Handle::try_current().is_ok() {
+            self.stopped = Some(ReadError::RuntimeContext);
+            return Err(ReadError::RuntimeContext);
+        }
+        let result = self.step_at(Instant::now());
+        if let Err(err) = result {
+            self.stopped = Some(err);
+        }
+        result
+    }
+
+    fn step_at(&mut self, now: Instant) -> Result<Step, ReadError> {
+        if let Some(failure) = self.failures.pop_front() {
+            return Ok(Step::RunFailed(failure));
+        }
+        if self.mode == Mode::Follow {
+            self.poll(now)?;
+            if let Some(failure) = self.failures.pop_front() {
+                return Ok(Step::RunFailed(failure));
+            }
+        }
+        if self.queue.is_empty() {
+            return Ok(if self.mode == Mode::Follow {
+                self.idle(now)
+            } else if self.partial {
+                Step::Partial
+            } else {
+                Step::Done
             });
         }
-        self.examined = end;
-        self.boundary = Some(seal.point());
-        self.walk = None;
-        Ok(if records.is_empty() { Step::Progress } else { Step::Rows(records) })
+        if self.remaining == 0 {
+            self.remaining = self.queue.len();
+            self.made_progress = false;
+        }
+        let run = self.queue.pop_front().expect("nonempty queue");
+        self.remaining -= 1;
+        let Member::Healthy(cursor) = self.members.get_mut(&run).expect("queued member") else {
+            return Ok(self.sweep_step(now, false));
+        };
+        if cursor.parked && self.pin.coverage(run).through_seq <= cursor.offered {
+            self.queue.push_back(run);
+            return Ok(self.sweep_step(now, false));
+        }
+
+        #[cfg(feature = "diagnostics")]
+        {
+            self.metrics.visits += 1;
+        }
+        let visit = self.rt.block_on(cursor.visit(&self.source, &mut self.pin, run, self.mode, &self.buffers))?;
+        match visit {
+            Visit::Failed(class) => {
+                self.quarantine(run, class)?;
+                self.made_progress = true;
+                Ok(Step::RunFailed(self.failures.pop_front().expect("newly quarantined")))
+            }
+            Visit::Finished => {
+                self.members.insert(run, Member::Inactive);
+                Ok(Step::Progress)
+            }
+            Visit::Idle => {
+                cursor.parked = true;
+                self.queue.push_back(run);
+                Ok(self.sweep_step(now, false))
+            }
+            Visit::Progress => {
+                cursor.parked = false;
+                self.queue.push_back(run);
+                Ok(self.sweep_step(now, true))
+            }
+            Visit::Page(rows) => {
+                cursor.parked = false;
+                self.queue.push_back(run);
+                #[cfg(feature = "diagnostics")]
+                {
+                    self.metrics.pages += 1;
+                    self.metrics.max_offered_capacity = self.metrics.max_offered_capacity.max(rows.capacity() as u64);
+                }
+                self.made_progress = true;
+                Ok(Step::Rows(rows))
+            }
+        }
+    }
+
+    fn sweep_step(&mut self, now: Instant, productive: bool) -> Step {
+        self.made_progress |= productive;
+        if self.mode == Mode::Follow && self.remaining == 0 && !self.made_progress {
+            self.idle(now)
+        } else {
+            Step::Progress
+        }
+    }
+
+    fn idle(&self, now: Instant) -> Step {
+        Step::Idle(
+            POLL.min(self.full_due.saturating_duration_since(now))
+                .min(self.probe_due.saturating_duration_since(now)),
+        )
+    }
+
+    fn poll(&mut self, now: Instant) -> Result<(), ReadError> {
+        let mut changed = false;
+        if now >= self.probe_due {
+            self.probe_due = now + POLL;
+            let sample = self.source.probe_changes(None).map_err(namespace)?;
+            changed = self.global_probe.replace(sample) != Some(sample) || self.pin.probe_change().map_err(|_| ReadError::Archive)?;
+
+            // A separate rotating probe position prevents a hot run from
+            // monopolizing ticks. A run-level probe error requests its real
+            // validated visit; the hint is never authoritative.
+            let next = self
+                .probe_after
+                .and_then(|run| self.members.range((Excluded(run), Unbounded)).next())
+                .or_else(|| self.members.first_key_value());
+            if let Some((&run, _)) = next {
+                self.probe_after = Some(run);
+                if let Some(Member::Healthy(cursor)) = self.members.get_mut(&run) {
+                    match self.source.probe_changes(Some(run)) {
+                        Ok(sample) if cursor.probe.replace(sample) == Some(sample) => (),
+                        _ => {
+                            self.made_progress |= cursor.parked;
+                            cursor.parked = false;
+                        }
+                    }
+                }
+            }
+        }
+        let full = now >= self.full_due;
+        if full || changed {
+            if full {
+                self.full_due = now + FULL_INTERVAL;
+                self.made_progress |= !self.queue.is_empty();
+                #[cfg(feature = "diagnostics")]
+                {
+                    self.metrics.full_checks += 1;
+                }
+                for member in self.members.values_mut() {
+                    if let Member::Healthy(cursor) = member {
+                        cursor.parked = false;
+                    }
+                }
+            }
+            self.pin = self.rt.block_on(self.pin.refresh()).map_err(|_| ReadError::Archive)?;
+            let discovery = self.rt.block_on(self.source.discover_runs()).map_err(namespace)?;
+            self.admit_discovery(discovery)?;
+        }
+        Ok(())
+    }
+
+    fn admit_discovery(&mut self, discovery: RunDiscovery) -> Result<(), ReadError> {
+        for issue in discovery.issues {
+            self.quarantine(issue.run, registration_issue(&issue.error))?;
+        }
+        let mut regressed = Vec::new();
+        for (&run, member) in &self.members {
+            if let Member::Healthy(cursor) = member
+                && cursor.registered
+                && discovery.runs.binary_search(&run).is_err()
+            {
+                match self.rt.block_on(self.source.run_registration(run)) {
+                    Ok(RunRegistration::Registered) => (),
+                    Ok(_) => regressed.push((run, RunFailureClass::RegistrationRegressed)),
+                    Err(e) => {
+                        self.source.check_read_namespace().map_err(namespace)?;
+                        regressed.push((run, registration_issue(&e)));
+                    }
+                }
+            }
+        }
+        for (run, class) in regressed {
+            self.quarantine(run, class)?;
+        }
+        for run in discovery.runs {
+            if let Some(Member::Healthy(cursor)) = self.members.get_mut(&run) {
+                if !cursor.registered {
+                    cursor.registered = true;
+                    cursor.parked = false;
+                }
+            } else if !self.members.contains_key(&run) {
+                self.admit(run, Cursor::new(0, None, true))?;
+            }
+        }
+        // Walk metadata only. Copy just new IDs, since admitting mutably
+        // borrows the scheduler. A run in a growing pin is admitted once.
+        let room = MAX_MEMBERS - self.members.len();
+        let cold: Vec<_> = self.pin.runs().filter(|run| !self.members.contains_key(run)).take(room + 1).collect();
+        if cold.len() > room {
+            return Err(ReadError::MemberLimit);
+        }
+        for run in cold {
+            if discovery.incomplete.binary_search(&run).is_ok() {
+                self.quarantine(run, RunFailureClass::RunUnavailable)?;
+            } else {
+                self.admit(run, Cursor::new(0, None, false))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn admit(&mut self, run: CaptureId, cursor: Cursor) -> Result<(), ReadError> {
+        if self.members.len() >= MAX_MEMBERS {
+            return Err(ReadError::MemberLimit);
+        }
+        self.members.insert(run, Member::Healthy(Box::new(cursor)));
+        self.queue.push_back(run);
+        // New work appended during a quiet sweep can already be ready. Do
+        // not sleep at the end of the old sweep before visiting it.
+        self.made_progress = true;
+        Ok(())
+    }
+
+    fn quarantine(&mut self, run: CaptureId, class: RunFailureClass) -> Result<(), ReadError> {
+        let full = self.members.len() == MAX_MEMBERS;
+        match self.members.get_mut(&run) {
+            Some(Member::Inactive) => return Ok(()),
+            Some(member) => *member = Member::Inactive,
+            None if full => return Err(ReadError::MemberLimit),
+            None => {
+                self.members.insert(run, Member::Inactive);
+            }
+        }
+        self.partial = true;
+        self.failures.push_back(RunFailure { run, class });
+        Ok(())
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub fn metrics(&self) -> ReaderMetrics {
+        let native = self.source.read_metrics();
+        ReaderMetrics {
+            registration_checks: native.registration_checks,
+            discoveries: native.discoveries,
+            inventories: native.inventories,
+            extent_samples: native.extent_samples,
+            hot_attempts: native.hot_attempts,
+            hot_entries: native.hot_entries,
+            cold_reads: native.cold_reads,
+            archive_body_reads: native.archive_body_reads,
+            strict_opens: native.strict_opens,
+            archive_refreshes: native.archive_refreshes,
+            max_entry_buffers: self.buffers.peak(),
+            ..self.metrics
+        }
+    }
+}
+
+fn add_candidate(candidates: &mut BTreeMap<CaptureId, Candidate>, run: CaptureId) -> Result<&mut Candidate, ReadError> {
+    let full = candidates.len() == MAX_MEMBERS;
+    match candidates.entry(run) {
+        Entry::Occupied(e) => Ok(e.into_mut()),
+        Entry::Vacant(_) if full => Err(ReadError::MemberLimit),
+        Entry::Vacant(e) => Ok(e.insert(Candidate::default())),
+    }
+}
+
+fn namespace(error: NativeError) -> ReadError {
+    if matches!(error, NativeError::SampleLimit) {
+        ReadError::SampleLimit
+    } else {
+        ReadError::Namespace
+    }
+}
+
+fn registration_issue(error: &NativeError) -> RunFailureClass {
+    if matches!(error, NativeError::SampleLimit) {
+        RunFailureClass::SampleLimit
+    } else {
+        RunFailureClass::RegistrationInvalid
     }
 }

@@ -1,25 +1,24 @@
-mod wait;
+mod frame;
 
 use clap::{Parser, Subcommand, error::ErrorKind};
-use serde::Serialize;
 use std::{
     env,
     fs::File,
-    io::{self, Write},
+    io::{self, Read, Write},
     os::fd::AsFd,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
+    thread,
 };
-use tracing_lance_reader::{Mode, ReadError, Reader, ReaderOptions, Record, Start, Step, Token, TraceRow};
-use uuid::Uuid;
-use wait::{Monotonic, Timer, WaitMode, Waiter};
+use tracing_lance_reader::{BookParseError, Bookmark, MAX_BOOK_BYTES, Mode, Reader, SourceId, Step};
+use uuid::{Uuid, Variant};
 
-const USAGE: &str = "usage: tracing-lance tail --root ABSOLUTE_PATH --generation UUID [--since UTC_TIMESTAMP | --after TOKEN] [--once | --wait=poll | --wait=probe] [--check-archive-predecessors] [--no-reobserve-newer-head]\n";
+const USAGE: &str = "usage: tracing-lance tail --dataset PATH --source-id UUID [--after-file FILE] [--once]\n";
 
 #[derive(Parser)]
 #[command(
     name = "tracing-lance",
-    about = "Read sealed local tracing rows without operating the producer",
+    about = "Read published observations from a native tracing dataset",
     disable_help_subcommand = true
 )]
 struct CommandLine {
@@ -29,147 +28,116 @@ struct CommandLine {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Replay then follow a generation, as JSON Lines.
+    /// Replay the opening cut, then follow new publications as JSON Lines.
     Tail(Tail),
 }
 
 #[derive(clap::Args)]
 struct Tail {
-    /// Independently configured, canonical absolute source path.
-    #[arg(long)]
-    root: PathBuf,
-    /// Independently configured, canonical generation UUID.
-    #[arg(long, value_parser = generation)]
-    generation: Uuid,
-    /// Start at the first matching captured UTC time, then emit all later rows.
-    #[arg(long, conflicts_with = "after", value_parser = parse_since, value_name = "UTC_TIMESTAMP")]
-    since: Option<u64>,
-    /// Resume exclusively after a generation+ordinal token.
-    #[arg(long, value_name = "TOKEN")]
-    after: Option<Token>,
-    /// Stop at the sealed tip validated on open.
+    /// Canonical absolute path of the local dataset.
+    #[arg(long, value_name = "PATH")]
+    dataset: PathBuf,
+    /// Independently provisioned lowercase hyphenated v4 UUID.
+    #[arg(long, value_parser = parse_source_id, value_name = "UUID")]
+    source_id: SourceId,
+    /// Resume after a canonical consumer bookmark (read only).
+    #[arg(long, value_name = "FILE")]
+    after_file: Option<PathBuf>,
+    /// Drain only the opening cut, without following.
     #[arg(long)]
     once: bool,
-    /// Follow wait mode: full polls (default) or timed register probes with periodic full validation.
-    #[arg(long, value_enum, conflicts_with = "once")]
-    wait: Option<WaitMode>,
-    /// Check prior Lance receipts for the latest and floor commits on open and refresh (off by default; not an audit).
-    #[arg(long)]
-    check_archive_predecessors: bool,
-    /// In follow, wait the normal idle interval instead of polling immediately when the gate sees a newer seal beyond an unchanged cut.
-    #[arg(long)]
-    no_reobserve_newer_head: bool,
 }
 
-impl Tail {
-    fn reader_options(&self) -> ReaderOptions {
-        ReaderOptions::default()
-            .check_archive_predecessors(self.check_archive_predecessors)
-            .reobserve_newer_head(!self.no_reobserve_newer_head)
+fn parse_source_id(text: &str) -> Result<SourceId, &'static str> {
+    let id = Uuid::try_parse(text).map_err(|_| "invalid_source_id")?;
+    if id.get_version_num() != 4 || id.get_variant() != Variant::RFC4122 || id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) != text {
+        return Err("invalid_source_id");
+    }
+    Ok(SourceId(id))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TailError {
+    Book(BookParseError),
+    Failure(String),
+}
+
+impl TailError {
+    fn failure(status: impl ToString) -> Self {
+        Self::Failure(status.to_string())
     }
 }
 
-fn since_us(input: &str) -> Option<u64> {
-    let b = input.as_bytes();
-    if !matches!(b.len(), 20 | 22..=27) || b.last() != Some(&b'Z') {
-        return None;
+fn restore_book(path: &Path) -> Result<Bookmark, TailError> {
+    let file = File::open(path).map_err(|_| TailError::failure("book_io"))?;
+    parse_book_file(file)
+}
+
+fn parse_book_file(input: impl Read) -> Result<Bookmark, TailError> {
+    let mut bytes = Vec::new();
+    // Room for one optional LF and one excess byte. Never read an oversized
+    // file to EOF, and do not trim any other whitespace.
+    input
+        .take(MAX_BOOK_BYTES as u64 + 2)
+        .read_to_end(&mut bytes)
+        .map_err(|_| TailError::failure("book_io"))?;
+    let book = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    if book.len() > MAX_BOOK_BYTES {
+        return Err(TailError::Book(BookParseError::TooLarge));
     }
-    for (i, &byte) in b[..b.len() - 1].iter().enumerate() {
-        if !match i {
-            4 | 7 => byte == b'-',
-            10 => byte == b'T',
-            13 | 16 => byte == b':',
-            19 => byte == b'.',
-            _ => byte.is_ascii_digit(),
-        } {
-            return None;
-        }
-    }
-    if b[17] > b'5' {
-        return None;
-    }
-    // The validated `Z` gives a fixed UTC day length. Civil subtraction
-    // avoids Timestamp's narrower range reserved for all possible offsets.
-    let ts: jiff::civil::DateTime = input[..b.len() - 1].parse().ok()?;
-    u64::try_from(ts.duration_since(jiff::civil::datetime(1970, 1, 1, 0, 0, 0, 0)).as_micros()).ok()
+    let book = std::str::from_utf8(book).map_err(|_| TailError::Book(BookParseError::Syntax))?;
+    book.parse().map_err(TailError::Book)
 }
 
-fn parse_since(input: &str) -> Result<u64, &'static str> {
-    since_us(input).ok_or("invalid_time")
-}
-
-fn generation(input: &str) -> Result<Uuid, &'static str> {
-    let id = Uuid::try_parse(input).map_err(|_| "invalid_generation")?;
-    if id.is_nil() || id.as_hyphenated().encode_lower(&mut Uuid::encode_buffer()) != input {
-        return Err("invalid_generation");
-    }
-    Ok(id)
-}
-
-#[derive(Serialize)]
-struct Frame<'a> {
-    generation: String,
-    segment: u64,
-    ordinal: u64,
-    after: String,
-    row: &'a TraceRow,
-}
-
-fn write_row(out: &mut impl Write, record: &Record) -> Result<(), &'static str> {
-    let mut frame = serde_json::to_vec(&Frame {
-        generation: record.generation().to_string(),
-        segment: record.segment,
-        ordinal: record.ordinal(),
-        after: record.token().to_string(),
-        row: &record.row,
-    })
-    .map_err(|_| "output_encoding")?;
-    frame.push(b'\n');
-    write_frame(out, &frame)
-}
-
-fn write_frame(out: &mut impl Write, frame: &[u8]) -> Result<(), &'static str> {
-    out.write_all(frame).and_then(|_| out.flush()).map_err(|_| "output_io")
-}
-
-fn run(tail: Tail, mut out: impl Write, timer: &mut impl Timer) -> Result<(), String> {
-    let mode = if tail.once { Mode::Once } else { Mode::Follow };
-    let start = tail.after.map(Start::After).or(tail.since.map(Start::SinceUs)).unwrap_or(Start::Beginning);
-    let options = tail.reader_options();
-    let mut waiter = Waiter::new(mode, tail.wait.unwrap_or_default(), tail.check_archive_predecessors);
-    let mut reader = loop {
-        match Reader::open_with_options(&tail.root, tail.generation, start, mode, options) {
-            Ok(reader) => break reader,
-            Err(ReadError::SourceBusy) => waiter.contended(timer).map_err(|e| e.to_string())?,
-            Err(e) => return Err(e.to_string()),
-        }
-    };
-    waiter.reset_retry();
+fn drain(reader: &mut Reader, out: &mut impl Write) -> Result<(), TailError> {
     loop {
-        match reader.poll().map_err(|e| e.to_string())? {
+        match reader.step().map_err(TailError::failure)? {
             Step::Rows(page) => {
-                waiter.reset_retry();
-                for row in page {
-                    write_row(&mut out, &row)?;
+                for record in page {
+                    frame::write_row(out, &record).map_err(TailError::failure)?;
                 }
             }
-            Step::Progress => waiter.reset_retry(),
-            Step::AtTip(_) => waiter.idle(timer, || reader.needs_poll()).map_err(|e| e.to_string())?,
-            Step::Contended => waiter.contended(timer).map_err(|e| e.to_string())?,
-            Step::Done(_) => return Ok(()),
+            Step::Progress => {}
+            Step::Idle(wait) => thread::sleep(wait),
+            Step::RunFailed(failure) => report(&failure),
+            Step::Done => return Ok(()),
+            Step::Partial => return Err(TailError::failure("partial")),
         }
     }
+}
+
+fn report(status: &dyn std::fmt::Display) {
+    let _ = writeln!(io::stderr().lock(), "tracing-lance: {status}");
+}
+
+fn run(tail: Tail) -> Result<(), TailError> {
+    let book = match &tail.after_file {
+        Some(path) => restore_book(path)?,
+        None => Bookmark::empty(tail.source_id),
+    };
+    let mode = if tail.once { Mode::Once } else { Mode::Follow };
+    let mut reader = Reader::open(&tail.dataset, tail.source_id, &book, mode).map_err(TailError::failure)?;
+    let mut out = stdout_file().map_err(|_| TailError::failure("output_io"))?;
+    drain(&mut reader, &mut out)
+}
+
+// No line-buffer or buffered destructor that could replay an incomplete frame.
+fn stdout_file() -> io::Result<File> {
+    io::stdout().as_fd().try_clone_to_owned().map(File::from)
 }
 
 fn main() -> ExitCode {
     let tail = match CommandLine::try_parse_from(env::args_os()) {
         Ok(CommandLine { command: Command::Tail(tail) }) => tail,
         Err(error) if error.kind() == ErrorKind::DisplayHelp => {
-            return if io::stdout().write_all(error.to_string().as_bytes()).is_ok() {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            };
+            if stdout_file()
+                .and_then(|mut out| frame::write_frame(&mut out, error.to_string().as_bytes()))
+                .is_err()
+            {
+                report(&"output_io");
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
         }
         Err(_) => {
             // Clap's original diagnostic may echo private argv.
@@ -177,17 +145,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // Use an unbuffered duplicate of the actual stdout descriptor. On error,
-    // no buffered destructor can retry an incomplete frame on this stream.
-    let result = io::stdout()
-        .as_fd()
-        .try_clone_to_owned()
-        .map_err(|_| "output_io".to_string())
-        .and_then(|fd| run(tail, File::from(fd), &mut Monotonic));
-    match result {
+    match run(tail) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(code) => {
-            let _ = writeln!(io::stderr().lock(), "tracing-lance: {code}");
+        Err(TailError::Book(status)) => {
+            report(&status);
+            ExitCode::from(2)
+        }
+        Err(TailError::Failure(status)) => {
+            report(&status);
             ExitCode::FAILURE
         }
     }
@@ -197,87 +162,54 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    #[test]
-    fn observation_options_are_discoverable_and_passed_to_reader() {
-        let args = [
-            "tracing-lance",
-            "tail",
-            "--root",
-            "/synthetic",
-            "--generation",
-            "00000000-0000-0000-0000-000000000001",
-        ];
-        let options = |flags: &[&str]| {
-            let Command::Tail(tail) = CommandLine::try_parse_from(args.into_iter().chain(flags.iter().copied())).unwrap().command;
-            tail.reader_options()
-        };
-        assert_eq!(options(&[]), ReaderOptions::default());
-        assert_eq!(
-            options(&["--check-archive-predecessors"]),
-            ReaderOptions::default().check_archive_predecessors(true)
-        );
-        assert_eq!(options(&["--no-reobserve-newer-head"]), ReaderOptions::default().reobserve_newer_head(false));
-        assert_eq!(
-            options(&["--check-archive-predecessors", "--no-reobserve-newer-head"]),
-            ReaderOptions::default().check_archive_predecessors(true).reobserve_newer_head(false),
-        );
-        let help = CommandLine::try_parse_from(["tracing-lance", "tail", "--help"]).err().unwrap().to_string();
-        assert!(help.contains("--check-archive-predecessors"));
-        assert!(help.contains("off by default; not an audit"));
-        assert!(help.contains("--no-reobserve-newer-head"));
-        assert!(help.contains("In follow, wait the normal idle interval"));
-        assert!(help.contains("--wait <WAIT>"));
-        assert!(help.contains("possible values: poll, probe"));
-    }
+    const SOURCE: &str = "64042832-9701-4907-80fa-3c3b89c8518b";
 
     #[test]
-    fn captured_time_is_exact_utc() {
-        for (s, us) in [
-            ("1970-01-01T00:00:00Z", 0),
-            ("1970-01-01T00:00:00.1Z", 100_000),
-            ("1970-01-01T00:00:01.000009Z", 1_000_009),
-            ("2000-02-29T00:00:00Z", 951_782_400_000_000),
-            ("9999-12-31T23:59:59.999999Z", 253_402_300_799_999_999),
-        ] {
-            assert_eq!(since_us(s), Some(us));
+    fn only_replay_follow_flags_and_canonical_source() {
+        let args = ["tracing-lance", "tail", "--dataset", "/source", "--source-id", SOURCE];
+        let parsed = CommandLine::try_parse_from(args.into_iter().chain(["--after-file", "state/book", "--once"])).unwrap();
+        let Command::Tail(tail) = parsed.command;
+        assert_eq!(tail.dataset, Path::new("/source"));
+        assert_eq!(tail.source_id.to_string(), SOURCE);
+        assert_eq!(tail.after_file.as_deref(), Some(Path::new("state/book")));
+        assert!(tail.once);
+
+        for legacy in ["--since", "--after", "--wait", "--root", "--generation"] {
+            assert!(CommandLine::try_parse_from(args.into_iter().chain([legacy, "secret"])).is_err());
         }
-        for s in [
-            "1969-12-31T23:59:59.999999Z",
-            "1970-01-01T00:00:00+00:00",
-            "1970-01-01T00:00:00.Z",
-            "1970-01-01T00:00:00.1234567Z",
-            "2000-02-30T00:00:00Z",
-            "1900-02-29T00:00:00Z",
-            "2016-12-31T23:59:60Z",
-            "1970-01-01T24:00:00Z",
-            "1970-01-01T00:00:00z",
-            "now",
+        for bad in [
+            SOURCE.to_uppercase(),
+            SOURCE.replace('-', ""),
+            SOURCE.replace("80fa", "70fa"),
+            SOURCE.replace("4907", "5907"),
         ] {
-            assert_eq!(since_us(s), None);
+            assert!(parse_source_id(&bad).is_err());
         }
     }
 
     #[test]
-    fn partial_frame_is_not_retried_or_flushed() {
-        #[derive(Default)]
-        struct Sink(Vec<u8>, usize);
-        impl Write for Sink {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.1 += 1;
-                if self.1 == 1 {
-                    self.0.extend_from_slice(&bytes[..3]);
-                    Ok(3)
-                } else {
-                    Err(io::ErrorKind::BrokenPipe.into())
-                }
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                panic!("flushed incomplete frame")
-            }
+    fn book_file_allows_only_one_optional_lf_and_reads_bounded_input() {
+        let canonical = format!("tlb1:{SOURCE}:");
+        for ending in ["", "\n"] {
+            assert_eq!(parse_book_file(format!("{canonical}{ending}").as_bytes()).unwrap().to_string(), canonical);
         }
-        let mut sink = Sink::default();
-        assert_eq!(write_frame(&mut sink, b"{\"after\":\"token\"}\n"), Err("output_io"));
-        assert_eq!(sink.0, b"{\"a");
-        assert_eq!(sink.1, 2);
+        for ending in ["\n\n", "\r\n", " ", "\0", "\nsecret"] {
+            assert_eq!(
+                parse_book_file(format!("{canonical}{ending}").as_bytes()),
+                Err(TailError::Book(BookParseError::Syntax))
+            );
+        }
+        assert_eq!(parse_book_file(&b"\xff"[..]), Err(TailError::Book(BookParseError::Syntax)));
+        let mut bytes = io::repeat(b'x');
+        assert_eq!(parse_book_file(&mut bytes), Err(TailError::Book(BookParseError::TooLarge)));
+        let exact_cap = "x".repeat(MAX_BOOK_BYTES);
+        assert_eq!(
+            parse_book_file(format!("{exact_cap}\n").as_bytes()),
+            Err(TailError::Book(BookParseError::Version))
+        );
+        assert_eq!(
+            parse_book_file(format!("{exact_cap}\n\n").as_bytes()),
+            Err(TailError::Book(BookParseError::TooLarge))
+        );
     }
 }

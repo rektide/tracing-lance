@@ -1,6 +1,6 @@
 [workspace]
-members = ["capture", "storage/native"]
-exclude = ["storage/memwal", "storage/history", "reader", "reader/cli"]
+members = ["capture", "storage/native", "reader", "reader/cli"]
+exclude = ["storage/memwal", "storage/history"]
 resolver = "3"
 
 [workspace.package]
