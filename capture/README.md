@@ -7,7 +7,7 @@ status: local-process-kill-qualified
 generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
 updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-30 }
 sources:
-  - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Qualify bounded rendering and strict mode, append-only span updates, and routing across target roots }
+  - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Qualify bounded rendering and strict mode, span updates, multiple target roots, and classified admission drops }
   - { resource: 'opencode://ses_dd647fef5ffexb00VO73LhgdaF', title: Connect the capture contract to a matched fmt and archive comparison }
   - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Link capture controls to the operation-event schema and routing guide }
   - { resource: 'opencode://ses_ddef207cfffe8OAl0jZktELvGq', title: Continuing the storage port to implement tracing capture, materialization, independent cleanup and recovery qualification }
@@ -66,6 +66,18 @@ WAL intake runs on its own thread. Archive and cleanup share one maintenance own
 `Control::progress()` reports per-run admissions/drops and cumulative durable ordinals. `unmaterialized_rows()` measures verified WAL minus verified table progress, not queue length; `unmaterialized_bytes` is the byte counter used for the early trigger. A live table error increments `maintenance_errors`, leaves the unverified WAL in place and waits a full table interval before retrying. The retry checks for a committed receipt instead of assuming the prior append failed. WAL failure stops intake; `flush_wal()`/`shutdown()` report failure. Exclude the old owner and reopen to determine what actually landed; do not replay tracing calls blindly. A successful `flush_wal()` returns the sealed WAL ordinal covering *enqueued* rows before its FIFO barrier. `shutdown()` stops admission, drains and seals the remaining queue and joins workers. Neither forces table materialization; use `table_ordinal` for verified table progress. A closed layer can only drop new rows. Crashing before shutdown carries no such guarantee.
 
 The default-off `diagnostics` feature adds root events for explicit operations, plus `Progress::emit_diagnostic()` for an owned sample. See the [operation schema and routing guide](routing.md); these events cannot be captured by this layer.
+
+### Why rows were dropped
+
+`progress.drop_reasons` reports per-run counts, and `progress.dropped` is their sum in that sample. A row counts once, at the first rejection observed by the layer. A sample is not an atomic cut: reasons, admissions and WAL/table progress can reflect different instants. For a final run count, quiesce emitters before `shutdown`. Counts describe rejected submissions, not loss of previously enqueued rows after a crash or WAL failure. Filtered input, ignored empty span updates and suppressed nested events are not drops.
+
+| Counter | What it means and what to check |
+| --- | --- |
+| `queue_full` | No free channel slot at the nonblocking send. Investigate burst volume, WAL drain rate, and whether to increase `queue_capacity`. |
+| `contended` | Another operation held the submission lock. Check concurrent emitters and flush barriers; this isn't evidence of a full queue. |
+| `rejected_payload` | Metadata, fields or encoded row violated a capture bound, the row could not be encoded, or an event message could not be rendered. Check field count and sizes and formatter failures. |
+| `unavailable` | The sender was closed, the receiver disconnected, the worker reported WAL failure, or the submission lock was poisoned. Check shutdown ordering and `wal_failed` before restarting. |
+| `clock_unavailable` | The local clock could not provide a representable capture timestamp. Verify system time. |
 
 ### What authorizes deletion
 

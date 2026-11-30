@@ -37,9 +37,12 @@ pub(crate) fn flush(result: &Result<u64>) {
 // Keep the live and final snapshot allowlists identical, with distinct static callsites.
 macro_rules! snapshot {
     ($name:literal, $p:expr) => {{
-        let Progress { enqueued, dropped, wal_ordinal, table_ordinal, unmaterialized_bytes, retired_segment, maintenance_errors, wal_failed } = $p;
+        let Progress { enqueued, dropped, drop_reasons, wal_ordinal, table_ordinal, unmaterialized_bytes, retired_segment, maintenance_errors, wal_failed } = $p;
         event!(name: $name, target: DIAGNOSTIC_TARGET, parent: None, Level::INFO,
-            enqueued, dropped, wal_ordinal, table_ordinal, unmaterialized_bytes, retired_segment, maintenance_errors, wal_failed);
+            enqueued, dropped, wal_ordinal, table_ordinal, unmaterialized_bytes, retired_segment, maintenance_errors, wal_failed,
+            dropped_queue_full = drop_reasons.queue_full, dropped_contended = drop_reasons.contended,
+            dropped_payload = drop_reasons.rejected_payload, dropped_unavailable = drop_reasons.unavailable,
+            dropped_clock = drop_reasons.clock_unavailable);
     }};
 }
 

@@ -21,6 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let wal_ordinal = control.flush_wal()?;
     let progress = control.shutdown()?;
     if progress.dropped != 0 {
+        eprintln!("capture dropped {} rows: {:?}", progress.dropped, progress.drop_reasons);
         return Err("capture dropped the demo event".into());
     }
     println!("wal_ordinal={wal_ordinal} table_ordinal={}", progress.table_ordinal);

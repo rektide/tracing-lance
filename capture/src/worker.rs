@@ -2,9 +2,9 @@ use crate::{CaptureLayer, Error, Result, Uuid, archive::Table, lifecycle::Root, 
 use std::{
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, TryLockError,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -95,13 +95,76 @@ fn valid_target_root(root: &str) -> bool {
 #[derive(Default)]
 struct Stats {
     enqueued: AtomicU64,
-    dropped: AtomicU64,
+    drops: DropStats,
     wal: AtomicU64,
     table: AtomicU64,
     floor: AtomicU64,
     errors: AtomicU64,
     failed: AtomicBool,
     backlog: Mutex<Backlog>,
+}
+
+pub(crate) enum DropReason {
+    QueueFull,
+    Contended,
+    RejectedPayload,
+    Unavailable,
+    ClockUnavailable,
+}
+
+#[derive(Default)]
+struct DropStats {
+    queue_full: AtomicU64,
+    contended: AtomicU64,
+    rejected_payload: AtomicU64,
+    unavailable: AtomicU64,
+    clock_unavailable: AtomicU64,
+}
+impl DropStats {
+    fn record(&self, reason: DropReason) {
+        match reason {
+            DropReason::QueueFull => &self.queue_full,
+            DropReason::Contended => &self.contended,
+            DropReason::RejectedPayload => &self.rejected_payload,
+            DropReason::Unavailable => &self.unavailable,
+            DropReason::ClockUnavailable => &self.clock_unavailable,
+        }
+        .fetch_add(1, Relaxed);
+    }
+    fn sample(&self) -> DropCounts {
+        DropCounts {
+            queue_full: self.queue_full.load(Relaxed),
+            contended: self.contended.load(Relaxed),
+            rejected_payload: self.rejected_payload.load(Relaxed),
+            unavailable: self.unavailable.load(Relaxed),
+            clock_unavailable: self.clock_unavailable.load(Relaxed),
+        }
+    }
+}
+
+/// Per-run counts by the first rejection observed for each selected row.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DropCounts {
+    /// A nonblocking send found all queue slots occupied.
+    pub queue_full: u64,
+    /// Another operation held the submission lock.
+    pub contended: u64,
+    /// The payload exceeded a bound, could not be encoded, or failed message rendering.
+    pub rejected_payload: u64,
+    /// Submission was closed, disconnected or otherwise known unavailable.
+    pub unavailable: u64,
+    /// The system clock could not provide a representable capture timestamp.
+    pub clock_unavailable: u64,
+}
+impl DropCounts {
+    /// Total number of rejected rows in this sample.
+    pub fn total(self) -> u64 {
+        self.queue_full
+            .wrapping_add(self.contended)
+            .wrapping_add(self.rejected_payload)
+            .wrapping_add(self.unavailable)
+            .wrapping_add(self.clock_unavailable)
+    }
 }
 // Publish the sealed sequence and its contribution together. A maintenance
 // snapshot cannot race ahead of the WAL writer's byte accounting.
@@ -113,7 +176,9 @@ struct Backlog {
 #[derive(Debug, Clone, Copy)]
 pub struct Progress {
     pub enqueued: u64,
+    /// Sum of `drop_reasons` in this sample.
     pub dropped: u64,
+    pub drop_reasons: DropCounts,
     pub wal_ordinal: u64,
     pub table_ordinal: u64,
     pub unmaterialized_bytes: u64,
@@ -142,21 +207,34 @@ pub(crate) struct Sink {
     stats: Arc<Stats>,
 }
 impl Sink {
-    pub fn reject(&self) {
-        self.stats.dropped.fetch_add(1, Relaxed);
+    pub fn reject(&self, reason: DropReason) {
+        self.stats.drops.record(reason);
+    }
+    fn lock_sender(&self) -> std::result::Result<MutexGuard<'_, Option<SyncSender<Message>>>, DropReason> {
+        if self.stats.failed.load(Relaxed) {
+            return Err(DropReason::Unavailable);
+        }
+        match self.tx.try_lock() {
+            Ok(tx) if tx.is_some() => Ok(tx),
+            Err(TryLockError::WouldBlock) => Err(DropReason::Contended),
+            _ => Err(DropReason::Unavailable),
+        }
     }
     // Best effort only: no reservation and no queue lock across formatting.
-    pub fn may_offer(&self) -> bool {
-        !self.stats.failed.load(Relaxed) && self.tx.try_lock().is_ok_and(|tx| tx.is_some())
+    pub fn check_submission(&self) -> std::result::Result<(), DropReason> {
+        self.lock_sender().map(drop)
     }
     pub fn offer(&self, b: Vec<u8>) {
-        if let Ok(tx) = self.tx.try_lock()
-            && let Some(tx) = tx.as_ref()
-            && tx.try_send(Message::Row(b)).is_ok()
-        {
-            self.stats.enqueued.fetch_add(1, Relaxed);
-        } else {
-            self.reject();
+        let tx = match self.lock_sender() {
+            Ok(tx) => tx,
+            Err(reason) => return self.reject(reason),
+        };
+        match tx.as_ref().expect("checked by lock_sender").try_send(Message::Row(b)) {
+            Ok(()) => {
+                self.stats.enqueued.fetch_add(1, Relaxed);
+            }
+            Err(TrySendError::Full(_)) => self.reject(DropReason::QueueFull),
+            Err(TrySendError::Disconnected(_)) => self.reject(DropReason::Unavailable),
         }
     }
 }
@@ -170,11 +248,15 @@ pub struct Control {
     stop: Option<SyncSender<()>>,
 }
 impl Control {
+    /// Sample per-run admission counts and history progress. Concurrent capture
+    /// and maintenance mean the fields need not describe one instant.
     pub fn progress(&self) -> Progress {
         let s = &self.sink.stats;
+        let drop_reasons = s.drops.sample();
         Progress {
             enqueued: s.enqueued.load(Relaxed),
-            dropped: s.dropped.load(Relaxed),
+            dropped: drop_reasons.total(),
+            drop_reasons,
             table_ordinal: s.table.load(Relaxed),
             unmaterialized_bytes: s.backlog.lock().unwrap().bytes,
             wal_ordinal: s.wal.load(Relaxed),
@@ -470,6 +552,68 @@ fn start_inner(path: &Path, id: Uuid, mut cfg: Config) -> Result<(CaptureLayer, 
             stop: Some(stop),
         },
     ))
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+    use tracing_subscriber::prelude::*;
+
+    #[test]
+    fn submission_drop_reasons_are_distinct_and_counted_once() {
+        // Drive callback ordering with a hand-held receiver and lock, without
+        // races with a real writer or timings to fill the queue.
+        let (tx, rx) = mpsc::sync_channel(1);
+        let stats = Arc::new(Stats::default());
+        let sink = Arc::new(Sink {
+            tx: Mutex::new(Some(tx)),
+            stats,
+        });
+        let control = Control {
+            sink: sink.clone(),
+            wal: None,
+            maint: None,
+            stop: None,
+        };
+        let layer = CaptureLayer {
+            target_roots: vec!["demo".into()],
+            message_mode: MessageMode::Render,
+            sink: sink.clone(),
+            run: Uuid::new_v4(),
+            next: AtomicU64::new(1),
+        };
+        let event = || tracing::info!(target: "demo", n = 1_u64);
+        let formatted = || tracing::info!(target: "demo", "{}", format_args!("formatted"));
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            event();
+            event(); // QueueFull, not contention.
+            assert!(matches!(rx.try_recv(), Ok(Message::Row(_))));
+            let guard = sink.tx.lock().unwrap();
+            event(); // Contended at send.
+            formatted(); // Contended before rendering.
+            drop(guard);
+            drop(rx);
+            event(); // Disconnected receiver with a sender still present.
+            sink.tx.lock().unwrap().take();
+            formatted(); // Closed before rendering.
+            tracing::info!(target: "demo", message = "x".repeat(1025).as_str()); // Invalid before checking submission.
+            tracing::info!(target: "foreign", n = 1_u64); // Not counted.
+        });
+        // Sample a clock-related rejection as separate from application payload.
+        sink.reject(DropReason::ClockUnavailable);
+        let p = control.shutdown().unwrap();
+        assert_eq!((p.enqueued, p.dropped, p.wal_ordinal, p.table_ordinal), (1, 7, 0, 0));
+        assert_eq!(
+            p.drop_reasons,
+            DropCounts {
+                queue_full: 1,
+                contended: 2,
+                rejected_payload: 1,
+                unavailable: 2,
+                clock_unavailable: 1
+            }
+        );
+    }
 }
 
 #[cfg(test)]

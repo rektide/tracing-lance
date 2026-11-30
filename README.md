@@ -49,7 +49,7 @@ let progress = control.shutdown()?; // A table backlog stays recoverable on disk
 
 The message renders as text by default. The separate `job` field stays numeric; `{job}` alone would not create that field. Rendering is limited to 1,024 bytes, not to a fixed amount of application formatter time. Set `config.message_mode = tracing_lance::MessageMode::Strict` before `start` to [avoid running application formatters in capture](capture/README.md#messages-and-typed-fields).
 
-A tracing call is not a durability receipt: check `progress.dropped`. The blocking `flush_wal()` seals rows enqueued before its FIFO barrier; neither it nor `shutdown()` forces a table write. Check `progress.table_ordinal` for verified table progress.
+A tracing call is not a durability receipt: check `progress.dropped` and [`progress.drop_reasons`](capture/README.md#why-rows-were-dropped). The blocking `flush_wal()` seals rows enqueued before its FIFO barrier; neither it nor `shutdown()` forces a table write. Check `progress.table_ordinal` for verified table progress.
 
 **Read the event.** Run the [complete example](capture/examples/quickstart.rs) from a disk-backed Linux checkout. It creates a fresh history, captures the event, then opens `Reader::open(&root, generation, Start::Beginning, Mode::Once)` outside Tokio. The reader works even when `events.lance` is behind:
 

@@ -1,6 +1,6 @@
 use crate::{
     MessageMode, Uuid, now_us,
-    worker::{MAX_TARGET_ROOT_BYTES, Sink},
+    worker::{DropReason, MAX_TARGET_ROOT_BYTES, Sink},
 };
 use serde_json::{Value, json};
 use std::{
@@ -188,7 +188,7 @@ impl CaptureLayer {
     }
     fn emit(&self, m: &Metadata<'_>, kind: &str, span: Option<u64>, parent: Option<u64>, record: impl Fn(&mut dyn Visit)) {
         if m.fields().len() > 16 || m.name().len() > 512 || m.target().len() > 256 {
-            self.sink.reject();
+            self.sink.reject(DropReason::RejectedPayload);
             return;
         }
         let mut f = Fields {
@@ -197,14 +197,14 @@ impl CaptureLayer {
         };
         record(&mut f);
         if f.bad {
-            self.sink.reject();
+            self.sink.reject(DropReason::RejectedPayload);
             return;
         }
         if kind == "span_update" && f.pairs.is_empty() {
             return;
         }
         let Ok(ts) = now_us() else {
-            self.sink.reject();
+            self.sink.reject(DropReason::ClockUnavailable);
             return;
         };
         let mut row = TraceRow {
@@ -219,7 +219,7 @@ impl CaptureLayer {
             fields_json: serde_json::to_string(&f.pairs).expect("JSON primitives"),
         };
         let Ok(bytes) = encode_row(&row) else {
-            self.sink.reject();
+            self.sink.reject(DropReason::RejectedPayload);
             return;
         };
         if f.pending.is_empty() {
@@ -227,8 +227,8 @@ impl CaptureLayer {
             return;
         }
         drop(bytes);
-        if !self.sink.may_offer() {
-            self.sink.reject();
+        if let Err(reason) = self.sink.check_submission() {
+            self.sink.reject(reason);
             return;
         }
         let mut messages = RenderMessages {
@@ -238,13 +238,13 @@ impl CaptureLayer {
         };
         record(&mut messages);
         if messages.bad || messages.pending.len() != 0 {
-            self.sink.reject();
+            self.sink.reject(DropReason::RejectedPayload);
             return;
         }
         row.fields_json = serde_json::to_string(&f.pairs).expect("JSON primitives");
         match encode_row(&row) {
             Ok(bytes) => self.sink.offer(bytes),
-            Err(_) => self.sink.reject(),
+            Err(_) => self.sink.reject(DropReason::RejectedPayload),
         }
     }
     fn key<'a, S: LookupSpan<'a>>(&self, s: Option<&SpanRef<'a, S>>) -> Option<u64> {

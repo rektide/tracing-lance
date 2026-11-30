@@ -34,7 +34,8 @@ fn capture_ops(rows: u64, retained_bytes: u64) -> Vec<Value> {
     let op = |name, level, fields| event(DIAGNOSTIC_TARGET, name, level, fields);
     let snapshot = |wal, bytes| {
         json!({"enqueued": rows, "dropped": 0, "wal_ordinal": wal, "table_ordinal": 0, "unmaterialized_bytes": bytes,
-            "retired_segment": 0, "maintenance_errors": 0, "wal_failed": false})
+            "retired_segment": 0, "maintenance_errors": 0, "wal_failed": false, "dropped_queue_full": 0,
+            "dropped_contended": 0, "dropped_payload": 0, "dropped_unavailable": 0, "dropped_clock": 0})
     };
     vec![
         op("capture.initialize", "DEBUG", json!({"outcome": "ok"})),
@@ -185,12 +186,23 @@ fn record_projection_accepts_16_declared_fields_and_rejects_17() {
 #[test]
 fn oversized_projected_record_is_one_whole_drop() {
     let d = scratch();
-    let run = demo::store(&d.path().join("source"), None, demo::is_record, || {
+    let ops = d.path().join("ops");
+    let run = demo::store(&d.path().join("source"), Some(demo::Output::create(&ops).unwrap()), demo::is_record, || {
         demo::record(Some(&"x".repeat(1025)));
         demo::record(None);
     })
     .unwrap();
     assert_eq!((run.progress.wal_ordinal, run.progress.enqueued, run.progress.dropped), (1, 1, 1));
+    assert_eq!(run.progress.drop_reasons.rejected_payload, 1);
+    let mut expected = capture_ops(1, run.progress.unmaterialized_bytes);
+    if cfg!(feature = "diagnostics") {
+        for snapshot in [2, 4] {
+            expected[snapshot]["fields"]["dropped"] = json!(1);
+            expected[snapshot]["fields"]["dropped_payload"] = json!(1);
+            assert_eq!(expected[snapshot]["fields"].as_object().unwrap().len(), 13);
+        }
+    }
+    assert_eq!(without_reader_open(&ops), expected);
     let [record] = run.rows.as_slice() else {
         panic!("expected one supported row after dropping the oversized row")
     };

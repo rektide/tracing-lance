@@ -7,7 +7,7 @@ status: implemented
 generated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-29 }
 updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-30 }
 sources:
-  - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Update the callable capture API names while preserving the diagnostic event names and fields }
+  - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Update capture API names and add classified drop counters without changing diagnostic routing }
   - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Qualify diagnostic and record routing, resolve the field-limit test, and clarify startup lock lifetime }
   - { resource: /design/tracing/routing0.gpt62a.md, title: Routing design, worker boundary and build handoff }
   - { resource: 'https://github.com/rektide/journallogue/blob/ebe33b313619da06023073c25f4f38dbaeae15bc/journal/emit/src/lib.rs', title: Journallogue v1 projection and selectors }
@@ -25,12 +25,14 @@ Events have an explicit root parent and carry only the primitive fields below. D
 | --- | --- |
 | `initialize`, `start` | `capture.initialize`, `capture.start`: DEBUG `outcome="ok"` or WARN `outcome="failed"`, `error_code`. Successful start means validation/recovery and the worker spawns returned, not that a new seal was written. |
 | `Control::flush_wal` | `capture.flush`: DEBUG `wal_ordinal` after the reply, or WARN `error_code`. The barrier covers previously enqueued input, not all tracing calls or table materialization. |
-| `Progress::emit_diagnostic` | `capture.progress`: INFO `enqueued`, `dropped`, `wal_ordinal`, `table_ordinal`, `unmaterialized_bytes`, `retired_segment`, `maintenance_errors`, `wal_failed`. `control.progress().emit_diagnostic()` reports an owned sample, not an atomic cut. Sampling alone is silent. |
+| `Progress::emit_diagnostic` | `capture.progress`: INFO `enqueued`, `dropped`, `wal_ordinal`, `table_ordinal`, `unmaterialized_bytes`, `retired_segment`, `maintenance_errors`, `wal_failed`, plus `dropped_queue_full`, `dropped_contended`, `dropped_payload`, `dropped_unavailable`, `dropped_clock`. `control.progress().emit_diagnostic()` reports an owned sample, not an atomic cut. Sampling alone is silent. |
 | `Control::shutdown` | `capture.shutdown`: INFO the same counters after both joins, or WARN `error_code`. Implicit `Drop` emits nothing. |
 | `Reader::open` / `open_with_options` | `reader.open`: DEBUG `mode` (`once`/`follow`), `start_kind` (`beginning`/`after`/`since`), `cut_ordinal` (validated opening cut), or WARN `error_code`. Retryable `SourceBusy` is silent. |
 | `Reader::poll` / `needs_poll` | `reader.failed`: WARN `operation` (`poll`/`probe`) and `error_code` only when the handle first latches a failure. No repeated warnings, non-latching runtime-refusal events, rows, page progress, idle or gate retry events. |
 
 Error codes are fixed labels (the [reader's safe classifications](../reader/README.md#what-authorizes-a-read), or capture's `invalid`, `busy`, `io`, `history`, `archive`, `stopped` and MemWAL's fixed codes). The events don't include arguments, errors formatted as text, paths, source IDs, tokens, input timestamps or ambient span fields. A formatter that consults the **current** span can still disclose its fields; choose an event-only sink that doesn't do this. New events do not track worker activity: inspect an explicit sample for maintenance health. The existing maintenance warnings on `tracing_lance` are not part of this stream.
+
+The 13 snapshot fields are primitive values; the [drop counters](README.md#why-rows-were-dropped) add context to `dropped` without emitting individual rejection events.
 
 ## Choose a route per layer
 
