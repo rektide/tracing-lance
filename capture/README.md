@@ -7,7 +7,7 @@ status: local-process-kill-qualified
 generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
 updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-30 }
 sources:
-  - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Qualify bounded rendering and strict mode, then add append-only span updates }
+  - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Qualify bounded rendering and strict mode, append-only span updates, and routing across target roots }
   - { resource: 'opencode://ses_dd647fef5ffexb00VO73LhgdaF', title: Connect the capture contract to a matched fmt and archive comparison }
   - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Link capture controls to the operation-event schema and routing guide }
   - { resource: 'opencode://ses_ddef207cfffe8OAl0jZktELvGq', title: Continuing the storage port to implement tracing capture, materialization, independent cleanup and recovery qualification }
@@ -26,7 +26,7 @@ Create a new root with `tracing_lance::initialize(path, generation)` once. Keep 
 
 For a side-by-side example of what `fmt` displayed and Lance stored before the message default changed, see the [historical Rust tracing API comparison](../design/tracing/api-peers0.gpt62a.md#same-application-calls-two-outputs).
 
-`Config::for_target_root("my_app")` selects `my_app` and its `my_app::…` targets. The selection is local to this layer; other layers retain their own filtering. Use an application namespace, not a backend crate: the worker's `tracing_lance` diagnostics and storage instrumentation must never feed the capture path. Selected rows and table contents are private to the operator.
+`Config::for_target_root("my_app")` selects `my_app` and its `my_app::…` targets, not `my_app_aux`. To capture several application namespaces in one history, use `Config::for_target_roots(["front", "worker"])`. The list must be nonempty; `start` rejects any invalid or reserved backend root. Repeating a root doesn't repeat rows. One layer preserves links across roots and can be narrowed with [its own filter](routing.md#choose-a-route-per-layer); other layers keep their own filtering. Worker diagnostics and storage instrumentation must never feed the capture path. Selected rows and table contents are private to the operator.
 
 | Callback | Stored meaning |
 | --- | --- |

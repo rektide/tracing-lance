@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = PathBuf::from(std::env::args_os().nth(1).ok_or("supply a new absolute root under an owned directory")?);
     let id = Uuid::new_v4();
     initialize(&path, id)?;
-    let mut cfg = Config::for_target_root("demo");
+    let mut cfg = Config::for_target_roots(["demo", "jobs"]);
     cfg.wal_flush_interval = Duration::from_millis(25);
     cfg.table_write_interval = Duration::from_secs(1);
     cfg.cleanup_interval = Duration::from_millis(100);
@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
         let span = tracing::info_span!(target:"demo","job", job=7_u64, status=tracing::field::Empty);
         let _entered = span.enter();
-        tracing::info!(target:"demo", message="finished", ok=true);
+        tracing::info!(target:"jobs::dispatch", message="finished", ok=true);
         span.record("status", "done");
     });
     let deadline = Instant::now() + Duration::from_secs(45);

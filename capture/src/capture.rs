@@ -1,4 +1,7 @@
-use crate::{MessageMode, Uuid, now_us, worker::Sink};
+use crate::{
+    MessageMode, Uuid, now_us,
+    worker::{MAX_TARGET_ROOT_BYTES, Sink},
+};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
@@ -160,7 +163,8 @@ fn render_message(value: &dyn fmt::Debug) -> Option<String> {
 }
 
 pub struct CaptureLayer {
-    pub(crate) target: String,
+    // Validated, sorted, and deduplicated by start.
+    pub(crate) target_roots: Vec<String>,
     pub(crate) message_mode: MessageMode,
     pub(crate) sink: Arc<Sink>,
     pub(crate) run: Uuid,
@@ -172,7 +176,15 @@ struct SpanKey {
 }
 impl CaptureLayer {
     fn wanted(&self, m: &Metadata<'_>) -> bool {
-        m.target() == self.target || m.target().strip_prefix(self.target.as_str()).is_some_and(|s| s.starts_with("::"))
+        let target = m.target();
+        if let [root] = self.target_roots.as_slice() {
+            return target == root || target.strip_prefix(root).is_some_and(|s| s.starts_with("::"));
+        }
+        // Look for a delimiter only as far as a valid root could reach. The
+        // ASCII delimiter starts at a UTF-8 boundary, even for a foreign target.
+        let prefix = &target.as_bytes()[..target.len().min(MAX_TARGET_ROOT_BYTES + 2)];
+        let end = prefix.windows(2).position(|pair| pair == b"::").unwrap_or(target.len());
+        end <= MAX_TARGET_ROOT_BYTES && self.target_roots.binary_search_by(|root| root.as_str().cmp(&target[..end])).is_ok()
     }
     fn emit(&self, m: &Metadata<'_>, kind: &str, span: Option<u64>, parent: Option<u64>, record: impl Fn(&mut dyn Visit)) {
         if m.fields().len() > 16 || m.name().len() > 512 || m.target().len() > 256 {

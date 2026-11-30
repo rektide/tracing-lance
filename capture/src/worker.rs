@@ -28,7 +28,8 @@ pub enum MessageMode {
 
 #[derive(Clone)]
 pub struct Config {
-    pub target: String,
+    /// Explicit application target roots, validated at [`start`].
+    pub target_roots: Vec<String>,
     /// Defaults to [`MessageMode::Render`].
     pub message_mode: MessageMode,
     pub queue_capacity: usize,
@@ -46,8 +47,15 @@ impl Config {
     /// Use the default settings and select `root` and its `root::…` targets.
     /// [`start`] validates the application target root and settings.
     pub fn for_target_root(root: impl Into<String>) -> Self {
+        Self::for_target_roots([root])
+    }
+
+    /// Use the default settings and select any of the given roots and their
+    /// `root::…` targets. Duplicate roots select a row only once. [`start`]
+    /// rejects an empty set or any invalid or reserved root.
+    pub fn for_target_roots(roots: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
-            target: root.into(),
+            target_roots: roots.into_iter().map(Into::into).collect(),
             message_mode: MessageMode::default(),
             queue_capacity: 256,
             batch_rows: MAX_SEGMENT_ROWS,
@@ -59,13 +67,8 @@ impl Config {
         }
     }
     fn check(&self) -> Result<()> {
-        let t = &self.target;
-        if t.is_empty()
-            || t.len() > 128
-            || !t.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-            || ["tracing_lance", "lance", "datafusion", "object_store", "tokio", "arrow"]
-                .iter()
-                .any(|p| t == p || t.strip_prefix(p).is_some_and(|s| s.starts_with('_')))
+        if self.target_roots.is_empty()
+            || !self.target_roots.iter().all(|root| valid_target_root(root))
             || !(1..=MAX_SEGMENT_ROWS).contains(&self.batch_rows)
             || !(1..=4096).contains(&self.queue_capacity)
             || self.table_write_bytes == Some(0)
@@ -77,6 +80,17 @@ impl Config {
         }
         Ok(())
     }
+}
+
+pub(crate) const MAX_TARGET_ROOT_BYTES: usize = 128;
+
+fn valid_target_root(root: &str) -> bool {
+    !root.is_empty()
+        && root.len() <= MAX_TARGET_ROOT_BYTES
+        && root.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        && !["tracing_lance", "lance", "datafusion", "object_store", "tokio", "arrow"]
+            .iter()
+            .any(|p| root == *p || root.strip_prefix(p).is_some_and(|s| s.starts_with('_')))
 }
 #[derive(Default)]
 struct Stats {
@@ -386,7 +400,7 @@ pub fn start(path: &Path, id: Uuid, cfg: Config) -> Result<(CaptureLayer, Contro
     result
 }
 
-fn start_inner(path: &Path, id: Uuid, cfg: Config) -> Result<(CaptureLayer, Control)> {
+fn start_inner(path: &Path, id: Uuid, mut cfg: Config) -> Result<(CaptureLayer, Control)> {
     cfg.check()?;
     if tokio::runtime::Handle::try_current().is_ok() {
         return Err(Error::Invalid);
@@ -418,8 +432,11 @@ fn start_inner(path: &Path, id: Uuid, cfg: Config) -> Result<(CaptureLayer, Cont
         tx: Mutex::new(Some(tx)),
         stats: stats.clone(),
     });
+    let mut target_roots = std::mem::take(&mut cfg.target_roots);
+    target_roots.sort_unstable();
+    target_roots.dedup();
     let layer = CaptureLayer {
-        target: cfg.target.clone(),
+        target_roots,
         message_mode: cfg.message_mode,
         sink: sink.clone(),
         run: Uuid::new_v4(),
@@ -453,6 +470,38 @@ fn start_inner(path: &Path, id: Uuid, cfg: Config) -> Result<(CaptureLayer, Cont
             stop: Some(stop),
         },
     ))
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn every_target_root_is_validated() {
+        for bad in [
+            "",
+            "front::requests",
+            "frönt",
+            "front-end",
+            "tracing_lance",
+            "tracing_lance_reader",
+            "lance",
+            "lance_core",
+            "arrow",
+            "arrow_array",
+            "datafusion",
+            "datafusion_common",
+            "object_store",
+            "object_store_more",
+            "tokio",
+            "tokio_util",
+        ] {
+            assert_eq!(Config::for_target_roots(["front", bad, "worker"]).check(), Err(Error::Invalid), "{bad:?}");
+        }
+        assert_eq!(Config::for_target_roots(Vec::<String>::new()).check(), Err(Error::Invalid));
+        assert_eq!(Config::for_target_roots(["x".repeat(129)]).check(), Err(Error::Invalid));
+        assert_eq!(Config::for_target_roots(["lanceboard".into(), "x".repeat(128)]).check(), Ok(()));
+    }
 }
 
 #[cfg(test)]
