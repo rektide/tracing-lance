@@ -41,6 +41,8 @@ The [timer-only comparison](../design/reader/probe-trial0.gpt62a.md) measured se
 
 ## What tracing-lance might want
 
+**Configure field mappings at startup.** The [runtime mapper design and experiment](../design/tracing/runtime-mappers0.gpt62a.md) use the same Rust constructors to generate a new table schema or select compatible encoders for an existing table. On native MemWAL one binary wrote `UInt64` to one table and checked `Int64` to another. The feature-width trials below establish read compatibility, independently of how applications select their mappers.
+
 **Optional trace field types:** in the [six-build `List<Struct>` experiment](field-features/README.md), readers of base data and retained WAL kept every row and selected supported field occurrences by child name, even when the writer omitted numeric children that the reader understood. Direct native WAL writes to an existing table rejected a mismatched struct schema in either direction. The [tagged JSONB experiment](jsonb-field-features/README.md) passed all 64 writer/reader numeric policies on a base dataset; its physical field type stayed fixed across appends. These are field-layout experiments, not shipped Cargo features.
 
 1. **Start with a real tracing workload on the native path.** Put typed open/event/close rows through a Lance writer. Have a separate process show the last event before a table flush and a query reconstruct the span from `(capture_id, span_id)` and the event's `parent_id`. Include two equal events and a missing close. That small vertical test exercises what tracing-lance contributes: trace semantics, useful fields and links between observations. The [existing reader](../reader/README.md#what-authorizes-a-read) supplies an ordered replay reference.
