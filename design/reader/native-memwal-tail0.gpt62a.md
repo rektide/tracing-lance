@@ -3,7 +3,7 @@ type: ImplementationRFC
 title: Tail work directly from Lance MemWAL
 description: Native read paths for an independent follower that sees sealed work before archival and resumes it across the transition into the Lance table.
 resource: /design/reader/native-memwal-tail0.gpt62a.md
-status: proposed-native-integration
+status: research-input
 generated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-29 }
 sources:
   - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: Correct the product direction and exercise a separate follower before archival }
@@ -15,6 +15,8 @@ sources:
 ---
 
 # Tail work directly from Lance MemWAL
+
+**Start the architecture assessment with the [upstream-first handoff and copyable prompt](upstream-first-handoff0.gpt62a.md#copyable-starter-prompt).** The delivery sketch below records a prior proposal. Whether a consumer needs a scanner, a WAL tailer, an explicitly stored occurrence address, or a combination is the question under investigation.
 
 **Goal:** start a read-only follower, publish a trace event, and see it in that follower while `events.lance` is still empty. A follower that goes away and resumes later must see the same ordered suffix, even if those events have since moved to the table. The storage system is Lance. SQLite is excluded from the product; its only use in this repository is in preserved experiments.
 
