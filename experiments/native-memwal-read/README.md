@@ -8,6 +8,8 @@ generated:
   at: 2026-11-30
   by: model:openai/gpt-6.1-terra
 sources:
+  - resource: "opencode://ses_ddb609eb7ffexO5HCXcqryPASk"
+    title: Execute the base-only version and stable row ID control
   - resource: "opencode://ses_dd5f4410effem93Y64Qeq0gmRU"
     title: Implementation and execution of this probe
   - resource: "https://docs.rs/lance/14.0.3/lance/dataset/mem_wal/"
@@ -73,3 +75,9 @@ external process raw WAL positions 1..3: [(1, "identical"), (2, "identical")]
 ```
 
 The WAL position range is a run-specific observation, not a promised layout.
+
+## Archive-only control
+
+The [base version example](examples/base_versions.rs) creates an ordinary dataset with stable row IDs enabled and a single user column, `message`. It appends two identical messages in version 2, drops the writer, opens a new dataset handle, pins version 2, and asks for rows created in `(1,2]`. Both messages came back; their native `_rowid` values were 1 and 2 in this run. The schema supplied no occurrence key. The same version applied to both rows: it suffices to mark a whole commit as processed, but by itself it doesn't say which of the two a consumer last handled. This control uses an explicit base append; it does not demonstrate WAL-to-base identity transfer.
+
+Reproduce with `--example base_versions` appended to the Cargo command above. The recorded run linked the example against the existing pinned Lance 14.0.3 dev artifacts with Rust 1.99.0 and lld, using a disk-backed temporary root.
