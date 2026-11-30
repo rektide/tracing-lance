@@ -29,6 +29,8 @@ Start at `fe9ac627`, the [multi-producer design](native-capture0.gpt62a.md) with
 
 ## Delivery order
 
+**Post-build review delivered:** [Where Kubeless would earn a place in tracing-lance](kubeless-rearchitecture0.gpt62a.md), `fb2921a1`. Astra xhigh compared the qualified build with Kubeless `75e4dee2`. Keep producer publication, archive verification and reader rotation native. The first experiment is to let the archive owner say `Again` or `RecheckAt`: its current counters can be zero both on a quiet table and with a published row still waiting for its turn. Compare CPU and time to verified coverage against tuned fixed polling. A Kubeless driver is worth testing if a concrete host can remove its own timer and detach code while preserving the native owner's receipts and lock lifetime.
+
 1. Astra high designs the complete observation model and native producer storage; Sol high independently assesses the OpenTelemetry conventions for useful names and relationships.
 2. Sol xhigh builds the producer. Its first test uses real `tracing` callsites in two OS processes targeting the same dataset. The second joins while the first is still live. A reader-side test witness may inspect native WAL at this point.
 3. Astra reviews the landed observation model. G and a separate Sol high review the same core revision independently. Resolve defects against concrete fixtures and record the revised build before proceeding to the replacement tail.
