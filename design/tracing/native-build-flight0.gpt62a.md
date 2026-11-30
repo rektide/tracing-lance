@@ -14,6 +14,8 @@ sources:
   - { resource: 'opencode://ses_dd408374bffeEifn5vJk4RdVcR', title: Implement joined producer corrections and exercise real process cuts and scaling checks }
   - { resource: 'opencode://ses_dd2793070ffeFgALtKaqxQO7X7', title: Astra high designs the replacement tail against the qualified native interfaces }
   - { resource: 'opencode://ses_dd2717fa4ffee7qvtvfqSgbqC2', title: Sol xhigh builds the replacement reader and CLI and exercises offline resume into live follow }
+  - { resource: 'opencode://ses_dd25ad09affe1D832xDoz8Xe7c', title: Independent G review of reader acceptance, scheduling and CLI behavior }
+  - { resource: 'opencode://ses_dd25ad092ffeOBvVGcKF50JlsI', title: Independent Sol high review of reader cut, archive handoff and live recovery }
   - { resource: /design/tracing/native-capture0.gpt62a.md, title: Operator-selected multi-producer and archive catch-up contract }
 ---
 
@@ -85,3 +87,5 @@ This is a correction commission, not a qualified revision. Sol xhigh owns the in
 ## Reader build in progress
 
 Sol xhigh is implementing [Astra's tail contract](../reader/native-tail-build0.gpt62a.md) at `51efe849`. Keep one ordering promise per producer. In **Follow**, once B has replayed its own opening prefix, B's next live row may be offered immediately on its turn, even if A still has thousands of archived entries to replay. Discover C during that replay too. A global catch-up barrier would delay these rows without improving any bookmark guarantee. In **Once**, freeze membership and each selected run's inclusive end; subsequent archive versions can help locate those rows but cannot enlarge the result. The build owes witnesses for both behaviors, including fair service during a long cold replay and exact resumption after a partial batch. Join independent G and Sol high reviews on the built revision before marking the overall flight qualified.
+
+**Review cut `da9a91b1`.** The [implementation checks](../reader/native-tail-check0.gpt62s.md) at `86e6a43d` record exact restart with A's bookmarked WAL retired, B:7 inside a still-unarchived batch and C entirely archived. Reopen offered A:42–45, B:8–12, C:1–3, then followed B through 14. No later write, flush or archive step was needed to deliver B:14. The build also exercised both sides of the actual local `open`/unlink race and a partially written stdout frame. The [reader guide](../../reader/README.md) includes the runnable command and the consumer's acceptance step. G and Sol high are reviewing the same product cut independently.
