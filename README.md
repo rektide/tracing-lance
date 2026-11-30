@@ -78,7 +78,7 @@ To observe capture or reader operations in a separate sink, opt into [caller-sid
 
 Use the read-only `tracing-lance-reader` library or the [`tracing-lance tail` command](reader/README.md#command). They follow sealed rows directly from MemWAL before archival and replay retired rows from Lance by generation and ordinal. Use `--since` for a captured-time starting point, `--after` for exact restart, and `--once` for a fixed opening cut. Follow polls today.
 
-The [multi-producer implementation design](design/tracing/native-capture0.gpt62a.md) targets one native Lance dataset with a shard per producer, an independent retained-WAL tail, and queryable trace history. Its bookmark contract differs from the current single-owner reader above. The [upstream research](design/reader/upstream-first-handoff0.gpt62a.md) explains why. **SQLite is excluded from the product.** Its presence in the [consumer experiments](experiments/README.md) is confined to test fixtures.
+The [multi-producer implementation design](design/tracing/native-capture0.gpt62a.md) targets one native Lance dataset with a shard per producer. Its proposed [tail bookmark](design/tracing/native-capture0.gpt62a.md#archive-catch-up-and-live-handoff) tracks one sequence per producer across the archive and live WAL. The current single-owner reader above uses a global ordinal. **SQLite is excluded from the product.** Its presence in the [consumer experiments](experiments/README.md) is confined to test fixtures.
 
 ## Measure local capture and replay
 
