@@ -22,7 +22,7 @@ sources:
 
 # tracing-lance
 
-[`tracing-lance`](capture/README.md) is a `tracing_subscriber::Layer` for Rust applications. It queues selected events and span opens/closes for a local WAL writer. A separate worker periodically copies sealed batches to **`events.lance`**, an ordinary queryable Lance table. Cleanup runs on its own cadence and removes old WAL only after verifying the corresponding table rows. No global subscriber is installed.
+[`tracing-lance`](capture/README.md) is a `tracing_subscriber::Layer` for Rust applications. It queues selected events and span opens, updates, and closes for a local WAL writer. A separate worker periodically copies sealed batches to **`events.lance`**, an ordinary queryable Lance table. Cleanup runs on its own cadence and removes old WAL only after verifying the corresponding table rows. No global subscriber is installed.
 
 ## Quickstart
 

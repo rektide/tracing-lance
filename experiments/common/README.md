@@ -2,6 +2,8 @@
 
 For [acceptance](../timeline-acceptance/README.md), [pressure](../timeline-pressure/README.md), and [latency](../timeline-latency/README.md). The shared [SQLite sink](sink.py) inserts the exact frame, applies its timeline effect and stores the supplied exclusive token in one transaction. It ACKs only after commit returns. This is experiment instrumentation, not a supported consumer.
 
+The sink preserves `span_update` frames in its effects log but projects only span opens/closes and events; it does not fold span fields. The recorded fixtures did not emit updates and retain their original ordinals.
+
 From the repository root on Linux:
 
 ```sh

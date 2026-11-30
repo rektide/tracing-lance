@@ -21,7 +21,7 @@ sources:
 
 # How Rust tracing sinks are configured, observed and read back
 
-This study records the API and capture output before the follow-up changes. The original fixture and observations below are unchanged. For current naming and readback, see the [quickstart](../../README.md#quickstart); capture now renders event messages by default, with [strict mode](../../capture/README.md#messages-and-typed-fields) retaining the previous omission behavior.
+This study records the API and capture output before the follow-up changes. The original fixture and observations below are unchanged. For current naming and readback, see the [quickstart](../../README.md#quickstart). Capture now [emits span updates](../../capture/README.md#what-gets-captured) and renders event messages by default, with [strict mode](../../capture/README.md#messages-and-typed-fields) retaining the previous omission behavior.
 
 **Keep the layer/control pair. The first thing to improve is what a caller can predict from a call site.** `Config::new("shop")` looks like naming a service; it actually determines which input can ever reach the archive. A familiar `info!` call can display a message on stderr and store only an omission marker in Lance. And `flush()` can succeed before that event is in `events.lance`. Each behavior is defensible; none is obvious from the spelling.
 

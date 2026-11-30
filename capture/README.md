@@ -7,7 +7,7 @@ status: local-process-kill-qualified
 generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
 updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-30 }
 sources:
-  - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Clarify blocking setup and readback, and qualify bounded message rendering and the strict mode }
+  - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Qualify bounded rendering and strict mode, then add append-only span updates }
   - { resource: 'opencode://ses_dd647fef5ffexb00VO73LhgdaF', title: Connect the capture contract to a matched fmt and archive comparison }
   - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Link capture controls to the operation-event schema and routing guide }
   - { resource: 'opencode://ses_ddef207cfffe8OAl0jZktELvGq', title: Continuing the storage port to implement tracing capture, materialization, independent cleanup and recovery qualification }
@@ -32,7 +32,10 @@ For a side-by-side example of what `fmt` displayed and Lance stored before the m
 | --- | --- |
 | `on_event` | `event` row, event metadata and supplied fields. `parent_id` identifies its immediate captured parent span, if any. |
 | `on_new_span` | `span_open` with initial attributes. `capture_id` (fresh UUID per start) and monotonic `span_id` identify this span; no pointer or registry slot persists. |
-| `on_close` | `span_close` when the subscriber closes the span, not each time a guard exits it. No fabricated close on death. Field updates, enter/exit timing, follows-from edges and distributed trace IDs aren't captured. Dropped rows can leave unmatched spans. |
+| `on_record` | `span_update` with only the fields supplied to a recording call, using that span's `capture_id`, `span_id`, and captured `parent_id`. Repeating a value produces another row; empty updates on valid callsites produce none. |
+| `on_close` | `span_close` when the subscriber closes the span, not each time a guard exits it. No fabricated close on death. Enter/exit timing, follows-from edges and distributed trace IDs aren't captured. |
+
+Declare late fields up front, for example `info_span!("job", status = tracing::field::Empty)` followed by `span.record("status", "done")`. Updates obey the usual field bounds and never rewrite the open row or render opaque span fields. A consumer can fold updates by `(capture_id, span_id)` in ordinal order. An open, update or close can be lost independently: a missing open does not invalidate a sealed update, and missing updates do not prove the span never changed.
 
 The table has `generation`, `segment`, `ordinal`, `captured_us`, `capture_id`, `kind`, `level`, `target`, `name`, nullable `span_id`/`parent_id` and `fields_json`. Ordinals are one-based queue delivery order, not wall-clock order. Fields are an ordered JSON list of `[name,value]` pairs. Strings, integers, booleans and finite floats have native JSON values; bytes, 128-bit integers and non-finite floats use tagged values.
 

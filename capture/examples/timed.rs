@@ -20,9 +20,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     cfg.wal_retention = Duration::from_secs(2);
     let (layer, control) = start(&path, id, cfg)?;
     tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
-        let span = tracing::info_span!(target:"demo","job", job=7_u64);
+        let span = tracing::info_span!(target:"demo","job", job=7_u64, status=tracing::field::Empty);
         let _entered = span.enter();
         tracing::info!(target:"demo", message="finished", ok=true);
+        span.record("status", "done");
     });
     let deadline = Instant::now() + Duration::from_secs(45);
     let wait = |predicate: &dyn Fn() -> bool| -> Result<(), Error> {
@@ -34,10 +35,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Ok(())
     };
-    wait(&|| control.progress().wal_ordinal == 3)?;
+    wait(&|| control.progress().wal_ordinal == 4)?;
     let hot = read_hot(&path, id, 0)?.ok_or("missing WAL entry")?;
     println!("generation={id} first_ordinal={} hot_rows={}", hot.first_ordinal, hot.rows.len());
-    wait(&|| control.progress().table_ordinal == 3)?;
+    wait(&|| control.progress().table_ordinal == 4)?;
     let rt = tokio::runtime::Runtime::new()?;
     let count = rt.block_on(async {
         let ds = lance::Dataset::open(path.join("events.lance").to_str().unwrap()).await?;

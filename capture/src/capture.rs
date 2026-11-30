@@ -11,7 +11,7 @@ use std::{
 use tracing::{
     Event, Metadata, Subscriber,
     field::{Field, Visit},
-    span::{Attributes, Id},
+    span::{Attributes, Id, Record},
 };
 use tracing_lance_history::{TraceRow, encode_row};
 use tracing_subscriber::{
@@ -188,6 +188,9 @@ impl CaptureLayer {
             self.sink.reject();
             return;
         }
+        if kind == "span_update" && f.pairs.is_empty() {
+            return;
+        }
         let Ok(ts) = now_us() else {
             self.sink.reject();
             return;
@@ -232,7 +235,7 @@ impl CaptureLayer {
             Err(_) => self.sink.reject(),
         }
     }
-    fn key<'a, S: LookupSpan<'a>>(&self, s: Option<SpanRef<'a, S>>) -> Option<u64> {
+    fn key<'a, S: LookupSpan<'a>>(&self, s: Option<&SpanRef<'a, S>>) -> Option<u64> {
         s.and_then(|s| s.extensions().get::<SpanKey>().filter(|k| k.run == self.run).map(|k| k.key))
     }
 }
@@ -241,7 +244,7 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for CaptureLayer {
         // Macro dispatch may already suppress reentry, but an explicit Dispatch
         // can deliver an event here from inside an application's formatter.
         if !RENDERING_MESSAGE.get() && self.wanted(e.metadata()) {
-            self.emit(e.metadata(), "event", None, self.key(ctx.event_span(e)), |v| e.record(v));
+            self.emit(e.metadata(), "event", None, self.key(ctx.event_span(e).as_ref()), |v| e.record(v));
         }
     }
     fn on_new_span(&self, a: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
@@ -251,16 +254,26 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for CaptureLayer {
         let Some(span) = ctx.span(id) else {
             return;
         };
-        let parent = self.key(span.parent());
+        let parent = self.key(span.parent().as_ref());
         let key = self.next.fetch_add(1, Ordering::Relaxed);
         span.extensions_mut().replace(SpanKey { run: self.run, key });
         self.emit(a.metadata(), "span_open", Some(key), parent, |v| a.record(v));
+    }
+    fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+        if let Some(span) = ctx.span(id)
+            && self.wanted(span.metadata())
+            && let Some(key) = self.key(Some(&span))
+        {
+            self.emit(span.metadata(), "span_update", Some(key), self.key(span.parent().as_ref()), |v| {
+                values.record(v)
+            });
+        }
     }
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
         if let Some(s) = ctx.span(&id)
             && self.wanted(s.metadata())
         {
-            self.emit(s.metadata(), "span_close", self.key(ctx.span(&id)), self.key(s.parent()), |_| {});
+            self.emit(s.metadata(), "span_close", self.key(Some(&s)), self.key(s.parent().as_ref()), |_| {});
         }
     }
 }

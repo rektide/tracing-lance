@@ -13,6 +13,7 @@ use tracing_lance_reader::{Mode, ReadError, Reader, ReaderOptions, Record, Start
 use tracing_subscriber::prelude::*;
 
 mod messages;
+mod span_updates;
 
 const TEN: Duration = Duration::from_millis(10);
 const HOUR: Duration = Duration::from_secs(3600);

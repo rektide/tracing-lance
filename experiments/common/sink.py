@@ -67,6 +67,10 @@ def main():
                 ).rowcount
                 == 1
             )
+        elif r["kind"] == "span_update":
+            # The effect log above keeps the delta verbatim. This synthetic
+            # projection tracks endpoints only; it does not fold span fields.
+            assert s is not None
         elif r["kind"] == "event":
             assert s is None
             parent = r["parent_id"]

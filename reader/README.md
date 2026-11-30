@@ -5,8 +5,9 @@ description: Read-only library and JSONL command for exact resume and captured-t
 resource: /reader/README.md
 status: locally-verified
 generated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-28 }
-updated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-29 }
+updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-30 }
 sources:
+  - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Document append-only span updates and compatibility with pre-update histories }
   - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Document optional reader diagnostics, once-only failures, and subscriber callback timing }
   - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: 'Link the crash, pressure and latency witnesses for a local timeline sink' }
   - { resource: 'opencode://ses_dde5b54a0ffefdBmEOPyMVesmK', title: Implement the split, qualify live and resumed reads, and verify old capture roots in place }
@@ -24,6 +25,8 @@ sources:
 # Read a trace history
 
 `tracing-lance-reader` follows a local [capture](../capture/README.md) without starting a writer, flushing a queue, claiming a MemWAL epoch, or finishing recovery. It reads **sealed** rows and emits them in global ordinal order. Run under the same effective user as the producer; independently configure the producer's **canonical absolute root** and non-nil generation UUID. Do not move, alias, externally edit, or restore the root; use private local Linux storage under controlled ancestors. A stopped producer remains readable, but it cannot seal any records still in its queue.
+
+`kind` is an extensible string, not a closed enum. New captures can include `span_update` deltas alongside `span_open`, `span_close`, and `event`. The reader and CLI pass row kinds through without folding them. Old histories need no migration and don't gain updates retroactively. A sink that doesn't interpret a kind can preserve it verbatim and advance its checkpoint only after accepting it.
 
 For the next read path, see the [native MemWAL tail roadmap](../design/reader/native-memwal-tail0.gpt62a.md). Its first question is which newly written rows another process can read through Lance's tailer and integrated scanner before they reach the base table.
 
