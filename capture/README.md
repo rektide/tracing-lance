@@ -7,6 +7,7 @@ status: local-process-kill-qualified
 generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
 updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-30 }
 sources:
+  - { resource: 'opencode://ses_dd4a15b53ffemKY40kEVLtp9rl', title: Implement the per-capture formatter for opaque event and span fields and qualify its replay and admission semantics }
   - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Qualify bounded rendering and strict mode, span updates, multiple target roots, and classified admission drops }
   - { resource: 'opencode://ses_dd647fef5ffexb00VO73LhgdaF', title: Connect the capture contract to a matched fmt and archive comparison }
   - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Link capture controls to the operation-event schema and routing guide }
@@ -24,7 +25,7 @@ Create a new root with `tracing_lance::initialize(path, generation)` once. Keep 
 
 ### What gets captured
 
-For a side-by-side example of what `fmt` displayed and Lance stored before the message default changed, see the [historical Rust tracing API comparison](../design/tracing/api-peers0.gpt62a.md#same-application-calls-two-outputs).
+For a side-by-side example of what `fmt` displayed and Lance stored before opaque fields could be rendered, see the [historical Rust tracing API comparison](../design/tracing/api-peers0.gpt62a.md#same-application-calls-two-outputs).
 
 `Config::for_target_root("my_app")` selects `my_app` and its `my_app::…` targets, not `my_app_aux`. To capture several application namespaces in one history, use `Config::for_target_roots(["front", "worker"])`. The list must be nonempty; `start` rejects any invalid or reserved backend root. Repeating a root doesn't repeat rows. One layer preserves links across roots and can be narrowed with [its own filter](routing.md#choose-a-route-per-layer); other layers keep their own filtering. Worker diagnostics and storage instrumentation must never feed the capture path. Selected rows and table contents are private to the operator.
 
@@ -35,19 +36,37 @@ For a side-by-side example of what `fmt` displayed and Lance stored before the m
 | `on_record` | `span_update` with only the fields supplied to a recording call, using that span's `capture_id`, `span_id`, and captured `parent_id`. Repeating a value produces another row; empty updates on valid callsites produce none. |
 | `on_close` | `span_close` when the subscriber closes the span, not each time a guard exits it. No fabricated close on death. Enter/exit timing, follows-from edges and distributed trace IDs aren't captured. |
 
-Declare late fields up front, for example `info_span!("job", status = tracing::field::Empty)` followed by `span.record("status", "done")`. Updates obey the usual field bounds and never rewrite the open row or render opaque span fields. A consumer can fold updates by `(capture_id, span_id)` in ordinal order. An open, update or close can be lost independently: a missing open does not invalidate a sealed update, and missing updates do not prove the span never changed.
+Declare late fields up front, for example `info_span!("job", status = tracing::field::Empty)` followed by `span.record("status", "done")`. Updates obey the usual field bounds and formatting policy; they never rewrite the open row. A consumer can fold updates by `(capture_id, span_id)` in ordinal order. An open, update or close can be lost independently: a missing open does not invalidate a sealed update, and missing updates do not prove the span never changed.
 
 The table has `generation`, `segment`, `ordinal`, `captured_us`, `capture_id`, `kind`, `level`, `target`, `name`, nullable `span_id`/`parent_id` and `fields_json`. Ordinals are one-based queue delivery order, not wall-clock order. Fields are an ordered JSON list of `[name,value]` pairs. Strings, integers, booleans and finite floats have native JSON values; bytes, 128-bit integers and non-finite floats use tagged values.
 
-### Messages and typed fields
+<a id="messages-and-typed-fields"></a>
 
-By default (`MessageMode::Render`), capture renders the event field named `message` when `tracing` delivers it through the opaque `Debug` visitor. This is how `info!(job, "finished job {job}")` stores both `[["message","finished job 7"],["job",7]]` and `info!("finished job {job}")` stores only the message. Capture doesn't extract keys from text. Other opaque fields (`?value`, `%value`, errors, and opaque span attributes) still store `{"omitted":"debug"}` without executing the formatter. `tracing` doesn't distinguish ordinary format arguments from other opaque values in this visitor, so `message = ?value` or `message = %value` also renders on events.
+### Opaque and typed fields
 
-Set `config.message_mode = tracing_lance::MessageMode::Strict` before `start` to keep application formatters off this layer's capture path. Opaque messages then use the same omission marker. An explicitly typed field, such as `message = text.as_str()` or `job = 7_u64`, is unchanged in either mode. This setting doesn't affect other subscribers or already captured rows.
+By default (`MessageMode::Render`), capture renders opaque fields as text on events, span opens, and span updates. `tracing` supplies the representation: `%value` and native `Error` values use `Display`, `?value` uses `Debug`, and format arguments render as message text. For example, `error!(attempt = 3_u64, error = %err, details = ?value, "upload failed")` stores an independent numeric `attempt`, two rendered fields, and the message. Capture doesn't extract keys from rendered text. Typed values, including `message = text.as_str()`, bypass formatting and retain their usual representation.
 
-Rendering runs synchronously on the emitting thread, without holding a capture lock. Capture ignores nested events delivered to it on that thread during formatting; this doesn't suppress other layers or events on other threads. A `fmt::Error` or output over the string cap drops the whole row, not a truncated message. Formatter panics aren't caught. The output bound doesn't bound application formatter time or allocations; use strict mode if that matters.
+Install a per-capture override on `Config` before passing it to `start`. The named default formatter lets the override keep standard behavior for other fields:
 
-Admission caps are 16 declared fields, 128 bytes per field name, 1,024 UTF-8 bytes per string (including a rendered message), 256 per byte value, 512 for the callsite name, 256 for the target, and 64 KiB per encoded row. A rejected selected row, full queue, contended submission or stopped receiver increments `dropped`; nonselected targets and suppressed nested events aren't counted. Capture checks the other fields and known rejection conditions before rendering, but capacity isn't reserved: formatting can finish and still lose the submission race or exceed the encoded row cap. `enqueued` means a row entered the in-memory queue. Callbacks don't wait for queue capacity, write files, or receive a success reply. Process death can lose queued/unflushed rows.
+```rust
+use tracing_lance::{Config, default_opaque_field_formatter};
+
+let config = Config::for_target_root("my_app").with_opaque_field_formatter(|field, value, out| {
+    if field.name() == "details" {
+        out.write_str("[withheld]")
+    } else {
+        default_opaque_field_formatter(field, value, out)
+    }
+});
+```
+
+This replaces an opaque `details` value without calling its formatter. The hook sees a `tracing::field::Field` and a borrowed opaque `Debug` representation, not the original typed object, the rest of the row, or a reliable `%`/`?` discriminator. This is not structured redaction: a typed `details` string bypasses it, and the same data can still appear in a message, other field, or another layer's output. Set `config.message_mode = tracing_lance::MessageMode::Strict` to bypass both the hook and application formatters in capture, even if the hook was installed last. Strict stores `{"omitted":"debug"}` for all opaque fields.
+
+Formatting runs on the emitting thread without holding the submission or registry extension lock. On that thread capture skips nested events, opens and updates during formatting. A skipped open cannot produce a later update or close; a close for an already tracked span can still be captured. This guard does not suppress other layers or other threads. Formatter panics aren't caught. The output cap does not bound formatter CPU time, allocations or side effects.
+
+The writer accepts up to and including 1,024 UTF-8 bytes per opaque field. If a write exceeds the cap, even when the formatter ignores the write error, capture discards all text for that field and stores `{"omitted":"too_long"}`. A `fmt::Error` without overflow similarly stores `{"omitted":"format_error"}`. Other fields are still captured if the row fits. Earlier versions either omitted opaque values without formatting or rendered only event `message`, dropping the entire row on message formatting failure. The history format has not changed; these choices affect new rows only.
+
+Admission caps are 16 declared fields, 128 bytes per field name, 1,024 UTF-8 bytes per typed string, 256 per byte value, 512 for the callsite name, 256 for the target, and 64 KiB per encoded row. Capture checks typed fields and whether the smallest possible row would fit before formatting. Capacity isn't reserved: formatting can finish and still lose the submission race or produce an over-limit row after JSON escaping. Such a rejection is a drop; an omitted field in an accepted row isn't. `enqueued` means a row entered the in-memory queue. Callbacks don't wait for queue capacity, write files, or receive a success reply. Process death can lose queued/unflushed rows.
 
 ### Cadences and progress
 
@@ -69,13 +88,13 @@ The default-off `diagnostics` feature adds root events for explicit operations, 
 
 ### Why rows were dropped
 
-`progress.drop_reasons` reports per-run counts, and `progress.dropped` is their sum in that sample. A row counts once, at the first rejection observed by the layer. A sample is not an atomic cut: reasons, admissions and WAL/table progress can reflect different instants. For a final run count, quiesce emitters before `shutdown`. Counts describe rejected submissions, not loss of previously enqueued rows after a crash or WAL failure. Filtered input, ignored empty span updates and suppressed nested events are not drops.
+`progress.drop_reasons` reports per-run counts, and `progress.dropped` is their sum in that sample. A row counts once, at the first rejection observed by the layer. A sample is not an atomic cut: reasons, admissions and WAL/table progress can reflect different instants. For a final run count, quiesce emitters before `shutdown`. Counts describe rejected submissions, not loss of previously enqueued rows after a crash or WAL failure. Filtered input, ignored empty span updates, suppressed nested callbacks and field omissions in accepted rows are not drops.
 
 | Counter | What it means and what to check |
 | --- | --- |
 | `queue_full` | No free channel slot at the nonblocking send. Investigate burst volume, WAL drain rate, and whether to increase `queue_capacity`. |
 | `contended` | Another operation held the submission lock. Check concurrent emitters and flush barriers; this isn't evidence of a full queue. |
-| `rejected_payload` | Metadata, fields or encoded row violated a capture bound, the row could not be encoded, or an event message could not be rendered. Check field count and sizes and formatter failures. |
+| `rejected_payload` | Metadata, typed fields, or the final encoded row violated a capture bound, or the payload could not be encoded. Check field count, typed sizes, and JSON-escaped row size. |
 | `unavailable` | The sender was closed, the receiver disconnected, the worker reported WAL failure, or the submission lock was poisoned. Check shutdown ordering and `wal_failed` before restarting. |
 | `clock_unavailable` | The local clock could not provide a representable capture timestamp. Verify system time. |
 
@@ -101,6 +120,8 @@ On Btrfs, Linux 7.1.0-debplus.1, Rust 1.99.0, Lance 14.0.3 and Nextest 0.9.122: 
 The timed example used a 25 ms WAL interval, 1 s table interval, 100 ms cleanup interval and 2 s retention. With no explicit flush and no second burst it reported three hot rows, one matching event in the real table query, then one retired segment and zero drops or maintenance errors. This is process-kill evidence on the tested filesystem, **not** power-cut, hostile filesystem, multi-writer, or throughput qualification.
 
 The cadence change at `2c77be5d` passed fmt, all-target Clippy, and **11** active Nextest tests. The added tests cover size-triggering with no new input after reopen, exclusion of retained archived bytes, reset after an early pass, and retry backoff after a lost table-write reply.
+
+The [opaque-field tests](src/qualification/opaque_fields.rs) use the unchanged Reader to replay `%`/`?`, native `Error`, an `#[instrument(err)]` event, and initial and late span fields. They also check the override and strict mode, UTF-8 and encoded-row boundaries, drop counts, and capture recovery after a formatter panic.
 
 ```sh
 umask 077

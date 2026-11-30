@@ -7,6 +7,7 @@ status: implemented
 generated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-29 }
 updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-30 }
 sources:
+  - { resource: 'opencode://ses_dd4a15b53ffemKY40kEVLtp9rl', title: Distinguish opaque-field formatting from routing and typed journal message admission }
   - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Update capture API names and add classified drop counters without changing diagnostic routing }
   - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Qualify diagnostic and record routing, resolve the field-limit test, and clarify startup lock lifetime }
   - { resource: /design/tracing/routing0.gpt62a.md, title: Routing design, worker boundary and build handoff }
@@ -50,7 +51,7 @@ Apply `.with_filter(filter_fn(predicate))` **to each layer**. The predicates bel
 
 Use terminal sinks outside the watched inputs. A journal being ingested, stderr collected into that journal, and an exporter that traces its own accepted traffic are not terminal sinks. Do not replay stored rows into tracing or let a sink wait on its input worker. Audit any other layers, host log bridges, and resolved `tracing/log` fallback or `tracing/log-always` features, which can route outside these filters. A scoped subscriber and root events do not guarantee process-wide silence, particularly for upstream worker pools.
 
-At the inspected upstream revision, the default v1 projection declares exactly 16 fields, the existing capture cap, even when optional values are absent. An opt-in `journal_message` can be 4,096 bytes, greater than capture's 1,024-byte string cap: the selected row drops whole. Keep the bounds and check `dropped`. `emit_record` returning `Ok` does not mean a sink received anything, and projection omits the native cursor; this is not a faithful archive of an arbitrary journal.
+At the inspected upstream revision, the default v1 projection declares exactly 16 fields, the existing capture cap, even when optional values are absent. An opt-in `journal_message` can be 4,096 bytes, greater than capture's 1,024-byte string cap: the selected row drops whole. This projection uses a typed string, not an [opaque field](README.md#opaque-and-typed-fields), so a capture formatter cannot replace it or change its admission limit. Keep the bounds and check `dropped`. `emit_record` returning `Ok` does not mean a sink received anything, and projection omits the native cursor; this is not a faithful archive of an arbitrary journal.
 
 ## Run the offline example
 

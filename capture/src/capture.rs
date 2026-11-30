@@ -25,11 +25,22 @@ use tracing_subscriber::{
 
 const MAX_STRING_BYTES: usize = 1024;
 
+pub(crate) type OpaqueFieldFormatter = dyn Fn(&Field, &dyn fmt::Debug, &mut dyn fmt::Write) -> fmt::Result + Send + Sync;
+
+/// Capture's built-in opaque-field formatter, usable as a fallback in an override.
+///
+/// This formats the representation supplied by `tracing`: `%` and native errors
+/// use `Display`, `?` uses `Debug`, and format arguments render as message text.
+/// The caller provides the writer; inside capture it enforces the output limit.
+pub fn default_opaque_field_formatter(_: &Field, value: &dyn fmt::Debug, out: &mut dyn fmt::Write) -> fmt::Result {
+    write!(out, "{value:?}")
+}
+
 #[derive(Default)]
 struct Fields {
     pairs: Vec<(&'static str, Value)>,
     bad: bool,
-    defer_messages: bool,
+    defer_opaque: bool,
     pending: Vec<usize>,
 }
 impl Fields {
@@ -78,7 +89,7 @@ impl Visit for Fields {
         }
     }
     fn record_debug(&mut self, f: &Field, _: &dyn fmt::Debug) {
-        if self.defer_messages && f.name() == "message" {
+        if self.defer_opaque {
             let index = self.pairs.len();
             // The empty string is the smallest possible rendered value. It
             // lets the caller reject a row already over budget before rendering.
@@ -92,16 +103,18 @@ impl Visit for Fields {
     }
 }
 
-// Values borrowed by Visit can't be kept. Revisit only after all the ordinary
-// data has been checked, and replace opaque messages in visitation order.
-struct RenderMessages<'a> {
+// Values borrowed by Visit can't be kept. Revisit only after preflight and
+// match opaque fields by occurrence, not by name. Both visitors use tracing's
+// default record_error, which forwards a Display wrapper to record_debug.
+struct RenderOpaque<'a> {
     pairs: &'a mut [(&'static str, Value)],
     pending: std::slice::Iter<'a, usize>,
+    formatter: &'a OpaqueFieldFormatter,
     bad: bool,
 }
-impl Visit for RenderMessages<'_> {
+impl Visit for RenderOpaque<'_> {
     // Visit defaults would forward typed values to record_debug. Ignore them
-    // even when a callsite records both typed and opaque values named message.
+    // on this pass; the first visit already captured them.
     fn record_str(&mut self, _: &Field, _: &str) {}
     fn record_i64(&mut self, _: &Field, _: i64) {}
     fn record_u64(&mut self, _: &Field, _: u64) {}
@@ -111,11 +124,11 @@ impl Visit for RenderMessages<'_> {
     fn record_u128(&mut self, _: &Field, _: u128) {}
     fn record_bytes(&mut self, _: &Field, _: &[u8]) {}
     fn record_debug(&mut self, f: &Field, v: &dyn fmt::Debug) {
-        if !self.bad && f.name() == "message" {
+        if !self.bad {
             if let Some(&index) = self.pending.next()
-                && let Some(text) = render_message(v)
+                && self.pairs[index].0 == f.name()
             {
-                self.pairs[index].1 = Value::String(text);
+                self.pairs[index].1 = render_field(self.formatter, f, v);
             } else {
                 self.bad = true;
             }
@@ -124,25 +137,30 @@ impl Visit for RenderMessages<'_> {
 }
 
 thread_local! {
-    static RENDERING_MESSAGE: Cell<bool> = const { Cell::new(false) };
+    static RENDERING_OPAQUE: Cell<bool> = const { Cell::new(false) };
 }
 
-struct RenderingMessage;
-impl Drop for RenderingMessage {
+struct RenderingOpaque(bool);
+impl RenderingOpaque {
+    fn enter() -> Self {
+        Self(RENDERING_OPAQUE.replace(true))
+    }
+}
+impl Drop for RenderingOpaque {
     fn drop(&mut self) {
-        RENDERING_MESSAGE.set(false);
+        RENDERING_OPAQUE.set(self.0);
     }
 }
 
-struct MessageBuffer {
+struct OpaqueBuffer {
     text: String,
     over_limit: bool,
 }
-impl fmt::Write for MessageBuffer {
+impl fmt::Write for OpaqueBuffer {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         if self.over_limit || s.len() > MAX_STRING_BYTES - self.text.len() {
             // Some application formatters ignore write errors. Overflow must
-            // still invalidate the row even if the formatter returns Ok.
+            // still discard the field text even if the formatter returns Ok.
             self.over_limit = true;
             return Err(fmt::Error);
         }
@@ -151,21 +169,26 @@ impl fmt::Write for MessageBuffer {
     }
 }
 
-fn render_message(value: &dyn fmt::Debug) -> Option<String> {
-    let mut out = MessageBuffer {
+fn render_field(formatter: &OpaqueFieldFormatter, field: &Field, value: &dyn fmt::Debug) -> Value {
+    let mut out = OpaqueBuffer {
         text: String::with_capacity(MAX_STRING_BYTES),
         over_limit: false,
     };
-    RENDERING_MESSAGE.set(true);
-    let _guard = RenderingMessage;
-    fmt::write(&mut out, format_args!("{value:?}")).ok()?;
-    (!out.over_limit).then_some(out.text)
+    let result = formatter(field, value, &mut out);
+    if out.over_limit {
+        json!({"omitted":"too_long"})
+    } else if result.is_err() {
+        json!({"omitted":"format_error"})
+    } else {
+        Value::String(out.text)
+    }
 }
 
 pub struct CaptureLayer {
     // Validated, sorted, and deduplicated by start.
     pub(crate) target_roots: Vec<String>,
     pub(crate) message_mode: MessageMode,
+    pub(crate) opaque_field_formatter: Option<Arc<OpaqueFieldFormatter>>,
     pub(crate) sink: Arc<Sink>,
     pub(crate) run: Uuid,
     pub(crate) next: AtomicU64,
@@ -192,7 +215,7 @@ impl CaptureLayer {
             return;
         }
         let mut f = Fields {
-            defer_messages: m.is_event() && self.message_mode == MessageMode::Render,
+            defer_opaque: self.message_mode == MessageMode::Render,
             ..Fields::default()
         };
         record(&mut f);
@@ -231,13 +254,18 @@ impl CaptureLayer {
             self.sink.reject(reason);
             return;
         }
-        let mut messages = RenderMessages {
-            pairs: &mut f.pairs,
-            pending: f.pending.iter(),
-            bad: false,
+        let visit_failed = {
+            let mut render = RenderOpaque {
+                pairs: &mut f.pairs,
+                pending: f.pending.iter(),
+                formatter: self.opaque_field_formatter.as_deref().unwrap_or(&default_opaque_field_formatter),
+                bad: false,
+            };
+            let _guard = RenderingOpaque::enter();
+            record(&mut render);
+            render.bad || render.pending.len() != 0
         };
-        record(&mut messages);
-        if messages.bad || messages.pending.len() != 0 {
+        if visit_failed {
             self.sink.reject(DropReason::RejectedPayload);
             return;
         }
@@ -255,37 +283,46 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for CaptureLayer {
     fn on_event(&self, e: &Event<'_>, ctx: Context<'_, S>) {
         // Macro dispatch may already suppress reentry, but an explicit Dispatch
         // can deliver an event here from inside an application's formatter.
-        if !RENDERING_MESSAGE.get() && self.wanted(e.metadata()) {
+        if !RENDERING_OPAQUE.get() && self.wanted(e.metadata()) {
             self.emit(e.metadata(), "event", None, self.key(ctx.event_span(e).as_ref()), |v| e.record(v));
         }
     }
     fn on_new_span(&self, a: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
-        if !self.wanted(a.metadata()) {
+        if RENDERING_OPAQUE.get() || !self.wanted(a.metadata()) {
             return;
         }
-        let Some(span) = ctx.span(id) else {
-            return;
+        let (key, parent) = {
+            let Some(span) = ctx.span(id) else {
+                return;
+            };
+            let parent = self.key(span.parent().as_ref());
+            let key = self.next.fetch_add(1, Ordering::Relaxed);
+            span.extensions_mut().replace(SpanKey { run: self.run, key });
+            (key, parent)
         };
-        let parent = self.key(span.parent().as_ref());
-        let key = self.next.fetch_add(1, Ordering::Relaxed);
-        span.extensions_mut().replace(SpanKey { run: self.run, key });
         self.emit(a.metadata(), "span_open", Some(key), parent, |v| a.record(v));
     }
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
-        if let Some(span) = ctx.span(id)
-            && self.wanted(span.metadata())
-            && let Some(key) = self.key(Some(&span))
-        {
-            self.emit(span.metadata(), "span_update", Some(key), self.key(span.parent().as_ref()), |v| {
-                values.record(v)
-            });
+        if RENDERING_OPAQUE.get() {
+            return;
         }
+        // Keep neither the registry span reference nor an extension guard
+        // across a hook that can dispatch back into this very registry.
+        let Some((metadata, key, parent)) = ctx
+            .span(id)
+            .and_then(|span| Some((span.metadata(), self.key(Some(&span))?, self.key(span.parent().as_ref()))))
+        else {
+            return;
+        };
+        self.emit(metadata, "span_update", Some(key), parent, |v| values.record(v));
     }
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
+        // No application formatting on close. Preserve closes of tracked spans
+        // even during formatting, but never synthesize one for a suppressed open.
         if let Some(s) = ctx.span(&id)
-            && self.wanted(s.metadata())
+            && let Some(key) = self.key(Some(&s))
         {
-            self.emit(s.metadata(), "span_close", self.key(Some(&s)), self.key(s.parent().as_ref()), |_| {});
+            self.emit(s.metadata(), "span_close", Some(key), self.key(s.parent().as_ref()), |_| {});
         }
     }
 }

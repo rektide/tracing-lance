@@ -1,5 +1,6 @@
-use crate::{CaptureLayer, Error, Result, Uuid, archive::Table, lifecycle::Root, now_us};
+use crate::{CaptureLayer, Error, Result, Uuid, archive::Table, capture::OpaqueFieldFormatter, lifecycle::Root, now_us};
 use std::{
+    fmt,
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard, TryLockError,
@@ -9,20 +10,21 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+use tracing::field::Field;
 use tracing_lance_history::{Head, MAX_SEGMENT_ROWS, Point};
 
-/// How capture handles event `message` values delivered through `tracing`'s
-/// opaque `Debug` visitor. Typed fields, including typed `message` values, are
-/// independent of this setting.
+/// How capture handles opaque fields on events, span opens, and span updates.
+/// Despite the name, this is not limited to `message`. Typed fields, including
+/// typed `message` values, are independent of this setting.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum MessageMode {
-    /// Render event messages on the caller's thread, limited to 1,024 UTF-8
-    /// bytes. This bounds output, not the time spent in application formatters.
-    /// An over-limit message or a formatter returning `fmt::Error` drops the row.
+    /// Render opaque values on the caller's thread, limited to 1,024 UTF-8 bytes
+    /// per field. Store `{"omitted":"too_long"}` on overflow or
+    /// `{"omitted":"format_error"}` on `fmt::Error` without overflow.
     #[default]
     Render,
-    /// Never invoke application formatters in this layer. Store opaque values,
-    /// including format strings with arguments, as `{"omitted":"debug"}`.
+    /// Never invoke application formatters or the configured override in this
+    /// layer. Store opaque values as `{"omitted":"debug"}`.
     Strict,
 }
 
@@ -32,6 +34,7 @@ pub struct Config {
     pub target_roots: Vec<String>,
     /// Defaults to [`MessageMode::Render`].
     pub message_mode: MessageMode,
+    opaque_field_formatter: Option<Arc<OpaqueFieldFormatter>>,
     pub queue_capacity: usize,
     pub batch_rows: usize,
     pub wal_flush_interval: Duration,
@@ -57,6 +60,7 @@ impl Config {
         Self {
             target_roots: roots.into_iter().map(Into::into).collect(),
             message_mode: MessageMode::default(),
+            opaque_field_formatter: None,
             queue_capacity: 256,
             batch_rows: MAX_SEGMENT_ROWS,
             wal_flush_interval: Duration::from_millis(100),
@@ -66,6 +70,37 @@ impl Config {
             wal_retention: Duration::from_secs(3600),
         }
     }
+
+    /// Override how this capture renders each opaque field, including messages,
+    /// `%`/`?` values and native errors on events or spans. Typed fields bypass
+    /// this hook, and [`MessageMode::Strict`] bypasses it regardless of setter order.
+    /// Config clones share the same hook unless replaced.
+    ///
+    /// The hook receives the field and the opaque representation from `tracing`,
+    /// not the original typed value or the rest of the row. It runs synchronously,
+    /// without a submission or registry extension lock, and may run concurrently on
+    /// different threads. The writer caps output, not application CPU, allocations,
+    /// or side effects. Capture doesn't catch formatter panics.
+    ///
+    /// ```
+    /// use tracing_lance::{Config, default_opaque_field_formatter};
+    ///
+    /// let config = Config::for_target_root("my_app").with_opaque_field_formatter(|field, value, out| {
+    ///     if field.name() == "details" {
+    ///         out.write_str("[withheld]")
+    ///     } else {
+    ///         default_opaque_field_formatter(field, value, out)
+    ///     }
+    /// });
+    /// ```
+    pub fn with_opaque_field_formatter(
+        mut self,
+        formatter: impl Fn(&Field, &dyn fmt::Debug, &mut dyn fmt::Write) -> fmt::Result + Send + Sync + 'static,
+    ) -> Self {
+        self.opaque_field_formatter = Some(Arc::new(formatter));
+        self
+    }
+
     fn check(&self) -> Result<()> {
         if self.target_roots.is_empty()
             || !self.target_roots.iter().all(|root| valid_target_root(root))
@@ -149,7 +184,8 @@ pub struct DropCounts {
     pub queue_full: u64,
     /// Another operation held the submission lock.
     pub contended: u64,
-    /// The payload exceeded a bound, could not be encoded, or failed message rendering.
+    /// The payload exceeded a row admission bound or could not be encoded.
+    /// Per-field formatting omissions are not drops.
     pub rejected_payload: u64,
     /// Submission was closed, disconnected or otherwise known unavailable.
     pub unavailable: u64,
@@ -520,6 +556,7 @@ fn start_inner(path: &Path, id: Uuid, mut cfg: Config) -> Result<(CaptureLayer, 
     let layer = CaptureLayer {
         target_roots,
         message_mode: cfg.message_mode,
+        opaque_field_formatter: cfg.opaque_field_formatter.take(),
         sink: sink.clone(),
         run: Uuid::new_v4(),
         next: AtomicU64::new(1),
@@ -578,6 +615,7 @@ mod drop_tests {
         let layer = CaptureLayer {
             target_roots: vec!["demo".into()],
             message_mode: MessageMode::Render,
+            opaque_field_formatter: Some(Arc::new(|_, _, _| panic!("known rejection must precede formatting"))),
             sink: sink.clone(),
             run: Uuid::new_v4(),
             next: AtomicU64::new(1),

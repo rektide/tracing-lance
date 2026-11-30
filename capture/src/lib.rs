@@ -8,7 +8,7 @@ mod lifecycle;
 mod qualification;
 mod worker;
 
-pub use capture::CaptureLayer;
+pub use capture::{CaptureLayer, default_opaque_field_formatter};
 pub use lifecycle::initialize;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;

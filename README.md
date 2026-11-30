@@ -7,6 +7,7 @@ status: local-process-kill-qualified
 generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
 updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-30 }
 sources:
+  - { resource: 'opencode://ses_dd4a15b53ffemKY40kEVLtp9rl', title: Link the quickstart to default opaque-field rendering, strict mode and per-capture overrides }
   - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Clarify target selection and the WAL barrier, and verify the quickstart with independent message and typed field capture }
   - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Point users to opt-in diagnostics and the benchmark's hardware counter modes }
   - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: Connect reader users to the timeline experiment collection }
@@ -47,7 +48,7 @@ let wal_ordinal = control.flush_wal()?;
 let progress = control.shutdown()?; // A table backlog stays recoverable on disk.
 ```
 
-The message renders as text by default. The separate `job` field stays numeric; `{job}` alone would not create that field. Rendering is limited to 1,024 bytes, not to a fixed amount of application formatter time. Set `config.message_mode = tracing_lance::MessageMode::Strict` before `start` to [avoid running application formatters in capture](capture/README.md#messages-and-typed-fields).
+The message renders as text by default. The separate `job` field stays numeric; `{job}` alone would not create that field. Capture also renders opaque fields such as `%err` and `?details` on events and spans, with a 1,024-byte output cap per field. [Override formatting for one capture](capture/README.md#opaque-and-typed-fields) with `Config::with_opaque_field_formatter`, or set `config.message_mode = tracing_lance::MessageMode::Strict` before `start` to avoid running application formatters in capture.
 
 A tracing call is not a durability receipt: check `progress.dropped` and [`progress.drop_reasons`](capture/README.md#why-rows-were-dropped). The blocking `flush_wal()` seals rows enqueued before its FIFO barrier; neither it nor `shutdown()` forces a table write. Check `progress.table_ordinal` for verified table progress.
 

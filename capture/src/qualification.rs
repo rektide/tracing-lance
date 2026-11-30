@@ -12,7 +12,7 @@ use tracing_lance_history::{Error as HistoryError, Point, encode_row, read_hot};
 use tracing_lance_reader::{Mode, ReadError, Reader, ReaderOptions, Record, Start, Step, Token, TraceRow};
 use tracing_subscriber::prelude::*;
 
-mod messages;
+mod opaque_fields;
 mod span_updates;
 mod targets;
 

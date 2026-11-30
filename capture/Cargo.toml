@@ -24,6 +24,7 @@ thiserror = "2"
 [dev-dependencies]
 criterion = "0.8"
 tempfile = "3"
+tracing = { workspace = true, features = ["attributes"] }
 tracing-lance-reader = { path = "../reader" }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "loongarch64", target_arch = "powerpc64", target_arch = "riscv64", target_arch = "x86", target_arch = "x86_64")))'.dev-dependencies]
