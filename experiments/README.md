@@ -14,6 +14,8 @@ sources:
 
 The product direction is [tailing work directly from MemWAL](../design/reader/native-memwal-tail0.gpt62a.md). Start with the [native Lance live-read probe](native-memwal-read/README.md#observed-run): before any SSTable was published, the writer-local integrated scan saw both events; a separate process saw both via the raw WAL tailer and neither via the manifest-only scan. The four earlier experiments below used SQLite as a controlled destination to distinguish a delivered row from a committed effect. SQLite is experiment-only.
 
+The [external LSM query experiment](../design/reader/lsm-freshness0.gpt62a.md) gives a new reader only the database directory and checks what it sees across flush and compaction. The [WAL restart experiment](../design/reader/wal-resume0.gpt62a.md) checks what happens to a saved position in the middle of an entry when the original WAL is removed. Together they distinguish a fresh view from a resumable stream.
+
 ## What the four experiments settled
 
 | Question | Recorded observation |
@@ -25,7 +27,7 @@ The product direction is [tailing work directly from MemWAL](../design/reader/na
 
 ## What to build
 
-Use the [native tail roadmap](../design/reader/native-memwal-tail0.gpt62a.md#delivery-order) for product work. The earlier [local sink RFC](../design/timeline/implementation0.gpt62a.md) is withdrawn.
+Use the [upstream-first research handoff](../design/reader/upstream-first-handoff0.gpt62a.md#copyable-starter-prompt) to assess native support for each consumer before selecting a build. The earlier [local sink RFC](../design/timeline/implementation0.gpt62a.md) is withdrawn.
 
 ## Inspect or reproduce
 
