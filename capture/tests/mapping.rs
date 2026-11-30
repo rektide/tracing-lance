@@ -7,8 +7,13 @@ use std::{
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
 };
-use tracing_lance::{ArchiveOwner, ArchivePolicy, CaptureId, Control, FieldValue, MessageMode, Observation, ProducerConfig, Source, TableLayout};
+use tracing_lance::{
+    ArchiveOwner, ArchivePolicy, CaptureId, Control, FieldCounts, FieldValue, MessageMode, Observation, ProducerConfig, SlotError, Source, TableLayout,
+};
 use tracing_subscriber::prelude::*;
+
+#[path = "mapping/observation.rs"]
+mod observation;
 
 fn rows(source: &Source, run: CaptureId) -> Vec<Observation> {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -195,10 +200,16 @@ fn runtime_slots_two_producers_and_checked_omissions_survive_archive() {
             out.copy(0);
         })
         .with_checked_diagnostics(move |m| {
-            assert_eq!(
-                (m.mapper.as_str(), m.input, m.attempted_slot.as_str(), &m.attempted_type),
-                ("numeric", Some(("opaque", 0)), "unsigned", &DataType::Int64)
-            );
+            assert_eq!(m.mapper, "numeric");
+            assert_eq!(m.attempted_type, DataType::Int64);
+            match m.output_name.as_str() {
+                "bad" => assert_eq!(
+                    (m.input, m.attempted_slot.as_str(), m.reason),
+                    (Some(("opaque", 0)), "unsigned", SlotError::Incompatible)
+                ),
+                "huge" => assert_eq!((m.input, m.attempted_slot.as_str(), m.reason), (None, "i64", SlotError::Overflow)),
+                _ => panic!("unexpected diagnostic: {m:?}"),
+            }
             *output.lock().unwrap() += 1;
         });
     strict.message_mode = MessageMode::Strict;
@@ -240,6 +251,177 @@ fn runtime_slots_two_producers_and_checked_omissions_survive_archive() {
     assert_eq!(owner.view().coverage(a).through_seq, 1);
     assert_eq!(owner.view().coverage(b).through_seq, 1);
     assert_eq!(progress.archived_rows, 2);
+}
+
+#[test]
+fn two_narrow_producers_persist_numeric_siblings_without_omission_slots() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("traces");
+    let dt = DataType::Decimal128(2, 0);
+    let layout = TableLayout::list_struct_slots([Field::new("i64", DataType::Int64, true), Field::new("cents", dt.clone(), true)]).unwrap();
+    let source = Source::create(&path, layout.clone()).unwrap();
+    let other = Source::open(&path, source.id()).unwrap();
+    assert_eq!(other.layout(), &layout);
+    assert_eq!(
+        source.layout().fields().slots().collect::<Vec<_>>(),
+        [("i64", &DataType::Int64), ("cents", &dt)]
+    );
+    assert!(source.schema().field_with_name("pid").is_err());
+    let DataType::List(item) = source.schema().field_with_name("fields").unwrap().data_type() else {
+        panic!("expected typed list")
+    };
+    let DataType::Struct(children) = item.data_type() else {
+        panic!("expected typed struct")
+    };
+    assert_eq!(
+        children.iter().map(|f| (f.name().as_str(), f.data_type(), f.is_nullable())).collect::<Vec<_>>(),
+        [("name", &DataType::Utf8, false), ("i64", &DataType::Int64, true), ("cents", &dt, true),]
+    );
+    let checked = Arc::new(Mutex::new(Vec::new()));
+    let diagnostics = checked.clone();
+    let (a, actl) = source
+        .start(
+            ProducerConfig::for_target_root("mapping_test")
+                .with_mapper("decimal", |view, out| {
+                    out.emit_to("process.pid", "cents", FieldValue::Decimal128(-99, 2, 0));
+                    out.emit_to("decimal-overflow", "cents", FieldValue::Decimal128(100, 2, 0));
+                    // Count this as a mismatch even though its coefficient is also too large.
+                    out.emit_to("wrong-scale", "cents", FieldValue::Decimal128(100, 2, 1));
+                    out.render(view.inputs[0].index);
+                    out.emit_to("process.pid", "cents", FieldValue::Decimal128(99, 2, 0));
+                })
+                .with_checked_diagnostics(move |d| {
+                    diagnostics
+                        .lock()
+                        .unwrap()
+                        .push((d.output_name.clone(), d.attempted_type.clone(), d.reason, d.input));
+                }),
+        )
+        .unwrap();
+    let mut config = ProducerConfig::for_target_root("mapping_test");
+    config.message_mode = MessageMode::Strict;
+    let (b, bctl) = other.start(config).unwrap();
+    let formats = AtomicUsize::new(0);
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(a), || {
+        one(
+            &actl,
+            || tracing::event!(target: "mapping_test", tracing::Level::INFO, opaque = ?Detail(&formats, 0)),
+        );
+    });
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(b), || {
+        one(
+            &bctl,
+            || tracing::event!(target: "mapping_test", tracing::Level::INFO, one = -7_i64, missing = true, opaque = ?Detail(&formats, 0), two = 8_i64),
+        );
+    });
+    assert_eq!(formats.load(Relaxed), 0);
+    let a_attempts = 1 + actl.drop_counts().contended;
+    let b_attempts = 1 + bctl.drop_counts().contended;
+    assert_eq!(
+        actl.field_counts(),
+        FieldCounts {
+            omitted_overflow: a_attempts,
+            omitted_incompatible: 2 * a_attempts,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        bctl.field_counts(),
+        FieldCounts {
+            omitted_debug: b_attempts,
+            omitted_incompatible: b_attempts,
+            ..Default::default()
+        }
+    );
+    assert_eq!(actl.drop_counts().rejected_payload + bctl.drop_counts().rejected_payload, 0);
+    let checked = checked.lock().unwrap();
+    assert_eq!(checked.len(), (3 * a_attempts) as usize);
+    let (attempts, leftover) = checked.as_chunks::<3>();
+    assert!(leftover.is_empty());
+    for attempt in attempts {
+        let got: Vec<_> = attempt
+            .iter()
+            .map(|(name, ty, cause, input)| (name.as_str(), ty.clone(), *cause, *input))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("decimal-overflow", dt.clone(), SlotError::Overflow, None),
+                ("wrong-scale", DataType::Decimal128(2, 1), SlotError::Incompatible, None),
+                ("opaque", DataType::Utf8, SlotError::Incompatible, Some(("opaque", 0))),
+            ]
+        );
+    }
+    let a = actl.shutdown().unwrap().capture_id;
+    let b = bctl.shutdown().unwrap().capture_id;
+    assert_ne!(a, b);
+    let verify = |a_rows: &[Observation], b_rows: &[Observation]| {
+        for (rows, expected) in [
+            (a_rows, [("process.pid", "cents", -99), ("process.pid", "cents", 99)]),
+            (b_rows, [("one", "i64", -7), ("two", "i64", 8)]),
+        ] {
+            let [row] = rows else { panic!("expected exactly one row: {rows:?}") };
+            assert_eq!(row.kind, "event");
+            let actual: Vec<_> = row
+                .fields
+                .iter()
+                .map(|f| {
+                    (
+                        f.name.as_str(),
+                        f.slot.as_str(),
+                        match f.value {
+                            FieldValue::Decimal128(n, 2, 0) if f.slot == "cents" => n,
+                            FieldValue::I64(n) if f.slot == "i64" => i128::from(n),
+                            _ => panic!("unexpected field: {f:?}"),
+                        },
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    };
+    verify(&rows(&source, a), &rows(&source, b));
+
+    let mut owner = ArchiveOwner::open(
+        &source,
+        ArchivePolicy {
+            min_retention: std::time::Duration::from_secs(3600),
+            max_entries_per_step: 16,
+            max_retirements_per_step: 16,
+            max_stage_visits_per_step: 16,
+        },
+    )
+    .unwrap();
+    let progress = owner.step().unwrap();
+    assert!(progress.shard_errors.is_empty(), "{progress:?}");
+    assert_eq!((progress.archived_rows, progress.retired_entries), (2, 0));
+    let progress = owner.step().unwrap();
+    assert!(progress.shard_errors.is_empty(), "{progress:?}");
+    assert_eq!((progress.archived_rows, progress.retired_entries), (0, 0));
+    verify(&rows(&source, a), &rows(&source, b));
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let batch = owner.view().dataset().scan().try_into_batch().await.unwrap();
+        let mut by_run = std::collections::BTreeMap::<CaptureId, Vec<_>>::new();
+        for (key, row) in layout.decode(&batch).unwrap() {
+            assert_eq!(key.producer_seq.get(), 1);
+            by_run.entry(key.capture_id).or_default().push(row);
+        }
+        assert_eq!(by_run.len(), 2);
+        verify(&by_run[&a], &by_run[&b]);
+    });
+    drop(owner);
+    let mut owner = ArchiveOwner::open(
+        &source,
+        ArchivePolicy {
+            min_retention: std::time::Duration::ZERO,
+            ..ArchivePolicy::default()
+        },
+    )
+    .unwrap();
+    let progress = owner.step().unwrap();
+    assert!(progress.shard_errors.is_empty(), "{progress:?}");
+    assert_eq!((progress.archived_rows, progress.retired_entries), (0, 2));
+    assert!(rows(&source, a).is_empty() && rows(&source, b).is_empty());
 }
 
 #[test]

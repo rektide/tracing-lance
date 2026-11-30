@@ -1,5 +1,10 @@
-use super::{ArchiveCoverage, ArchiveReceipt, RECEIPT_KEY, Rows, compare_wal, read_wal};
-use crate::{CaptureId, Result, Source, integrity, source::GENESIS_VERSION, wire::digest_rows};
+use super::{ArchiveCoverage, ArchiveReceipt, RECEIPT_KEY, compare_wal};
+use crate::{
+    CaptureId, Observation, Occurrence, Result, Source, integrity,
+    source::{DirStamp, GENESIS_VERSION},
+    wal::{Rows, read_wal},
+    wire::digest_rows,
+};
 use futures::TryStreamExt;
 use lance::{
     dataset::{Dataset, transaction::Operation},
@@ -8,6 +13,7 @@ use lance::{
 use lance_table::format::{Fragment, Manifest};
 use std::{
     collections::BTreeMap,
+    num::NonZeroU64,
     ops::Range,
     path::{Component, Path},
     sync::Arc,
@@ -18,6 +24,7 @@ pub(super) struct Commit {
     pub version: u64,
     pub receipt: ArchiveReceipt,
     pub extent: Range<usize>,
+    pub timestamp_us: u128,
 }
 
 type Catalog = BTreeMap<CaptureId, Vec<Commit>>;
@@ -29,10 +36,12 @@ pub struct ArchiveView {
     source: Source,
     pub(super) dataset: Dataset,
     catalog: Arc<Catalog>,
+    head_sample: DirStamp,
 }
 
 impl ArchiveView {
     pub async fn open(source: &Source) -> Result<Self> {
+        let head_sample = source.archive_stamp()?;
         let latest = source.open_dataset().await?;
         source.validate_genesis(&latest).await?;
         let genesis = checkout(&latest, GENESIS_VERSION).await?;
@@ -40,15 +49,23 @@ impl ArchiveView {
             source: source.clone(),
             dataset: genesis,
             catalog: Arc::default(),
+            head_sample,
         }
-        .extend(latest)
+        .extend(latest, head_sample)
         .await
     }
 
     /// Verify new transactions, sharing the already verified immutable prefix.
     /// A quiet refresh reopens the manifest but does not scan historical rows.
     pub async fn refresh(&self) -> Result<Self> {
-        self.extend(self.source.open_dataset().await?).await
+        let head_sample = self.source.archive_stamp()?;
+        self.extend(self.source.open_dataset().await?, head_sample).await
+    }
+
+    /// O(1) advisory directory check, with no manifest or row IO. Use
+    /// `refresh` periodically and before deciding an apparent hot hole.
+    pub fn probe_change(&self) -> Result<bool> {
+        Ok(self.head_sample != self.source.archive_stamp()?)
     }
 
     pub fn version(&self) -> u64 {
@@ -73,11 +90,36 @@ impl ArchiveView {
         self.commits(run).iter().map(|c| (c.version, &c.receipt))
     }
 
+    /// Read from `next_seq` through the end of its verified receipt, at this
+    /// pin. Returns `None` beyond coverage. One extent (at most 4096 rows),
+    /// never a scan or sort across the whole table. Decode and digest the
+    /// entire matching extent before returning any part of it.
+    pub async fn read_cold(&self, run: CaptureId, next_seq: NonZeroU64) -> Result<Option<Vec<(Occurrence, Observation)>>> {
+        self.source.check_bound_root()?;
+        let next = next_seq.get();
+        let Some(commit) = self.commit_at_seq(run, next) else {
+            return Ok(None);
+        };
+        let mut rows = scan(&self.source, &self.dataset, commit).await?;
+        rows.drain(..(next - commit.receipt.previous.through_seq - 1) as usize);
+        Ok(Some(rows))
+    }
+
+    pub(super) fn commit_at_entry(&self, run: CaptureId, entry: u64) -> Option<&Commit> {
+        let commits = self.commits(run);
+        commits.get(commits.partition_point(|c| c.receipt.through.through_entry < entry))
+    }
+
+    fn commit_at_seq(&self, run: CaptureId, seq: u64) -> Option<&Commit> {
+        let commits = self.commits(run);
+        commits.get(commits.partition_point(|c| c.receipt.through.through_seq < seq))
+    }
+
     pub(super) fn commits(&self, run: CaptureId) -> &[Commit] {
         self.catalog.get(&run).map_or(&[], Vec::as_slice)
     }
 
-    async fn extend(&self, latest: Dataset) -> Result<Self> {
+    async fn extend(&self, latest: Dataset, head_sample: DirStamp) -> Result<Self> {
         let tip = latest.manifest().version;
         let mut result = self.clone();
         if tip < self.version() {
@@ -104,6 +146,7 @@ impl ArchiveView {
             result.dataset = next;
         }
         result.dataset = latest;
+        result.head_sample = head_sample;
         Ok(result)
     }
 
@@ -115,7 +158,7 @@ impl ArchiveView {
         let at = checkout(&self.dataset, expected.version).await?;
         let prior = checkout(&self.dataset, expected.version - 1).await?;
         let actual = read_commit(&prior, &at).await?;
-        if actual.receipt != expected.receipt || actual.extent != expected.extent {
+        if actual.receipt != expected.receipt || actual.extent != expected.extent || actual.timestamp_us != expected.timestamp_us {
             return Err(integrity("verified archive receipt changed"));
         }
         let latest_range = self.dataset.fragments().get(expected.extent.clone());
@@ -258,6 +301,7 @@ async fn read_commit(prior: &Dataset, at: &Dataset) -> Result<Commit> {
         version,
         receipt,
         extent: old.len()..new.len(),
+        timestamp_us: at.manifest().timestamp_nanos.div_ceil(1_000),
     })
 }
 
@@ -296,7 +340,7 @@ async fn verify_retained(source: &Source, receipt: &ArchiveReceipt, rows: &Rows)
         // A concurrent maintenance owner may unlink covered objects while a
         // read-only view is opening. Absence is not a failed comparison.
         if let Some(wal) = read_wal(source, &tailer, receipt.run, position.entry, receipt.previous.through_seq).await? {
-            compare_wal(receipt, position, rows, &wal)?;
+            compare_wal(position, rows, &wal)?;
         }
     }
     Ok(())

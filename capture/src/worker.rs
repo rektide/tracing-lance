@@ -1,3 +1,4 @@
+use crate::capture::Guard;
 use crate::mapping::{DiagnosticSink, Mapper, OpaqueFieldFormatter};
 use crate::{CaptureId, CaptureLayer, Error, FieldItem, FieldValue, MessageMode, Observation, Result, now_us};
 use lance::dataset::mem_wal::WalAppender;
@@ -14,12 +15,13 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::runtime::{Builder, Handle, Runtime};
-use tracing_lance_native::{MAX_PAYLOAD, Source, TableLayout};
+use tracing_lance_native::{MAX_PAYLOAD, Source};
 
 #[cfg(test)]
 mod fault_tests;
 
 pub(crate) const MAX_TARGET_ROOT_BYTES: usize = 128;
+const PID_FIELD: &str = "process.pid";
 
 /// Queue and capture policy. Install one capture layer per tracing Registry.
 pub struct ProducerConfig {
@@ -28,12 +30,14 @@ pub struct ProducerConfig {
     pub markers: bool,
     pub include_pid: bool,
     pub include_source_location: bool,
+    /// Start-marker text fields. `process.pid` is always reserved here.
     pub descriptors: Vec<(String, String)>,
     pub queue_rows: usize,
     pub batch_rows: usize,
     pub batch_bytes: usize,
     pub batch_delay: Duration,
-    /// UTC microseconds sampled on the callback. Must not block or log.
+    /// UTC microseconds for callbacks and markers. Must not block or log.
+    /// A reentrant tracked close bypasses this hook and uses system UTC.
     pub clock: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
     pub(crate) formatter: Option<Arc<OpaqueFieldFormatter>>,
     pub(crate) mapper: Option<(String, Arc<Mapper>)>,
@@ -84,7 +88,7 @@ impl ProducerConfig {
         self
     }
 
-    fn validate(&mut self, layout: &TableLayout) -> Result<()> {
+    fn validate(&mut self) -> Result<()> {
         self.target_roots.sort_unstable();
         self.target_roots.dedup();
         if self.target_roots.is_empty() || self.target_roots.len() > 64 || !self.target_roots.iter().all(|s| valid_target_root(s)) {
@@ -97,6 +101,9 @@ impl ProducerConfig {
             || self.batch_delay > Duration::from_secs(5)
         {
             return Err(Error::Invalid("invalid queue or batch bounds"));
+        }
+        if self.descriptors.iter().any(|(name, _)| name == PID_FIELD) {
+            return Err(Error::Invalid("process.pid is reserved for PID collection"));
         }
         if !self.markers && (self.include_pid || !self.descriptors.is_empty()) {
             return Err(Error::Invalid("descriptors/PID require producer markers"));
@@ -112,10 +119,12 @@ impl ProducerConfig {
         {
             return Err(Error::Invalid("producer descriptors exceed field bounds"));
         }
-        if self.markers {
-            layout.validate_payload(&self.marker("producer_start", 0))?;
-        }
         Ok(())
+    }
+
+    fn marker_time(&self) -> Option<u64> {
+        let _guard = Guard::enter();
+        (self.clock)()
     }
 
     fn marker(&self, kind: &str, time: u64) -> Observation {
@@ -132,7 +141,7 @@ impl ProducerConfig {
             }));
             if self.include_pid {
                 row.fields.push(FieldItem {
-                    name: "process.pid".into(),
+                    name: PID_FIELD.into(),
                     slot: "u64".into(),
                     value: FieldValue::U64(u64::from(std::process::id())),
                 });
@@ -158,11 +167,45 @@ pub struct Progress {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("producer {through:?} stopped during {stage}; attempted sequence range {attempted:?}")]
+#[error("producer {through:?} stopped during {stage} ({cause:?}); attempted sequence range {attempted:?}")]
 pub struct PublicationFailure {
     pub through: Progress,
     pub attempted: Option<(u64, u64)>,
     pub stage: &'static str,
+    pub cause: PublicationCause,
+}
+
+/// Bounded classification only: no native message, path, row data or source error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PublicationCause {
+    CounterExhausted,
+    Encoding,
+    ClockUnavailable,
+    UnexpectedExtent,
+    NativeFenced,
+    NativePersistence,
+    NativeIo,
+    NativeOther,
+}
+
+impl PublicationCause {
+    fn native(error: &lance::Error) -> Self {
+        if let Some(reason) = error.fence_reason() {
+            // Lance exposes the typed tag through fence_reason(), but does not
+            // re-export its type. Its Display is a stable, fixed label, not
+            // the error message (which can contain provider paths and values).
+            return match reason.to_string().as_str() {
+                "persistence failure" => Self::NativePersistence,
+                _ => Self::NativeFenced,
+            };
+        }
+        match error.find_root() {
+            lance::Error::IO { .. } | lance::Error::NotFound { .. } | lance::Error::Timeout { .. } => Self::NativeIo,
+            lance::Error::Arrow { .. } | lance::Error::Schema { .. } | lance::Error::InvalidInput { .. } => Self::Encoding,
+            _ => Self::NativeOther,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -373,14 +416,16 @@ fn outside_runtime() -> Result<()> {
 
 pub(crate) fn start_with(source: &Source, mut config: ProducerConfig, wrapper: Option<Arc<dyn WrappingObjectStore>>) -> Result<(CaptureLayer, Control)> {
     outside_runtime()?;
-    config.validate(source.layout())?;
+    config.validate()?;
     // Obtain and validate the first marker before registration.
     let first = config
         .markers
         .then(|| {
-            (config.clock)()
-                .map(|t| config.marker("producer_start", t))
-                .ok_or(Error::Invalid("start marker clock unavailable"))
+            // Build once: optional PID is gathered only for the actual start.
+            let mut row = config.marker("producer_start", 0);
+            source.layout().validate_payload(&row)?;
+            row.captured_us = config.marker_time().ok_or(Error::Invalid("start marker clock unavailable"))?;
+            Ok::<_, Error>(row)
         })
         .transpose()?;
     let sink = Arc::new(Sink::new(config.queue_rows));
@@ -439,11 +484,12 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    fn terminal(&self, stage: &'static str, attempted: Option<(u64, u64)>) -> Error {
+    fn terminal(&self, stage: &'static str, cause: PublicationCause, attempted: Option<(u64, u64)>) -> Error {
         self.sink.fail(PublicationFailure {
             through: self.progress,
             attempted,
             stage,
+            cause,
         })
     }
 
@@ -456,26 +502,29 @@ impl Writer<'_> {
             .through_seq
             .checked_add(1)
             .and_then(NonZeroU64::new)
-            .ok_or_else(|| self.terminal("sequence exhausted", None))?;
+            .ok_or_else(|| self.terminal("sequence exhausted", PublicationCause::CounterExhausted, None))?;
         let end = self
             .progress
             .through_seq
             .checked_add(rows.len() as u64)
-            .ok_or_else(|| self.terminal("sequence exhausted", None))?;
-        let position = self.entry.checked_add(1).ok_or_else(|| self.terminal("WAL positions exhausted", None))?;
+            .ok_or_else(|| self.terminal("sequence exhausted", PublicationCause::CounterExhausted, None))?;
+        let position = self
+            .entry
+            .checked_add(1)
+            .ok_or_else(|| self.terminal("WAL positions exhausted", PublicationCause::CounterExhausted, None))?;
         let batch = self
             .source
             .layout()
             .encode(self.source.schema().clone(), self.progress.capture_id, first, rows)
-            .map_err(|_| self.terminal("encode", None))?;
+            .map_err(|_| self.terminal("encode", PublicationCause::Encoding, None))?;
         // One awaited append per range. No application re-put, no pending
         // native buffer, no timer-driven native retry after this call settles.
         let result = self
             .rt
             .block_on(self.appender.append(vec![batch]))
-            .map_err(|_| self.terminal("native WAL append", Some((first.get(), end))))?;
+            .map_err(|err| self.terminal("native WAL append", PublicationCause::native(&err), Some((first.get(), end))))?;
         if result.entry_position != position || result.shard_id != self.progress.capture_id.0 || result.num_rows != rows.len() || result.num_batches != 1 {
-            return Err(self.terminal("unexpected native append extent", Some((first.get(), end))));
+            return Err(self.terminal("unexpected native append extent", PublicationCause::UnexpectedExtent, Some((first.get(), end))));
         }
         self.entry = position;
         self.progress.through_seq = end;
@@ -543,7 +592,9 @@ impl Writer<'_> {
             deadline = None;
         }
         if config.markers {
-            let time = now_us().ok_or_else(|| self.terminal("stop marker clock unavailable", None))?;
+            let time = config
+                .marker_time()
+                .ok_or_else(|| self.terminal("stop marker clock unavailable", PublicationCause::ClockUnavailable, None))?;
             self.publish(&[config.marker("producer_stop", time)])?;
         }
         Ok(())

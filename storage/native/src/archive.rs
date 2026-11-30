@@ -1,4 +1,5 @@
 //! Native Lance archive receipts and local maintenance.
+mod stages;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -6,43 +7,30 @@ mod view;
 pub use view::ArchiveView;
 
 use crate::{
-    CaptureId, Error, Observation, Occurrence, Result, Source, SourceId, integrity, invalid,
-    source::{local_runtime, sync_dir, try_exclusive},
+    CaptureId, Error, HotEntry, HotRead, Result, RunRegistration, Source, SourceId, integrity, invalid,
+    source::{DirStamp, RunProbe, local_runtime, sync_dir, try_exclusive},
+    wal::{EPOCH, MAX_ENTRY_ROWS, Rows, inventory, read_wal, same_object, wal_dir, wal_dir_present, wal_object},
     wire::{digest_rows, row_bytes},
 };
 use arrow_array::{RecordBatch, RecordBatchIterator};
 use arrow_schema::Schema;
-use lance::dataset::{
-    Dataset, WriteParams,
-    mem_wal::{
-        DatasetMemWalExt, ShardManifestStore, WalTailer,
-        util::{parse_bit_reversed_filename, wal_entry_filename},
-    },
-};
-use lance_table::system_index::mem_wal::ShardStatus;
+use lance::dataset::{Dataset, WriteParams};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    fs::{self, File, Metadata, OpenOptions},
-    io::ErrorKind,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    fs::{self, File, OpenOptions},
+    num::NonZeroU64,
+    os::unix::fs::OpenOptionsExt,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::runtime::{Handle, Runtime};
 use view::Commit;
 
 pub const RECEIPT_KEY: &str = "tracing-lance/native-range/1";
-const EPOCH: u64 = 1;
-const MAX_POSITIONS: usize = 65;
-// Generous wire-format ceilings over the product's 256 rows / 4 MiB
-// compact payload, including all typed Arrow buffers and IPC framing.
-const MAX_ENTRY_ROWS: u64 = 4096;
-const MAX_WAL_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RECEIPT_BYTES: usize = 16_384;
 const RETRY_BACKOFF: Duration = Duration::from_millis(100);
 const IDLE_POLL: Duration = Duration::from_millis(10);
-type Rows = Vec<(Occurrence, Observation)>;
+const AUTHORITATIVE_POLL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +53,7 @@ pub struct ArchiveReceipt {
     pub source_id: SourceId,
     pub run: CaptureId,
     pub previous: ArchiveCoverage,
-    /// Leading empty fences, if any, followed by exactly one data object.
+    /// The single data object written by the v2 producer protocol.
     pub positions: Vec<ArchivePosition>,
     pub through: ArchiveCoverage,
     pub row_count: u64,
@@ -87,23 +75,20 @@ impl ArchiveReceipt {
             || self.previous != previous
             || !(1..=MAX_ENTRY_ROWS).contains(&self.row_count)
             || self.through.through_seq.checked_sub(previous.through_seq) != Some(self.row_count)
-            || !(1..=MAX_POSITIONS).contains(&self.positions.len())
+            || self.positions.len() != 1
             || self.archived_us == 0
             || self.digest.len() != 64
             || !self.digest.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
         {
             return Err(integrity("invalid archive receipt range or binding"));
         }
-        let mut entry = previous.through_entry;
-        for (i, position) in self.positions.iter().enumerate() {
-            entry = entry.checked_add(1).ok_or_else(|| integrity("WAL position overflow"))?;
-            let expected_rows = if i + 1 == self.positions.len() { self.row_count } else { 0 };
-            if position.entry != entry || position.epoch != EPOCH || position.row_count != expected_rows {
-                return Err(integrity("invalid physical extent in archive receipt"));
-            }
-        }
-        if entry != self.through.through_entry {
-            return Err(integrity("archive receipt through-entry mismatch"));
+        let position = self.positions[0];
+        if previous.through_entry.checked_add(1) != Some(position.entry)
+            || position.epoch != EPOCH
+            || position.row_count != self.row_count
+            || position.entry != self.through.through_entry
+        {
+            return Err(integrity("invalid physical extent in archive receipt"));
         }
         Ok(())
     }
@@ -116,7 +101,10 @@ pub struct ArchivePolicy {
     /// Independent budget for receipt visits, each removing at most one object.
     /// Zero disables physical reclamation.
     pub max_retirements_per_step: usize,
-    /// Measured since the receipt was committed, not since observation time.
+    /// Separate quiesced stage cleanup budget (run visits, at most one unlink each).
+    /// Zero disables stage cleanup, independently of canonical retirement.
+    pub max_stage_visits_per_step: usize,
+    /// Wall UTC since the receipt was committed, not since observation time.
     pub min_retention: Duration,
 }
 
@@ -125,6 +113,7 @@ impl Default for ArchivePolicy {
         Self {
             max_entries_per_step: 16,
             max_retirements_per_step: 16,
+            max_stage_visits_per_step: 16,
             min_retention: Duration::from_secs(60),
         }
     }
@@ -142,6 +131,7 @@ pub struct ArchiveProgress {
     pub archived_entries: usize,
     pub archived_rows: u64,
     pub retired_entries: usize,
+    pub removed_stages: usize,
     pub shard_errors: Vec<ArchiveShardError>,
 }
 
@@ -159,10 +149,14 @@ struct OwnerState {
     policy: ArchivePolicy,
     archive_queue: VecDeque<CaptureId>,
     known: BTreeSet<CaptureId>,
+    membership: Option<DirStamp>,
+    next_discovery: Instant,
+    next_audit: Instant,
     retirement_queue: VecDeque<CaptureId>,
     retirement_cursor: BTreeMap<CaptureId, usize>,
-    idle_until: BTreeMap<CaptureId, Instant>,
+    idle_until: BTreeMap<CaptureId, (Instant, RunProbe)>,
     retry_after: BTreeMap<CaptureId, Instant>,
+    stages: stages::Sweep,
     pending: Option<PendingAppend>,
     #[cfg(test)]
     cut: Option<ArchiveCut>,
@@ -189,6 +183,8 @@ impl ArchiveOwner {
         let runtime = local_runtime()?;
         let lock = source.maintenance_lock()?;
         let view = runtime.block_on(ArchiveView::open(source))?;
+        let retirement_queue = view.runs().collect();
+        let retirement_cursor = view.runs().map(|run| (run, 0)).collect();
         Ok(Self {
             state: OwnerState {
                 source: source.clone(),
@@ -196,10 +192,14 @@ impl ArchiveOwner {
                 policy,
                 archive_queue: VecDeque::new(),
                 known: BTreeSet::new(),
-                retirement_queue: VecDeque::new(),
-                retirement_cursor: BTreeMap::new(),
+                membership: None,
+                next_discovery: Instant::now(),
+                next_audit: Instant::now() + AUTHORITATIVE_POLL,
+                retirement_queue,
+                retirement_cursor,
                 idle_until: BTreeMap::new(),
                 retry_after: BTreeMap::new(),
+                stages: stages::Sweep::default(),
                 pending: None,
                 #[cfg(test)]
                 cut: None,
@@ -224,35 +224,51 @@ impl ArchiveOwner {
 impl OwnerState {
     async fn step(&mut self) -> Result<ArchiveProgress> {
         let mut progress = ArchiveProgress::default();
-        self.view = self.view.refresh().await?;
+        if self.pending.is_some() || Instant::now() >= self.next_audit || self.view.probe_change()? {
+            let fresh = self.view.refresh().await?;
+            if self.pending.is_none() && fresh.version() != self.view.version() {
+                return Err(integrity("base changed under archive ownership"));
+            }
+            self.view = fresh;
+            self.next_audit = Instant::now() + AUTHORITATIVE_POLL;
+        }
         if let Some(count) = self.resolve_pending().await? {
             progress.record_commit(count)?;
         }
 
         // Validate reservations when visiting each shard, so an isolated bad
         // reservation is reported without blocking unrelated runs.
-        for id in self.view.dataset.list_mem_wal_latest_shard_ids().await? {
-            let run = CaptureId(id);
-            if self.known.insert(run) {
-                self.archive_queue.push_back(run);
+        let membership = self.source.membership_stamp()?;
+        if membership != self.membership || Instant::now() >= self.next_discovery {
+            for run in self.source.native_run_ids()? {
+                if self.known.insert(run) {
+                    self.archive_queue.push_back(run);
+                    self.stages.add(run);
+                }
             }
-        }
-        for run in self.view.runs() {
-            if let std::collections::btree_map::Entry::Vacant(e) = self.retirement_cursor.entry(run) {
-                e.insert(0);
-                self.retirement_queue.push_back(run);
-            }
+            self.membership = membership;
+            self.next_discovery = Instant::now() + AUTHORITATIVE_POLL;
         }
         for _ in 0..self.policy.max_entries_per_step.min(self.archive_queue.len()) {
             let run = rotate(&mut self.archive_queue);
-            if self.backing_off(run) || self.idle_until.get(&run).is_some_and(|t| Instant::now() < *t) {
+            if self.backing_off(run) {
+                continue;
+            }
+            let probe = match self.source.run_probe(run, membership) {
+                Ok(probe) => probe,
+                Err(error) => {
+                    self.backoff(run, error, &mut progress);
+                    continue;
+                }
+            };
+            if self.idle_until.get(&run).is_some_and(|(t, old)| Instant::now() < *t && probe == *old) {
                 continue;
             }
             self.idle_until.remove(&run);
             let prepared = match self.prepare(run).await {
                 Ok(Some(prepared)) => prepared,
                 Ok(None) => {
-                    self.idle_until.insert(run, Instant::now() + IDLE_POLL);
+                    self.idle_until.insert(run, (Instant::now() + AUTHORITATIVE_POLL, probe));
                     continue;
                 }
                 Err(error) => {
@@ -260,16 +276,22 @@ impl OwnerState {
                     continue;
                 }
             };
-            // Reopen before append, after preparing data from the WAL. A change
-            // under the maintenance lock is not an expected concurrent writer.
-            let fresh = self.view.refresh().await?;
-            if fresh.version() != self.view.version() {
-                return Err(integrity("base changed under archive ownership"));
+            if self.view.probe_change()? {
+                let fresh = self.view.refresh().await?;
+                if fresh.version() != self.view.version() {
+                    return Err(integrity("base changed under archive ownership"));
+                }
+                self.view = fresh;
             }
-            self.view = fresh;
             match self.append(prepared).await? {
                 Ok(count) => progress.record_commit(count)?,
                 Err(error) => self.backoff(run, error, &mut progress),
+            }
+        }
+        for reply in self.stages.step(&self.source, &self.view, self.policy.max_stage_visits_per_step).await {
+            match reply {
+                Ok(()) => progress.removed_stages += 1,
+                Err(issue) => progress.shard_errors.push(issue),
             }
         }
         for _ in 0..self.policy.max_retirements_per_step.min(self.retirement_queue.len()) {
@@ -286,6 +308,7 @@ impl OwnerState {
                     self.retirement_cursor.insert(run, index + 1);
                 }
                 Ok(Retirement::Deleted) => {
+                    self.retirement_cursor.insert(run, index + 1);
                     progress.retired_entries += 1;
                 }
                 Ok(Retirement::Deferred) => (),
@@ -310,54 +333,35 @@ impl OwnerState {
     }
 
     async fn prepare(&self, run: CaptureId) -> Result<Option<Prepared>> {
-        self.source.open_run(run)?;
-        if !registered(&self.source, &self.view.dataset, run).await? {
-            // The UUID directory can become visible before the first manifest.
-            if inventory(&self.source, run, 0)?.count != 0 && !registered(&self.source, &self.view.dataset, run).await? {
-                return Err(integrity("WAL objects exist without native registration"));
-            }
-            return Ok(None);
-        }
         let previous = self.view.coverage(run);
-        let tailer = self.source.wal_tailer(run).await?;
-        let mut positions = Vec::new();
-        let mut pos = previous.through_entry;
-        for _ in 0..MAX_POSITIONS {
-            let Some(next) = pos.checked_add(1) else {
-                return Ok(None);
-            };
-            let Some(wal) = read_next(&self.source, &tailer, run, next, previous.through_seq).await? else {
-                return Ok(None);
-            };
-            pos = next;
-            positions.push(wal.position);
-            if wal.rows.is_empty() {
-                continue;
-            }
-            let row_count = wal.position.row_count;
-            let receipt = ArchiveReceipt {
-                source_id: self.source.id(),
-                run,
-                previous,
-                positions,
-                through: ArchiveCoverage {
-                    through_seq: previous.through_seq + row_count,
-                    through_entry: pos,
-                },
-                row_count,
-                archived_us: utc_us()?,
-                digest: digest_rows(&wal.rows),
-            };
-            receipt.validate(self.source.id(), previous)?;
-            // Copy exact typed WAL arrays. No projection or re-encoding.
-            let batches = wal.batches;
-            return Ok(Some(Prepared {
-                receipt,
-                batches,
-                rows: wal.rows,
-            }));
-        }
-        Err(integrity("too many consecutive empty WAL fences"))
+        let Some(next) = previous.through_entry.checked_add(1).and_then(NonZeroU64::new) else {
+            return Ok(None);
+        };
+        let wal = match self.source.read_hot(run, next, previous.through_seq).await? {
+            HotRead::Entry(wal) => wal,
+            HotRead::Unregistered(_) | HotRead::IdleTip => return Ok(None),
+            // Owner holds the maintenance lock; nothing can retire into a
+            // newer pin between its archive read and this second open.
+            HotRead::SuccessorEvidence { .. } => return Err(integrity(format!("uncovered WAL hole at entry {next}"))),
+        };
+        let position = wal.position();
+        let row_count = position.row_count;
+        let receipt = ArchiveReceipt {
+            source_id: self.source.id(),
+            run,
+            previous,
+            positions: vec![position],
+            through: ArchiveCoverage {
+                through_seq: previous.through_seq + row_count,
+                through_entry: next.get(),
+            },
+            row_count,
+            archived_us: utc_us()?,
+            digest: digest_rows(wal.rows()),
+        };
+        receipt.validate(self.source.id(), previous)?;
+        let (rows, batches) = wal.into_parts();
+        Ok(Some(Prepared { receipt, rows, batches }))
     }
 
     async fn append(&mut self, prepared: Prepared) -> Result<Result<u64>> {
@@ -384,6 +388,7 @@ impl OwnerState {
             pending.acknowledged = reply.is_ok();
         }
         self.view = self.view.refresh().await?;
+        self.next_audit = Instant::now() + AUTHORITATIVE_POLL;
         match self.resolve_pending().await? {
             Some(count) => Ok(Ok(count)),
             None => Ok(Err(reply.err().ok_or_else(|| integrity("append reply without a verified commit"))?.into())),
@@ -410,7 +415,12 @@ impl OwnerState {
             return Err(integrity("archive append changed its submitted rows"));
         }
         let count = pending.receipt.row_count;
+        let run = pending.receipt.run;
         self.pending = None;
+        if let std::collections::btree_map::Entry::Vacant(e) = self.retirement_cursor.entry(run) {
+            e.insert(0);
+            self.retirement_queue.push_back(run);
+        }
         Ok(Some(count))
     }
 
@@ -421,21 +431,40 @@ impl OwnerState {
             Err(error) => return Ok(Err(error)),
         };
         let now = utc_us()?;
+        let eligible = u128::from(commit.receipt.archived_us)
+            .max(commit.timestamp_us)
+            .saturating_add(self.policy.min_retention.as_nanos().div_ceil(1_000));
+        if u128::from(now) < eligible {
+            return Ok(Ok(Retirement::Deferred));
+        }
+        let run = commit.receipt.run;
+        let guard = match self.source.open_run(run) {
+            Ok(guard) => guard,
+            Err(error) => return Ok(Err(error)),
+        };
+        let locked = match try_exclusive(&guard) {
+            Ok(locked) => locked,
+            Err(error) => return Ok(Err(error)),
+        };
+        if !locked && self.view.commits(run).get(index + 1).is_none() {
+            return Ok(Ok(Retirement::Deferred));
+        }
+        if locked {
+            match quiesced_suffix_is_empty(&self.source, run, self.view.coverage(run)) {
+                Ok(true) => (),
+                Ok(false) => return Ok(Ok(Retirement::Deferred)),
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+        // Establish cheap eligibility before any historical decoding. Before
+        // unlink, insist on fresh archive and exact object evidence as before.
         let fresh = self.view.refresh().await?;
         if fresh.version() != self.view.version() {
             return Err(integrity("base changed under archive ownership"));
         }
         self.view = fresh;
         let (at, archived) = self.view.reverify(commit).await?;
-        // Use the later of the submitted timestamp and actual commit timestamp.
-        let commit_us = at.manifest().timestamp_nanos.div_ceil(1_000);
-        let eligible = u128::from(commit.receipt.archived_us)
-            .max(commit_us)
-            .saturating_add(self.policy.min_retention.as_nanos().div_ceil(1_000));
-        if u128::from(now) < eligible {
-            return Ok(Ok(Retirement::Deferred));
-        }
-        let result = self.retire_checked(index, commit, position, &at, &archived).await;
+        let result = self.retire_checked(index, commit, position, &at, &archived, (&guard, locked)).await;
         match result {
             Err(RetireError::Archive(error)) => Err(error),
             Err(RetireError::Shard(error)) => Ok(Err(error)),
@@ -450,27 +479,20 @@ impl OwnerState {
         position: ArchivePosition,
         at: &Dataset,
         archived: &Rows,
+        (guard, locked): (&File, bool),
     ) -> std::result::Result<Retirement, RetireError> {
         let receipt = &commit.receipt;
         let run = receipt.run;
-        let guard = self.source.open_run(run)?;
-        if !registered(&self.source, &self.view.dataset, run).await? {
+        self.source.original_guard(run, guard)?;
+        if self.source.run_registration(run).await? != RunRegistration::Registered {
             return Err(integrity("covered WAL lacks native registration").into());
         }
         let tailer = self.source.wal_tailer(run).await?;
-        let locked = try_exclusive(&guard)?;
         if locked {
             // Take the inventory only while holding the original reservation
             // inode exclusively. Native cursor hints cannot prove a physical tip.
-            if !registered(&self.source, &self.view.dataset, run).await? {
-                return Err(integrity("quiesced WAL registration vanished").into());
-            }
             let through = self.view.coverage(run);
-            if !quiesced_suffix_is_empty(&self.source, &tailer, run, through).await? {
-                return Ok(Retirement::Deferred);
-            }
-        } else if position.entry < receipt.through.through_entry {
-            if !prove_live_successor(&self.source, &tailer, receipt, archived, position.entry + 1).await? {
+            if !quiesced_suffix_is_empty(&self.source, run, through)? {
                 return Ok(Retirement::Deferred);
             }
         } else {
@@ -478,9 +500,11 @@ impl OwnerState {
                 return Ok(Retirement::Deferred);
             };
             let (_, rows) = self.view.reverify(next).await.map_err(RetireError::Archive)?;
-            if !prove_live_successor(&self.source, &tailer, &next.receipt, &rows, next.receipt.previous.through_entry + 1).await? {
+            let next_position = &next.receipt.positions[0];
+            let Some(successor) = read_wal(&self.source, &tailer, run, next_position.entry, next.receipt.previous.through_seq).await? else {
                 return Ok(Retirement::Deferred);
-            }
+            };
+            compare_wal(next_position, &rows, &successor)?;
         }
 
         sync_commit(&self.source, at, commit).map_err(RetireError::Archive)?;
@@ -488,10 +512,11 @@ impl OwnerState {
         let retained = read_wal(&self.source, &tailer, run, position.entry, receipt.previous.through_seq)
             .await?
             .ok_or_else(|| integrity("WAL candidate vanished during verification"))?;
-        compare_wal(receipt, &position, archived, &retained)?;
+        compare_wal(&position, archived, &retained)?;
         #[cfg(test)]
         self.cut_at(ArchiveCut::BeforeUnlink).map_err(RetireError::Archive)?;
         let path = self.source.wal_file(run, position.entry);
+        self.source.original_guard(run, guard)?;
         let recheck = wal_object(&self.source, run, position.entry)?.ok_or_else(|| integrity("WAL candidate vanished before unlink"))?;
         if !same_object(&sample, &recheck) {
             return Err(integrity("WAL candidate changed before unlink").into());
@@ -500,7 +525,6 @@ impl OwnerState {
         #[cfg(test)]
         self.cut_at(ArchiveCut::AfterUnlink).map_err(RetireError::Archive)?;
         sync_dir(wal_dir(&path)).map_err(RetireError::Archive)?;
-        drop(guard);
         Ok(Retirement::Deleted)
     }
 }
@@ -544,204 +568,23 @@ fn utc_us() -> Result<u64> {
         .ok_or_else(|| invalid("archive UTC clock unavailable"))
 }
 
-struct CheckedWal {
-    position: ArchivePosition,
-    rows: Rows,
-    batches: Vec<RecordBatch>,
-}
-
-async fn read_wal(source: &Source, tailer: &WalTailer, run: CaptureId, entry: u64, after_seq: u64) -> Result<Option<CheckedWal>> {
-    let Some(object) = wal_object(source, run, entry)? else {
-        return Ok(None);
-    };
-    if object.len() > MAX_WAL_OBJECT_BYTES {
-        return Err(integrity("native WAL object exceeds its IPC size limit"));
-    }
-    let Some(wal) = tailer.read_entry(entry).await? else {
-        return Ok(None);
-    };
-    if wal.shard_id != run.0 || wal.entry_position != entry || wal.writer_epoch != EPOCH {
-        return Err(integrity("unexpected WAL shard, position, or writer epoch"));
-    }
-    let mut rows = Vec::new();
-    let mut seq = after_seq;
-    for batch in &wal.batches {
-        if batch.schema_ref() != source.schema() {
-            return Err(integrity("WAL data schema differs from source schema"));
-        }
-        if batch.num_rows() == 0 {
-            return Err(integrity("empty batch in WAL data entry"));
-        }
-        if (rows.len() as u64).saturating_add(batch.num_rows() as u64) > MAX_ENTRY_ROWS {
-            return Err(integrity("native WAL entry exceeds its row limit"));
-        }
-        let decoded = source.layout().decode(batch).map_err(|_| integrity("invalid WAL row or schema"))?;
-        for (key, row) in decoded {
-            seq = seq.checked_add(1).ok_or_else(|| integrity("WAL sequence overflow"))?;
-            if key.capture_id != run || key.producer_seq.get() != seq {
-                return Err(integrity("WAL row is outside its run's next contiguous sequence"));
-            }
-            rows.push((key, row));
-        }
-    }
-    Ok(Some(CheckedWal {
-        position: ArchivePosition {
-            entry,
-            epoch: wal.writer_epoch,
-            row_count: seq - after_seq,
-        },
-        rows,
-        batches: wal.batches,
-    }))
-}
-
-fn compare_wal(receipt: &ArchiveReceipt, position: &ArchivePosition, archived: &Rows, retained: &CheckedWal) -> Result<()> {
-    if retained.position != *position || (position.entry == receipt.through.through_entry && !equal_rows(archived, &retained.rows)) {
+fn compare_wal(position: &ArchivePosition, archived: &Rows, retained: &HotEntry) -> Result<()> {
+    if retained.position() != *position || !equal_rows(archived, retained.rows()) {
         return Err(integrity("retained WAL does not match its verified archive receipt"));
     }
     Ok(())
 }
 
-fn equal_rows(a: &Rows, b: &Rows) -> bool {
+fn equal_rows(a: &[(crate::Occurrence, crate::Observation)], b: &[(crate::Occurrence, crate::Observation)]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|((ka, a), (kb, b))| ka == kb && row_bytes(*ka, a) == row_bytes(*kb, b))
 }
 
-async fn registered(source: &Source, dataset: &Dataset, run: CaptureId) -> Result<bool> {
-    if !wal_dir_present(source, &source.path().join("_mem_wal").join(run.to_string()).join("manifest"))? {
-        return Ok(false);
-    }
-    let store = ShardManifestStore::new(dataset.object_store(None).await?, &dataset.branch_location().path, run.0, 2);
-    let Some(manifest) = store.latest().await? else {
-        return Ok(false);
-    };
-    if manifest.shard_id != run.0
-        || manifest.shard_spec_id != 0
-        || manifest.writer_epoch != EPOCH
-        || !manifest.shard_field_values.is_empty()
-        || !manifest.sstables.is_empty()
-        || manifest.current_generation != 1
-        || manifest.replay_after_wal_entry_position != 0
-        || manifest.status != ShardStatus::Active
-    {
-        return Err(integrity("unexpected native WAL-only registration"));
-    }
-    Ok(true)
-}
-
-async fn read_next(source: &Source, tailer: &WalTailer, run: CaptureId, entry: u64, after_seq: u64) -> Result<Option<CheckedWal>> {
-    let wal = read_wal(source, tailer, run, entry, after_seq).await?;
-    if wal.is_some() {
-        return Ok(wal);
-    }
-    let suffix = inventory(source, run, entry - 1)?;
-    if suffix.count == 0 {
-        return Ok(None);
-    }
-    // A live writer may land both entries between the first read and listing.
-    if let Some(wal) = read_wal(source, tailer, run, entry, after_seq).await? {
-        return Ok(Some(wal));
-    }
-    Err(integrity(format!("uncovered WAL hole at entry {entry}")))
-}
-
-async fn prove_live_successor(source: &Source, tailer: &WalTailer, receipt: &ArchiveReceipt, rows: &Rows, first: u64) -> Result<bool> {
-    for position in receipt.positions.iter().filter(|p| p.entry >= first) {
-        let Some(wal) = read_wal(source, tailer, receipt.run, position.entry, receipt.previous.through_seq).await? else {
-            return Ok(false);
-        };
-        compare_wal(receipt, position, rows, &wal)?;
-        if position.row_count > 0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-async fn quiesced_suffix_is_empty(source: &Source, tailer: &WalTailer, run: CaptureId, through: ArchiveCoverage) -> Result<bool> {
+fn quiesced_suffix_is_empty(source: &Source, run: CaptureId, through: ArchiveCoverage) -> Result<bool> {
     let suffix = inventory(source, run, through.through_entry)?;
     if suffix.count != suffix.max - through.through_entry {
         return Err(integrity("quiesced shard contains an uncovered WAL hole"));
     }
-    if suffix.count >= MAX_POSITIONS as u64 {
-        return Ok(false);
-    }
-    // Allow an inspectable trailing fence, but never remove it. In particular,
-    // defer in the presence of any uncovered data; it must be archived first.
-    for entry in (through.through_entry..suffix.max).map(|p| p + 1) {
-        let wal = read_wal(source, tailer, run, entry, through.through_seq)
-            .await?
-            .ok_or_else(|| integrity("quiesced WAL object vanished after inventory"))?;
-        if !wal.rows.is_empty() {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-struct Inventory {
-    count: u64,
-    max: u64,
-}
-
-fn inventory(source: &Source, run: CaptureId, through: u64) -> Result<Inventory> {
-    let path = source.wal_file(run, 1);
-    let dir = wal_dir(&path);
-    let mut found = Inventory { count: 0, max: through };
-    if !wal_dir_present(source, dir)? {
-        return Ok(found);
-    }
-    for file in fs::read_dir(dir)? {
-        let file = file?;
-        let name = file.file_name();
-        let Some(pos) = name.to_str().and_then(physical_position) else {
-            continue;
-        };
-        if !file.file_type()?.is_file() {
-            return Err(integrity("non-regular canonical WAL path"));
-        }
-        if pos > through {
-            found.count += 1;
-            found.max = found.max.max(pos);
-        }
-    }
-    Ok(found)
-}
-
-fn physical_position(name: &str) -> Option<u64> {
-    let pos = parse_bit_reversed_filename(name)?;
-    (pos > 0 && wal_entry_filename(pos) == name).then_some(pos)
-}
-
-fn wal_dir(path: &Path) -> &Path {
-    path.parent().expect("source constructs exact WAL path")
-}
-
-fn wal_dir_present(source: &Source, dir: &Path) -> Result<bool> {
-    let relative = dir.strip_prefix(source.path()).map_err(|_| integrity("WAL path outside its source"))?;
-    let mut path = source.path().to_path_buf();
-    for part in relative.components() {
-        path.push(part);
-        match fs::symlink_metadata(&path) {
-            Ok(m) if m.is_dir() => (),
-            Ok(_) => return Err(integrity("non-directory in native WAL path")),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(true)
-}
-
-fn wal_object(source: &Source, run: CaptureId, entry: u64) -> Result<Option<Metadata>> {
-    let path = source.wal_file(run, entry);
-    if !wal_dir_present(source, wal_dir(&path))? {
-        return Ok(None);
-    }
-    match fs::symlink_metadata(&path) {
-        Ok(m) if m.is_file() => Ok(Some(m)),
-        Ok(_) => Err(integrity("non-regular canonical WAL object")),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
+    Ok(suffix.count == 0)
 }
 
 fn first_present(source: &Source, receipt: &ArchiveReceipt) -> Result<Option<ArchivePosition>> {
@@ -751,12 +594,6 @@ fn first_present(source: &Source, receipt: &ArchiveReceipt) -> Result<Option<Arc
         }
     }
     Ok(None)
-}
-
-fn same_object(a: &Metadata, b: &Metadata) -> bool {
-    // The local create-only protocol never replaces or modifies visible WAL.
-    // Link count/ctime may change when the appender retires its staging alias.
-    a.dev() == b.dev() && a.ino() == b.ino() && a.len() == b.len() && a.mtime() == b.mtime() && a.mtime_nsec() == b.mtime_nsec()
 }
 
 fn sync_commit(source: &Source, at: &Dataset, commit: &Commit) -> Result<()> {

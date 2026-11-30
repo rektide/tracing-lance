@@ -4,12 +4,12 @@ mod mapping;
 mod worker;
 
 pub use capture::CaptureLayer;
-pub use mapping::{FieldDiagnostic, FieldWriter, InputField, MessageMode, ObservationView, default_opaque_field_formatter};
+pub use mapping::{FieldDiagnostic, FieldWriter, InputField, MessageMode, ObservationView, SlotError, default_opaque_field_formatter};
 pub use tracing_lance_native::{
-    ArchiveCoverage, ArchiveOwner, ArchivePolicy, ArchivePosition, ArchiveProgress, ArchiveReceipt, ArchiveView, CaptureId, FieldItem, FieldLayout, FieldValue,
-    Observation, Occurrence, SourceId, SpanKey, TableLayout,
+    ArchiveCoverage, ArchiveOwner, ArchivePolicy, ArchivePosition, ArchiveProgress, ArchiveReceipt, ArchiveView, CaptureId, ChangeProbe, FieldItem,
+    FieldLayout, FieldValue, HotEntry, HotRead, Observation, Occurrence, RunDiscovery, RunIssue, RunRegistration, SourceId, SpanKey, TableLayout,
 };
-pub use worker::{Control, DropCounts, FieldCounts, ProducerConfig, Progress, PublicationFailure};
+pub use worker::{Control, DropCounts, FieldCounts, ProducerConfig, Progress, PublicationCause, PublicationFailure};
 
 use std::{
     ops::Deref,

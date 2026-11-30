@@ -13,9 +13,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(target: "my_app", job = 7_u64, "finished");
     });
     let durable = control.flush_wal()?;
-    assert_eq!(durable.through_seq, 1);
+    let drops = control.drop_counts();
+    let fields = control.field_counts();
     control.shutdown()?;
-    println!("durable={durable:?}");
+    println!("durable={durable:?} drops={drops:?} fields={fields:?}");
 
     let mut archive = ArchiveOwner::open(&source, ArchivePolicy::default())?;
     let step = archive.step()?;
@@ -27,6 +28,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok::<_, Box<dyn std::error::Error>>(base.count_rows(Some(filter)).await?)
     })?;
     println!("base_events={count}");
-    assert_eq!(count, 1);
+    // This run contains only events. A callback dropped at admission never
+    // received a sequence, so compare with the barrier, not the emit count.
+    assert_eq!(count as u64, durable.through_seq);
     Ok(())
 }

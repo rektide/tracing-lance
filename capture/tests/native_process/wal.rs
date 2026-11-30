@@ -61,7 +61,9 @@ impl Witness {
     async fn accept(&mut self, source: &Source, prior_a: Option<CaptureId>, a_len: usize, b_len: usize, hot: bool) -> (CaptureId, Option<CaptureId>) {
         let expected_runs = if b_len == 0 { 1 } else { 2 };
         loop {
-            for run in source.discover_runs().await.unwrap() {
+            let discovered = source.discover_runs().await.unwrap();
+            assert!(discovered.issues.is_empty());
+            for run in discovered.runs {
                 if let std::collections::btree_map::Entry::Vacant(entry) = self.0.entry(run) {
                     entry.insert(Follow::open(source, run).await);
                 }

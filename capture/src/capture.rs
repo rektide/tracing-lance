@@ -29,14 +29,14 @@ fn next(counter: &AtomicU64) -> Option<NonZeroU64> {
 }
 
 thread_local! {
-    static ACTIVE: Cell<Option<CaptureId>> = const { Cell::new(None) };
+    static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static THREAD: Option<NonZeroU64> = next(&NEXT_THREAD);
 }
 
-struct Guard(Option<CaptureId>);
+pub(crate) struct Guard(bool);
 impl Guard {
-    fn enter(run: CaptureId) -> Self {
-        Self(ACTIVE.replace(Some(run)))
+    pub(crate) fn enter() -> Self {
+        Self(ACTIVE.replace(true))
     }
 }
 impl Drop for Guard {
@@ -74,7 +74,7 @@ impl CaptureLayer {
     fn suppressed(&self) -> bool {
         // One layer per Registry; suppress across explicitly nested Registry
         // dispatches as well, which prevents an A->B->A formatter cycle.
-        ACTIVE.try_with(|v| v.get().is_some()).unwrap_or(true)
+        ACTIVE.try_with(Cell::get).unwrap_or(true)
     }
 
     fn wanted(&self, metadata: &Metadata<'_>) -> bool {
@@ -107,7 +107,7 @@ impl CaptureLayer {
         {
             return self.sink.reject(DropReason::RejectedPayload);
         }
-        let _guard = Guard::enter(self.run);
+        let _guard = Guard::enter();
         let mut inputs = Inputs::default();
         record(&mut inputs);
         if inputs.bad {

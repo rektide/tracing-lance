@@ -25,6 +25,7 @@ pub(super) fn owner(source: &Source, gate: &mut Gate) {
         min_retention: Duration::ZERO,
         max_entries_per_step: 1,
         max_retirements_per_step: 2,
+        max_stage_visits_per_step: 16,
     };
     let mut owner = ArchiveOwner::open(source, policy).unwrap();
     reply("owner-ready", "");
@@ -35,10 +36,11 @@ pub(super) fn owner(source: &Source, gate: &mut Gate) {
     // pass. No producer UUIDs were passed to this process.
     let ((a, last_a), (c, last_c, pid_c)) = rt.block_on(async {
         assert_base_empty(source).await;
-        let runs = source.discover_runs().await.unwrap();
-        assert_eq!(runs.len(), 2);
+        let discovered = source.discover_runs().await.unwrap();
+        assert!(discovered.issues.is_empty());
+        assert_eq!(discovered.runs.len(), 2);
         let (mut a, mut c) = (None, None);
-        for run in runs {
+        for run in discovered.runs {
             let mut follow = Follow::open(source, run).await;
             while follow.poll(source).await {
                 assert!(follow.rows.len() <= C_ROWS);

@@ -1,12 +1,14 @@
 //! Shared local source binding and observation format for native tracing-lance.
 mod archive;
 mod source;
+mod wal;
 mod wire;
 
 pub use archive::{
     ArchiveCoverage, ArchiveOwner, ArchivePolicy, ArchivePosition, ArchiveProgress, ArchiveReceipt, ArchiveShardError, ArchiveView, RECEIPT_KEY,
 };
-pub use source::Source;
+pub use source::{ChangeProbe, Source};
+pub use wal::{HotEntry, HotRead, RunDiscovery, RunIssue, RunRegistration};
 pub use wire::{FieldItem, FieldLayout, FieldValue, MAX_BYTES, MAX_FIELD_NAME, MAX_FIELDS, MAX_PAYLOAD, MAX_TEXT, Observation, TableLayout};
 
 use serde::{Deserialize, Serialize};

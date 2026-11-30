@@ -285,7 +285,7 @@ pub(super) fn check_archive_a(rows: &[Observation]) {
     callback(row, "span_open", "unclosed");
     assert!(row.span_id.is_some());
     assert!(row.thread_id.is_some());
-    assert_eq!((row.parent_id, row.related, row.pid, row.captured_us), (None, None, None, 12));
+    assert_eq!((row.parent_id, row.related, row.captured_us), (None, None, 12));
     fields(row, &[]);
 }
 
@@ -301,7 +301,7 @@ pub(super) fn check_c(rows: &[Observation]) -> u64 {
             (None, None, None, None)
         );
     }
-    assert_eq!(start.captured_us, 30);
+    assert_eq!((start.captured_us, stop.captured_us), (30, 30));
     let pid = match start.fields.first().map(|f| &f.value) {
         Some(U64(pid)) => *pid,
         _ => panic!("start marker must contain an opt-in PID"),
@@ -309,7 +309,7 @@ pub(super) fn check_c(rows: &[Observation]) -> u64 {
     fields(start, &[("process.pid", U64(pid))]);
     fields(stop, &[]);
     for row in rows {
-        assert_eq!((row.span_id, row.parent_id, row.related, row.pid), (None, None, None, None));
+        assert_eq!((row.span_id, row.parent_id, row.related), (None, None, None));
     }
     callback(typed, "event", "typed");
     callback(empty, "event", "empty");
@@ -413,7 +413,6 @@ pub(super) fn check_a(run: CaptureId, rows: &[Observation]) {
             i + 1
         );
         assert_eq!(row.thread_id, Some(if (15..=17).contains(&i) { worker } else { main }));
-        assert_eq!(row.pid, None);
         assert_eq!(row.captured_us, if i < 21 { 40 } else { 7 });
         let expected_fields = match i {
             0 => vec![("label", Text("root".into()))],
@@ -430,8 +429,8 @@ pub(super) fn check_a(run: CaptureId, rows: &[Observation]) {
     for (i, row) in rows[A_PREFIX..].iter().enumerate() {
         callback(row, "event", "hot");
         assert_eq!(
-            (row.span_id, row.parent_id, row.related, row.thread_id, row.pid, row.captured_us),
-            (None, Some(victim), None, hot_thread, None, 7)
+            (row.span_id, row.parent_id, row.related, row.thread_id, row.captured_us),
+            (None, Some(victim), None, hot_thread, 7)
         );
         fields(row, &[("n", U64(i as u64 + 1))]);
     }
@@ -441,7 +440,7 @@ pub(super) fn check_b(rows: &[Observation]) {
     let main: NonZeroU64 = rows[0].thread_id.expect("B emitter thread");
     for (i, row) in rows.iter().enumerate() {
         callback(row, "event", "b");
-        assert_eq!((row.span_id, row.parent_id, row.related, row.pid), (None, None, None, None));
+        assert_eq!((row.span_id, row.parent_id, row.related), (None, None, None));
         assert_eq!((row.captured_us, row.thread_id), (20, Some(main)));
         fields(row, &[("step", FieldValue::U64(i as u64 + 1))]);
     }

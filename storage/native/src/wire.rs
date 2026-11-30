@@ -30,7 +30,6 @@ pub struct Observation {
     pub parent_id: Option<NonZeroU64>,
     pub related: Option<SpanKey>,
     pub thread_id: Option<NonZeroU64>,
-    pub pid: Option<u32>,
     pub fields: Vec<FieldItem>,
 }
 
@@ -138,10 +137,18 @@ impl FieldLayout {
     }
 
     pub fn accepts(&self, slot: &str, value: &FieldValue) -> bool {
+        self.matches_slot_type(slot, value)
+            && match value {
+                FieldValue::Decimal128(n, p, _) => 10_u128.checked_pow(u32::from(*p)).is_some_and(|limit| n.unsigned_abs() < limit),
+                _ => true,
+            }
+    }
+
+    /// Check slot/type compatibility without testing the decimal coefficient's precision.
+    pub fn matches_slot_type(&self, slot: &str, value: &FieldValue) -> bool {
         let correct_tag = match (slot, value) {
             ("i128", FieldValue::I128(_)) | ("u128", FieldValue::U128(_)) | ("omitted", FieldValue::Omitted(_)) => true,
             ("i128" | "u128" | "omitted", _) | (_, FieldValue::I128(_) | FieldValue::U128(_) | FieldValue::Omitted(_)) => false,
-            (_, FieldValue::Decimal128(n, p, _)) => 10_u128.checked_pow(u32::from(*p)).is_some_and(|limit| n.unsigned_abs() < limit),
             _ => true,
         };
         correct_tag && self.slot_type(slot) == Some(&value.data_type())
@@ -157,7 +164,7 @@ impl Default for TableLayout {
     }
 }
 
-const CORE: [(&str, T, bool); 16] = [
+const CORE: [(&str, T, bool); 15] = [
     ("capture_id", T::Utf8, false),
     ("producer_seq", T::UInt64, false),
     ("captured_us", T::UInt64, false),
@@ -173,14 +180,20 @@ const CORE: [(&str, T, bool); 16] = [
     ("related_capture_id", T::Utf8, true),
     ("related_span_id", T::UInt64, true),
     ("thread_id", T::UInt64, true),
-    ("pid", T::UInt32, true),
 ];
+const FIELDS: usize = CORE.len();
 
 impl TableLayout {
+    /// The stock slots plus any custom typed slots.
     pub fn list_struct(custom: impl IntoIterator<Item = Field>) -> Result<Self> {
+        Self::list_struct_slots(STOCK.into_iter().map(|(name, ty)| Field::new(name, ty, true)).chain(custom))
+    }
+
+    /// Exactly the given nullable value slots, in order, after the required `name`.
+    /// No stock slots (including `omitted`) are added implicitly.
+    pub fn list_struct_slots(slots: impl IntoIterator<Item = Field>) -> Result<Self> {
         let mut children = vec![Field::new("name", T::Utf8, false)];
-        children.extend(STOCK.into_iter().map(|(name, ty)| Field::new(name, ty, true)));
-        for f in custom {
+        for f in slots {
             if children.len() == 32 {
                 return Err(invalid("more than 32 field-layout children"));
             }
@@ -208,15 +221,19 @@ impl TableLayout {
 
     pub fn schema(&self) -> Schema {
         let mut fields: Vec<Field> = CORE.into_iter().map(|(name, ty, nullable)| Field::new(name, ty, nullable)).collect();
-        fields.push(match &self.0 {
-            FieldLayout::ListStruct(children) => Field::new_list("fields", Field::new("item", T::Struct(children.clone()), false), false),
-            FieldLayout::TaggedJsonb => json_field("fields", false),
-        });
+        fields.push(self.fields_column());
         Schema::new(fields)
     }
 
+    fn fields_column(&self) -> Field {
+        match &self.0 {
+            FieldLayout::ListStruct(children) => Field::new_list("fields", Field::new("item", T::Struct(children.clone()), false), false),
+            FieldLayout::TaggedJsonb => json_field("fields", false),
+        }
+    }
+
     fn validate_children(children: &Fields) -> Result<()> {
-        if !(10..=32).contains(&children.len()) || *children[0] != Field::new("name", T::Utf8, false) {
+        if !(2..=32).contains(&children.len()) || *children[0] != Field::new("name", T::Utf8, false) {
             return Err(invalid("fields.item.name or child count"));
         }
         let mut names = HashSet::new();
@@ -229,6 +246,9 @@ impl TableLayout {
                 continue;
             }
             let ty = child.data_type();
+            if STOCK.iter().any(|(stock, stock_ty)| stock == name && stock_ty != ty) {
+                return Err(invalid(format!("incompatible fields.{name}")));
+            }
             if !child.is_nullable()
                 || !match ty {
                     T::Utf8 | T::Boolean | T::Int64 | T::UInt64 | T::Float64 | T::Binary => true,
@@ -239,16 +259,11 @@ impl TableLayout {
                 return Err(invalid(format!("unsupported fields.{name}: {ty:?}")));
             }
         }
-        for (name, ty) in STOCK {
-            if !children.iter().any(|f| f.name() == name && f.data_type() == &ty) {
-                return Err(invalid(format!("missing or incompatible fields.{name}")));
-            }
-        }
         Ok(())
     }
 
     pub fn bind(schema: &Schema) -> Result<Self> {
-        if schema.fields.len() != 17 {
+        if schema.fields.len() != FIELDS + 1 {
             return Err(invalid("trace column count"));
         }
         for (f, (name, ty, nullable)) in schema.fields.iter().zip(CORE) {
@@ -256,7 +271,7 @@ impl TableLayout {
                 return Err(invalid(format!("incompatible {name}")));
             }
         }
-        let f = schema.field(16);
+        let f = schema.field(FIELDS);
         if f.name() != "fields" || f.is_nullable() {
             return Err(invalid("incompatible fields column"));
         }
@@ -310,6 +325,14 @@ impl TableLayout {
     }
 
     pub fn encode(&self, schema: SchemaRef, run: CaptureId, first: NonZeroU64, rows: &[Observation]) -> Result<RecordBatch> {
+        if !schema.fields.get(FIELDS).is_some_and(|field| **field == self.fields_column()) {
+            return Err(invalid("fields array schema"));
+        }
+        // Avoid encoding an unknown slot as an all-null item, or coercing a
+        // mismatched logical tag through a shared physical representation.
+        if rows.iter().flat_map(|row| &row.fields).any(|f| !self.0.accepts(&f.slot, &f.value)) {
+            return Err(invalid("observation field slot"));
+        }
         let seq = (0..rows.len())
             .map(|offset| first.get().checked_add(offset as u64).ok_or_else(|| invalid("sequence overflow")))
             .collect::<Result<Vec<_>>>()?;
@@ -340,11 +363,10 @@ impl TableLayout {
             Arc::new(StringArray::from_iter(rows.iter().map(|r| r.related.map(|s| s.capture_id.to_string())))),
             nums!(UInt64Array, |r| r.related.map(|s| s.span_id.get())),
             nums!(UInt64Array, |r| r.thread_id.map(NonZeroU64::get)),
-            nums!(UInt32Array, |r| r.pid),
             match &self.0 {
                 FieldLayout::TaggedJsonb => Arc::new(JsonArray::try_from_iter(rows.iter().map(|r| Some(tagged_json(r))))?.into_inner()),
                 FieldLayout::ListStruct(children) => {
-                    let T::List(item) = schema.field(16).data_type() else {
+                    let T::List(item) = schema.field(FIELDS).data_type() else {
                         return Err(invalid("fields array schema"));
                     };
                     encode_list(item, children, rows)?
@@ -358,14 +380,14 @@ impl TableLayout {
         let schema = batch.schema();
         // Lance scans may expose JSON as the arrow.json text extension.
         let layout = if self.0 == FieldLayout::TaggedJsonb
-            && schema.fields.len() == 17
-            && schema.field(16).name() == "fields"
-            && !schema.field(16).is_nullable()
-            && schema.field(16).metadata().get("ARROW:extension:name").is_some_and(|s| s == "arrow.json")
-            && matches!(schema.field(16).data_type(), T::Utf8 | T::LargeUtf8 | T::Utf8View)
+            && schema.fields.len() == FIELDS + 1
+            && schema.field(FIELDS).name() == "fields"
+            && !schema.field(FIELDS).is_nullable()
+            && schema.field(FIELDS).metadata().get("ARROW:extension:name").is_some_and(|s| s == "arrow.json")
+            && matches!(schema.field(FIELDS).data_type(), T::Utf8 | T::LargeUtf8 | T::Utf8View)
         {
             let mut fields = schema.fields.to_vec();
-            fields[16] = Arc::new(json_field("fields", false));
+            fields[FIELDS] = Arc::new(json_field("fields", false));
             Self::bind(&Schema::new(fields))?
         } else {
             Self::bind(&schema)?
@@ -395,10 +417,9 @@ impl TableLayout {
         let related_run = col!(12, StringArray);
         let related_span = col!(13, UInt64Array);
         let thread = col!(14, UInt64Array);
-        let pid = col!(15, UInt32Array);
         (0..batch.num_rows())
             .map(|i| {
-                if capture.is_null(i) || seq.is_null(i) || time.is_null(i) || kind.is_null(i) || batch.column(16).is_null(i) {
+                if capture.is_null(i) || seq.is_null(i) || time.is_null(i) || kind.is_null(i) || batch.column(FIELDS).is_null(i) {
                     return Err(integrity("null required column"));
                 }
                 let capture_id = canonical_run(capture.value(i))?;
@@ -413,9 +434,9 @@ impl TableLayout {
                     _ => return Err(integrity("partial related endpoint")),
                 };
                 let fields = match &self.0 {
-                    FieldLayout::ListStruct(children) => decode_list(down::<ListArray>(batch.column(16).as_ref())?, children, i)?,
+                    FieldLayout::ListStruct(children) => decode_list(down::<ListArray>(batch.column(FIELDS).as_ref())?, children, i)?,
                     FieldLayout::TaggedJsonb => {
-                        let a = batch.column(16).as_ref();
+                        let a = batch.column(FIELDS).as_ref();
                         let decoded;
                         let doc = match a.data_type() {
                             T::LargeBinary => {
@@ -447,7 +468,6 @@ impl TableLayout {
                     parent_id: key(parent)?,
                     related,
                     thread_id: key(thread)?,
-                    pid: (!pid.is_null(i)).then(|| pid.value(i)),
                     fields,
                 };
                 self.validate_payload(&row).map_err(|_| integrity("invalid observation payload"))?;
@@ -667,7 +687,7 @@ fn decode_tagged(doc: &str) -> Result<Vec<FieldItem>> {
 /// Canonical logical representation, independent of field codec and scan batch boundaries.
 pub(crate) fn digest_rows(rows: &[(Occurrence, Observation)]) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"tracing-lance/logical-observations/1\0");
+    hash.update(b"tracing-lance/logical-observations/2\0");
     for (key, row) in rows {
         let bytes = row_bytes(*key, row);
         hash.update((bytes.len() as u64).to_le_bytes());
@@ -712,7 +732,6 @@ pub(crate) fn row_bytes(key: Occurrence, row: &Observation) -> Vec<u8> {
         bytes.extend(token(key.span_id));
     }
     opt!(row.thread_id, token);
-    opt!(row.pid, u32::to_le_bytes);
     bytes.extend((row.fields.len() as u64).to_le_bytes());
     for field in &row.fields {
         chunk(&mut bytes, field.name.as_bytes());

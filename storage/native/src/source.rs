@@ -4,7 +4,7 @@ use arrow_schema::{Schema, SchemaRef};
 use lance::{
     dataset::{
         Dataset, WriteParams,
-        mem_wal::{DatasetMemWalExt, ShardManifestStore, WalAppender, WalTailer, util::wal_entry_filename},
+        mem_wal::{DatasetMemWalExt, WalAppender, WalTailer, util::wal_entry_filename},
         transaction::Operation,
     },
     index::DatasetIndexExt,
@@ -27,7 +27,30 @@ const FORMAT: &str = "tracing-lance.format";
 const SOURCE: &str = "tracing-lance.source-id";
 const CODEC: &str = "tracing-lance.fields-codec";
 const LOCATION: &str = "tracing-lance.canonical-location";
-const FORMAT_VALUE: &str = "native/1";
+const FORMAT_VALUE: &str = "native/2";
+
+/// Advisory directory-change sample. Equality does not prove unchanged storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangeProbe {
+    archive: DirStamp,
+    membership: Option<DirStamp>,
+    run: Option<RunProbe>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RunProbe {
+    id: CaptureId,
+    manifest: Option<DirStamp>,
+    wal: Option<DirStamp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirStamp {
+    dev: u64,
+    ino: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
 
 /// A previously provisioned table, bound to its expected incarnation and schema.
 #[derive(Clone, Debug)]
@@ -36,6 +59,7 @@ pub struct Source {
     id: SourceId,
     layout: TableLayout,
     schema: SchemaRef,
+    root: (u64, u64),
 }
 
 impl Source {
@@ -61,7 +85,14 @@ impl Source {
             ),
         );
         make_private_dir(&path)?;
-        let source = Self { path, id, layout, schema };
+        let root = root_identity(&path)?;
+        let source = Self {
+            path,
+            id,
+            layout,
+            schema,
+            root,
+        };
         make_private_dir(&source.control())?;
         make_private_dir(&source.control().join("runs"))?;
         create_file(&source.control().join("maintenance.lock"))?.sync_all()?;
@@ -96,7 +127,7 @@ impl Source {
 
     pub async fn open_async(path: &Path, expected: SourceId) -> Result<Self> {
         let path = path.canonicalize()?;
-        check_private_dir(&path)?;
+        let root = root_identity(&path)?;
         let dataset = Dataset::open(path_str(&path)?).await?;
         let schema = Arc::new(Schema::from(dataset.schema()));
         let layout = TableLayout::bind(&schema)?;
@@ -105,6 +136,7 @@ impl Source {
             id: expected,
             layout,
             schema,
+            root,
         };
         source.ensure_dataset(&dataset)?;
         check_private_dir(&source.control())?;
@@ -127,7 +159,7 @@ impl Source {
         &self.schema
     }
 
-    fn uri(&self) -> &str {
+    pub(crate) fn uri(&self) -> &str {
         self.path.to_str().expect("checked local path")
     }
     fn control(&self) -> PathBuf {
@@ -138,12 +170,49 @@ impl Source {
     }
 
     pub async fn open_dataset(&self) -> Result<Dataset> {
+        self.check_bound_root()?;
         if self.path.canonicalize()? != self.path {
             return Err(invalid("table moved"));
         }
         let dataset = Dataset::open(self.uri()).await?;
         self.ensure_dataset(&dataset)?;
         Ok(dataset)
+    }
+
+    pub(crate) fn check_bound_root(&self) -> Result<()> {
+        if root_identity(&self.path)? != self.root {
+            return Err(invalid("source root replaced"));
+        }
+        Ok(())
+    }
+
+    /// Cheap, advisory poll (constant directory stats). Periodically refresh
+    /// the archive and registrations authoritatively even on equal samples.
+    pub fn probe_changes(&self, run: Option<CaptureId>) -> Result<ChangeProbe> {
+        let archive = self.archive_stamp()?;
+        let membership = self.membership_stamp()?;
+        let run = run.map(|id| self.run_probe(id, membership)).transpose()?;
+        Ok(ChangeProbe { archive, membership, run })
+    }
+
+    pub(crate) fn run_probe(&self, id: CaptureId, membership: Option<DirStamp>) -> Result<RunProbe> {
+        let shard = self.shard_dir(id);
+        let (manifest, wal) = if membership.is_some() && dir_stamp(&shard)?.is_some() {
+            (dir_stamp(&shard.join("manifest"))?, dir_stamp(&shard.join("wal"))?)
+        } else {
+            (None, None)
+        };
+        Ok(RunProbe { id, manifest, wal })
+    }
+
+    pub(crate) fn archive_stamp(&self) -> Result<DirStamp> {
+        self.check_bound_root()?;
+        dir_stamp(&self.path.join("_versions"))?.ok_or_else(|| integrity("missing archive version directory"))
+    }
+
+    pub(crate) fn membership_stamp(&self) -> Result<Option<DirStamp>> {
+        self.check_bound_root()?;
+        dir_stamp(&self.path.join("_mem_wal"))
     }
 
     pub(crate) fn ensure_dataset(&self, dataset: &Dataset) -> Result<()> {
@@ -210,25 +279,8 @@ impl Source {
         Ok(())
     }
 
-    /// Native discovery, not a listing of control files. Reservation is checked for each result.
-    pub async fn discover_runs(&self) -> Result<Vec<CaptureId>> {
-        let ds = self.open_dataset().await?;
-        let ids = ds.list_mem_wal_latest_shard_ids().await?;
-        let mut result = Vec::with_capacity(ids.len());
-        let store = ds.object_store(None).await?;
-        let base = ds.branch_location().path;
-        for id in ids {
-            let run = CaptureId(id);
-            self.open_run(run)?;
-            // The local prefix can appear while the native manifest is still
-            // staging. A reserved directory without a manifest is not a run.
-            if ShardManifestStore::new(store.clone(), &base, id, 2).latest().await?.is_some() {
-                result.push(run);
-            }
-        }
-        Ok(result)
-    }
-
+    /// Raw native diagnostic handle; not a verified reader interface.
+    #[doc(hidden)]
     pub async fn wal_tailer(&self, run: CaptureId) -> Result<WalTailer> {
         let (store, base) = ObjectStore::from_uri(self.uri()).await?;
         Ok(WalTailer::new(store, base, run.0))
@@ -294,19 +346,31 @@ impl Source {
         if run.0.get_version_num() != 4 {
             return Err(integrity("native shard is not a v4 run ID"));
         }
+        self.check_registration_root()?;
         open_file(&self.run_path(run)).map_err(|e| match e {
             Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound => integrity("native shard has no permanent reservation"),
             e => e,
         })
     }
 
+    pub(crate) fn check_registration_root(&self) -> Result<()> {
+        check_private_dir(&self.control())?;
+        check_private_dir(&self.control().join("runs"))
+    }
+
     pub(crate) fn maintenance_lock(&self) -> Result<File> {
+        self.check_bound_root()?;
+        check_private_dir(&self.control())?;
         let file = open_file(&self.control().join("maintenance.lock"))?;
         if try_exclusive(&file)? { Ok(file) } else { Err(Error::Busy) }
     }
 
     pub(crate) fn wal_file(&self, run: CaptureId, entry: u64) -> PathBuf {
-        self.path.join("_mem_wal").join(run.to_string()).join("wal").join(wal_entry_filename(entry))
+        self.shard_dir(run).join("wal").join(wal_entry_filename(entry))
+    }
+
+    pub(crate) fn shard_dir(&self, run: CaptureId) -> PathBuf {
+        self.path.join("_mem_wal").join(run.to_string())
     }
 }
 
@@ -321,11 +385,29 @@ fn make_private_dir(path: &Path) -> std::io::Result<()> {
 }
 
 fn check_private_dir(path: &Path) -> Result<()> {
+    root_identity(path).map(|_| ())
+}
+
+fn root_identity(path: &Path) -> Result<(u64, u64)> {
     let info = fs::symlink_metadata(path)?;
     if !info.is_dir() || info.mode() & 0o077 != 0 {
         return Err(invalid("table/control directory is not private"));
     }
-    Ok(())
+    Ok((info.dev(), info.ino()))
+}
+
+fn dir_stamp(path: &Path) -> Result<Option<DirStamp>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => Ok(Some(DirStamp {
+            dev: m.dev(),
+            ino: m.ino(),
+            modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
+        })),
+        Ok(_) => Err(integrity("non-directory in native change probe")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn create_file(path: &Path) -> std::io::Result<File> {

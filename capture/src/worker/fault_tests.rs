@@ -1,5 +1,8 @@
 use super::start_with;
-use crate::{CaptureId, Control, DropCounts, Error, FieldValue, Observation, Occurrence, ProducerConfig, Progress, PublicationFailure, Source, TableLayout};
+use crate::{
+    CaptureId, Control, DropCounts, Error, FieldValue, Observation, Occurrence, ProducerConfig, Progress, PublicationCause, PublicationFailure, Source,
+    TableLayout,
+};
 use async_trait::async_trait;
 use futures::{TryStreamExt, stream::BoxStream};
 use lance::dataset::mem_wal::util::wal_entry_filename;
@@ -222,6 +225,67 @@ fn wal_error_before_link_is_terminal_without_publishing() {
     exercise(Cut::BeforeLink);
 }
 
+#[test]
+fn native_failure_cause_uses_no_error_payload() {
+    use lance::Error;
+    let secret = "private/table/path: application data";
+    for (error, cause) in [
+        (Error::writer_poisoned(secret), PublicationCause::NativePersistence),
+        (Error::fenced_by_peer(secret), PublicationCause::NativeFenced),
+        (Error::io(secret), PublicationCause::NativeIo),
+        (Error::invalid_input(secret), PublicationCause::Encoding),
+        (Error::internal(secret), PublicationCause::NativeOther),
+    ] {
+        assert_eq!(PublicationCause::native(&error), cause);
+        let failure = PublicationFailure {
+            through: Progress {
+                capture_id: CaptureId(uuid::Uuid::new_v4()),
+                through_seq: 3,
+            },
+            attempted: Some((4, 5)),
+            stage: "native WAL append",
+            cause,
+        };
+        assert!(!format!("{failure} {failure:?}").contains(secret));
+        assert!(std::error::Error::source(&failure).is_none());
+    }
+}
+
+#[test]
+fn counted_mapper_omission_can_lose_admission() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = Source::create(temp.path().join("events.lance"), TableLayout::default()).unwrap();
+    let config = ProducerConfig::for_target_root("wal_fault").with_mapper("omit", |_, out| {
+        out.emit_to("not_a_number", "i64", FieldValue::Bool(false));
+        out.emit("sibling", FieldValue::I64(1));
+    });
+    let (layer, control) = source.start(config).unwrap();
+    let capture_id = control.capture_id();
+    let queue = control.sink.queue.lock().unwrap();
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+        tracing::event!(target: "wal_fault", tracing::Level::INFO, {});
+    });
+    assert!(queue.work.is_empty());
+    drop(queue);
+    assert_eq!(
+        control.drop_counts(),
+        DropCounts {
+            contended: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        control.field_counts(),
+        crate::FieldCounts {
+            omitted_incompatible: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(control.shutdown().unwrap(), Progress { capture_id, through_seq: 0 });
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async { assert!(source.wal_tailer(capture_id).await.unwrap().read_entry(1).await.unwrap().is_none()) });
+}
+
 fn exercise(cut: Cut) {
     let temp = tempfile::tempdir().unwrap();
     let source = Source::create(temp.path().join("events.lance"), TableLayout::default()).unwrap();
@@ -261,6 +325,8 @@ fn exercise(cut: Cut) {
     }
     assert_eq!(failed.attempted, Some((slot, slot)));
     assert_eq!(failed.through, through);
+    assert_eq!(failed.cause, PublicationCause::NativePersistence);
+    assert!(!format!("{failed} {failed:?}").contains(observer_private_path(&source)));
     assert_eq!(control.progress(), through);
 
     emit(&control, &subscriber, 99, true);
@@ -270,15 +336,15 @@ fn exercise(cut: Cut) {
     assert_eq!(after_second_flush, counts, "second flush entered the provider again");
     assert_eq!(fault.counts(), counts, "shutdown entered the provider again");
     for failure in [publication_error(again), publication_error(shutdown)] {
-        assert_eq!(failure.attempted, failed.attempted);
-        assert_eq!(failure.through, through);
-        assert_eq!(failure.stage, failed.stage);
+        assert!(Arc::ptr_eq(&failure, &failed));
     }
 
     let observer = Source::open(source.path(), source.id()).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
-        assert_eq!(observer.discover_runs().await.unwrap(), [run]);
+        let discovered = observer.discover_runs().await.unwrap();
+        assert_eq!(discovered.runs, [run]);
+        assert!(discovered.issues.is_empty());
         let tailer = observer.wal_tailer(run).await.unwrap();
         if landed {
             for (position, kind) in [(1, "producer_start"), (slot, "event")] {
@@ -317,6 +383,7 @@ fn exercise(cut: Cut) {
     let policy = ArchivePolicy {
         max_entries_per_step: 1,
         max_retirements_per_step: 0,
+        max_stage_visits_per_step: 0,
         ..ArchivePolicy::default()
     };
     let mut owner = ArchiveOwner::open(observer.native(), policy).unwrap();
@@ -361,4 +428,37 @@ fn exercise(cut: Cut) {
             assert_row(&rows[1].0, &rows[1].1, run, 2, "event");
         }
     });
+
+    // Terminal failure latches only the original run; a fresh UUID can publish
+    // through the same source with no resume or replay of the failed range.
+    let mut config = ProducerConfig::for_target_root("wal_fault");
+    config.clock = Arc::new(|| Some(CAPTURED_US));
+    let (layer, fresh) = source.start(config).unwrap();
+    let fresh_run = fresh.capture_id();
+    assert_ne!(fresh_run, run);
+    let subscriber = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
+    emit(&fresh, &subscriber, 17, false);
+    assert_eq!(
+        fresh.shutdown().unwrap(),
+        Progress {
+            capture_id: fresh_run,
+            through_seq: 1
+        }
+    );
+    rt.block_on(async {
+        let discovered = observer.discover_runs().await.unwrap();
+        assert!(discovered.issues.is_empty());
+        assert_eq!(discovered.runs.len(), 2);
+        assert!(discovered.runs.contains(&fresh_run) && discovered.runs.contains(&run));
+        let tail = observer.wal_tailer(fresh_run).await.unwrap();
+        let entry = tail.read_entry(1).await.unwrap().unwrap();
+        let rows: Vec<_> = entry.batches.iter().flat_map(|batch| observer.layout().decode(batch).unwrap()).collect();
+        assert_eq!(rows.len(), 1);
+        assert_row(&rows[0].0, &rows[0].1, fresh_run, 1, "event");
+        assert!(tail.read_entry(2).await.unwrap().is_none());
+    });
+}
+
+fn observer_private_path(source: &Source) -> &str {
+    source.path().to_str().unwrap()
 }

@@ -41,7 +41,15 @@ pub struct FieldDiagnostic {
     pub output_name: String,
     pub attempted_slot: String,
     pub attempted_type: DataType,
+    pub reason: SlotError,
     pub available: Vec<(String, DataType)>,
+}
+
+/// Why a typed emission was omitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotError {
+    Incompatible,
+    Overflow,
 }
 
 pub(crate) type DiagnosticSink = dyn Fn(&FieldDiagnostic) + Send + Sync;
@@ -65,6 +73,7 @@ pub struct FieldWriter<'a> {
     label: &'a str,
     diagnostic: Option<&'a DiagnosticSink>,
     items: Vec<Output>,
+    attempts: usize,
     bad: bool,
 }
 
@@ -77,6 +86,7 @@ impl<'a> FieldWriter<'a> {
             label,
             diagnostic,
             items: Vec::new(),
+            attempts: 0,
             bad: false,
         }
     }
@@ -120,7 +130,7 @@ impl<'a> FieldWriter<'a> {
     pub fn u64_as_i64(&mut self, name: &str, slot: &str, value: u64) {
         match i64::try_from(value) {
             Ok(v) => self.emit_to(name, slot, FieldValue::I64(v)),
-            Err(_) => self.omit(name, "overflow", FieldReason::Overflow),
+            Err(_) => self.conversion_overflow(name, slot, DataType::Int64),
         }
     }
 
@@ -128,12 +138,15 @@ impl<'a> FieldWriter<'a> {
     pub fn i64_as_u64(&mut self, name: &str, slot: &str, value: i64) {
         match u64::try_from(value) {
             Ok(v) => self.emit_to(name, slot, FieldValue::U64(v)),
-            Err(_) => self.omit(name, "overflow", FieldReason::Overflow),
+            Err(_) => self.conversion_overflow(name, slot, DataType::UInt64),
         }
     }
 
     fn has_room(&mut self, name: &str) -> bool {
-        self.bad |= self.items.len() >= MAX_FIELDS || name.len() > MAX_FIELD_NAME;
+        self.bad |= self.attempts >= MAX_FIELDS || name.len() > MAX_FIELD_NAME;
+        if !self.bad {
+            self.attempts += 1;
+        }
         !self.bad
     }
 
@@ -143,14 +156,45 @@ impl<'a> FieldWriter<'a> {
         }
     }
 
-    fn omit(&mut self, name: &str, reason: &str, diagnostic: FieldReason) {
+    fn omitted(&self, name: &str, reason: &str, count: FieldReason) -> Option<FieldItem> {
+        self.sink.field_omission(count);
+        (self.layout.slot_type("omitted") == Some(&DataType::Utf8)).then(|| FieldItem {
+            name: name.into(),
+            slot: "omitted".into(),
+            value: FieldValue::Omitted(reason.into()),
+        })
+    }
+
+    fn checked_omission(&self, name: &str, slot: &str, ty: DataType, input: Option<usize>, reason: SlotError) -> Option<FieldItem> {
+        if let Some(diagnostic) = self.diagnostic {
+            diagnostic(&FieldDiagnostic {
+                mapper: self.label.into(),
+                input: input.and_then(|i| self.inputs.get(i)).map(|f| (f.name, f.index)),
+                output_name: name.into(),
+                attempted_slot: slot.into(),
+                attempted_type: ty,
+                reason,
+                available: self.layout.slots().map(|(s, t)| (s.into(), t.clone())).collect(),
+            });
+        }
+        match reason {
+            SlotError::Incompatible => self.omitted(name, "incompatible_slot", FieldReason::Incompatible),
+            SlotError::Overflow => self.omitted(name, "overflow", FieldReason::Overflow),
+        }
+    }
+
+    fn conversion_overflow(&mut self, name: &str, slot: &str, ty: DataType) {
         if self.has_room(name) {
-            self.sink.field_omission(diagnostic);
-            self.items.push(Output::Item(FieldItem {
-                name: name.to_owned(),
-                slot: "omitted".into(),
-                value: FieldValue::Omitted(reason.into()),
-            }));
+            if slot.len() > MAX_FIELD_NAME {
+                self.bad = true;
+                return;
+            }
+            let reason = if self.layout.slot_type(slot) == Some(&ty) {
+                SlotError::Overflow
+            } else {
+                SlotError::Incompatible
+            };
+            self.items.extend(self.checked_omission(name, slot, ty, None, reason).map(Output::Item));
         }
     }
 
@@ -163,17 +207,13 @@ impl<'a> FieldWriter<'a> {
             return;
         }
         if !self.layout.accepts(slot, &value) {
-            if let Some(diagnostic) = self.diagnostic {
-                diagnostic(&FieldDiagnostic {
-                    mapper: self.label.into(),
-                    input: input.and_then(|i| self.inputs.get(i)).map(|f| (f.name, f.index)),
-                    output_name: name.into(),
-                    attempted_slot: slot.into(),
-                    attempted_type: value.data_type(),
-                    available: self.layout.slots().map(|(s, t)| (s.into(), t.clone())).collect(),
-                });
-            }
-            self.omit(name, "incompatible_slot", FieldReason::Incompatible);
+            let reason = if self.layout.matches_slot_type(slot, &value) {
+                SlotError::Overflow
+            } else {
+                SlotError::Incompatible
+            };
+            self.items
+                .extend(self.checked_omission(name, slot, value.data_type(), input, reason).map(Output::Item));
         } else {
             // A mapper can hand us a short String/Vec retaining an oversized
             // allocation. Keep only a compact copy in the admitted row.
@@ -209,35 +249,41 @@ impl<'a> FieldWriter<'a> {
             rendered: Default::default(),
             bad: false,
         };
-        if mode == MessageMode::Render && requested.iter().any(|x| *x) {
+        let has_text = self.layout.slot_type("text") == Some(&DataType::Utf8);
+        if mode == MessageMode::Render && has_text && requested.iter().any(|x| *x) {
             record(&mut render);
             if render.bad || render.seen != self.inputs.len() {
                 return None;
             }
         }
-        self.items
-            .into_iter()
-            .map(|item| match item {
+        let mut fields = Vec::with_capacity(self.items.len());
+        // Keep access to the omission/diagnostic helpers while consuming output.
+        let mut this = self;
+        for item in std::mem::take(&mut this.items) {
+            let item = match item {
                 Output::Item(item) => Some(item),
                 Output::Render(index) => {
-                    let value = if mode == MessageMode::Strict {
-                        self.sink.field_omission(FieldReason::Debug);
-                        FieldValue::Omitted("debug".into())
+                    let name = this.inputs[index].name;
+                    if mode == MessageMode::Strict {
+                        this.omitted(name, "debug", FieldReason::Debug)
+                    } else if !has_text {
+                        this.checked_omission(name, "text", DataType::Utf8, Some(index), SlotError::Incompatible)
                     } else {
                         let (value, reason) = render.rendered[index].as_ref()?;
-                        if let Some(reason) = reason {
-                            self.sink.field_omission(*reason);
+                        match (value, reason) {
+                            (FieldValue::Omitted(why), Some(reason)) => this.omitted(name, why, *reason),
+                            _ => Some(FieldItem {
+                                name: name.into(),
+                                slot: "text".into(),
+                                value: value.clone(),
+                            }),
                         }
-                        value.clone()
-                    };
-                    Some(FieldItem {
-                        name: self.inputs[index].name.into(),
-                        slot: value.stock_slot().into(),
-                        value,
-                    })
+                    }
                 }
-            })
-            .collect()
+            };
+            fields.extend(item);
+        }
+        Some(fields)
     }
 }
 

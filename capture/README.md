@@ -14,7 +14,7 @@ tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), ||
     tracing::info!(target: "app::http", status = 200_u64, "request finished");
 });
 let durable = control.flush_wal()?;
-assert_eq!(durable.through_seq, 1);
+println!("durable={durable:?} drops={:?}", control.drop_counts());
 control.shutdown()?;
 # Ok(())
 # }
@@ -23,16 +23,20 @@ control.shutdown()?;
 Install one capture layer per `Registry`, on every emitting thread. Configure
 target roots explicitly (`app` matches `app` and `app::http`, not `app_cache`).
 The layer doesn't filter events for its peers. See [routing](routing.md).
+Even a single valid event can lose admission if the worker holds the queue lock.
+The barrier reports the confirmed sequence prefix, not how many calls you made.
+Don't replay arbitrary callbacks to fill a sequence: drops have no sequence.
 Run setup, blocking barriers, shutdown and archive-owner operations outside an
 entered Tokio runtime. `shutdown()` closes admission, drains the queue, optionally
 publishes a stop marker, and joins the worker. Dropping `Control` starts closing
-but does not join or acknowledge publication.
+but does not join or acknowledge publication. Calling consuming `shutdown()`
+inside a Tokio runtime returns an error but still closes admission via `Drop`.
 
 ## What gets captured
 
 | `kind` | Meaning |
 | --- | --- |
-| `event` | Event with any enclosing span in `parent_id`; explicit root stays root. |
+| `event` | Event with a resolved tracked parent, if any; explicit root stays root. |
 | `span_open` | New stable span key, optional structural parent, initial fields. |
 | `span_update` | Fields supplied to this nonempty `record` call, not accumulated span state. |
 | `span_enter`, `span_exit` | Scope transition on the recorded emitting thread, not a measured interval. |
@@ -40,21 +44,48 @@ but does not join or acknowledge publication.
 | `span_close` | Final release, not guard exit or clone release. A crash may leave it absent. |
 | `producer_start`, `producer_stop` | Optional run records, no span/thread/callsite. |
 
-The first successful run record may be `producer_start` if markers are enabled;
-PID (`process.pid`, an integer field on start) and app-supplied descriptors are
-separately opt-in. `module_path`, `file`, and `line` are off by default. No argv,
-environment or thread names are collected. The thread token is not an OS TID,
-task ID or distributed trace identity. Captured UTC microseconds can repeat or
-regress. Neither timestamps, PIDs nor span IDs order different producer runs.
-An absent open does not invalidate later observations. If an endpoint was never
-tracked, its reference is null. A tracked key survives a lost open. No guessed
-ancestor, remote ID, missing close or missing exit is synthesized.
+Markers are off by default. With markers enabled, `producer_start` is published
+before the layer is returned. Optional descriptors are text fields on start;
+opt-in PID is collected once as the `process.pid` field (`u64`) on start only.
+`process.pid` is reserved in the descriptor API even with collection off, but
+no application-observation field names are reserved and duplicates are allowed.
+`native/2` removes the unused fixed `pid` column and is a pre-release format
+break: provision a new table rather than opening `native/1` with this build.
+`module_path`, `file`, and `line` are off by default. No argv, environment, or
+thread names are collected. Thread tokens are not OS TIDs, task IDs, or
+distributed trace IDs. Neither PID nor a descriptor such as `service.instance.id`
+participates in any storage or span key.
+
+Explicit parents and follows-from predecessors must come from the **same live
+dispatch** as the event or subject. Tracing supplies subscriber-local raw IDs;
+an ID from a different registry can alias a local span, and the layer cannot
+recover its provenance. Enforce this at the application boundary while the span
+handles still carry it. A subscriber `Filtered` layer can hide a contextual
+parent (lookup may return a visible ancestor) and suppress an entire
+follows-from callback when either endpoint is filtered out. An explicitly
+hidden parent resolves to null. A predecessor excluded only by capture target
+roots can leave a delivered edge with a null related pair. A disabled span with
+no ID supplies no edge callback. See [routing](routing.md#relationship-ids-are-dispatch-local).
+A tracked key survives a lost open; an absent open doesn't invalidate later
+observations. Capture does not invent remote IDs or missing callbacks.
+
+Captured UTC microseconds can repeat or regress; they do not order runs. The
+configured clock samples start, stop, and ordinary callbacks. If it returns
+`None` at shutdown, the stop is absent and shutdown reports a terminal error
+with the confirmed prefix. A tracked close reentered from a clock or mapping
+hook is the exception: it uses system UTC without invoking application hooks
+again. If system UTC is unavailable, capture counts a clock drop.
 
 ## Opaque and typed fields
 
 The default ordered `List<Struct>` field payload has separate signed and
 unsigned slots, and preserves all occurrences, including identical ones. Add
 nullable scalar/decimal slots with `TableLayout::list_struct(...)`, or select
+only the desired nullable typed slots with `TableLayout::list_struct_slots(...)`.
+For example, `TableLayout::list_struct_slots([arrow_schema::Field::new("i64",
+arrow_schema::DataType::Int64, true)])` provisions a list with just required
+`name` and nullable `i64` children. Separate producers can bind and write the
+same selected layout without all stock slots. Alternatively, select
 `TableLayout::tagged_jsonb()` for a real `lance.json` field with `[name,tag,value]`
 triples. Both use decimal strings for wide integers. JSONB uses lowercase hex
 for bytes and bit strings for nonfinite floats and negative zero. Unsupported
@@ -83,15 +114,22 @@ let config = ProducerConfig::for_target_root("app").with_mapper("http", |row, ou
 });
 ```
 
-Strict mode never runs an opaque formatter; requests become `debug` omissions.
-Render mode runs each requested occurrence at most once and emits `too_long`
-or `format_error` on failure. Explicit overflow and incompatible slots are
-field omissions too. Checked diagnostics add emission context without values;
-they don't invoke the mapper again. Opaque caps bound bytes, not application CPU.
+Strict mode never runs an opaque formatter; requests count as `debug` omissions.
+Render mode runs each requested occurrence at most once and counts `too_long`
+or `format_error` on failure. With no `text` slot it reports incompatibility
+without formatting. Missing or incompatible slots and numeric overflow omit the
+affected occurrence, not its siblings. A matching decimal slot with an
+out-of-range coefficient counts as overflow; a type, precision, or scale
+mismatch counts as incompatible. An omission is encoded only if the layout has
+an `omitted` slot; otherwise the occurrence is absent. Checked diagnostics add
+emission context and the reason without values. Opaque caps bound bytes, not CPU.
 Keep mappers nonblocking and redact sensitive values before output; strict mode
-does not redact typed strings. Reentrant callbacks are suppressed, except fixed
-final closes of tracked spans, which bypass application mapping. A mapper panic
-unwinds the emitter and resets the guard.
+does not redact typed strings. The thread-local reentrancy guard suppresses all
+capture layers on the active thread, including explicit nested dispatches, to
+prevent hook cycles. It does not turn off peer layers. The exception is a fixed
+final close of a tracked span, which has no mapped fields and bypasses both the
+application mapper and clock. A mapper panic unwinds the emitter and resets the
+guard.
 
 Metadata and payload are bounded: 16 declared/input/output occurrences,
 128 bytes per field name, 1024 per text or rendering, 256 per byte value, and
@@ -103,10 +141,14 @@ rejected before copying. The queue offer never waits for the writer or its lock.
 `Control::drop_counts()` classifies rejected rows as queue full, contended,
 oversized/invalid, unavailable or clock unavailable. A filter, deliberate field
 skip, empty update, or field omission is not a rejected observation. Inspect
-`field_counts()` separately. A failed publication after admission is terminal,
-not a retroactive queue drop. An error reports the last acknowledged prefix
-and the attempted sequence range when one reached the native appender. Don't
-retry under the same run or assume the range was absent; verify storage.
+`field_counts()` separately. Mapping runs before the queue offer, so a counted
+omission can also be on a row that never wins admission and leaves nothing in
+durable history. A failed publication after admission is terminal, not a
+retroactive queue drop. `PublicationFailure` reports the last confirmed prefix,
+the attempted sequence range if it reached the native appender, and a bounded
+cause such as native persistence failure or fencing, not native error text,
+paths, or payloads. The cause does not settle whether the attempt landed. Don't
+retry that range or resume that run; verify storage. A fresh run is independent.
 
 ## Archive and future tail
 
@@ -123,9 +165,11 @@ coverage from the commits, never from a stop or a maximum sequence.
 only new commits on the immutable prefix. For a run last accepted through `n`,
 read ordered keys `n+1` onwards from verified base coverage, then use
 `through_entry + 1` as the next physical WAL position. Union archived and
-native run discovery; `runs()` also knows archive-only runs. A read racing
-retirement must refresh and retry the same logical key. It is not bookmark
-expiry. `WalTailer::next_position()` doesn't prove continuity after unlink.
+native run discovery; `runs()` also knows archive-only runs. Native discovery
+separates healthy runs from per-run issues, which aren't successful completion.
+A read racing retirement must refresh and retry the same logical key. It is not
+bookmark expiry. See the [format guide](../storage/native/README.md) for the
+verified cold and hot read contracts.
 
 Only private local Linux directories, one filesystem, and the unchanged product
 history are supported. Never move a live table, truncate WAL, reserve a run
