@@ -1,123 +1,146 @@
-use crate::{CaptureLayer, Error, Result, Uuid, archive::Table, capture::OpaqueFieldFormatter, lifecycle::Root, now_us};
+use crate::mapping::{DiagnosticSink, Mapper, OpaqueFieldFormatter};
+use crate::{CaptureId, CaptureLayer, Error, FieldItem, FieldValue, MessageMode, Observation, Result, now_us};
+use lance::dataset::mem_wal::WalAppender;
+use lance_io::object_store::WrappingObjectStore;
 use std::{
-    fmt,
-    path::Path,
+    collections::VecDeque,
+    num::NonZeroU64,
     sync::{
-        Arc, Mutex, MutexGuard, TryLockError,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
+        Arc, Condvar, Mutex, TryLockError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use tracing::field::Field;
-use tracing_lance_history::{Head, MAX_SEGMENT_ROWS, Point};
+use tokio::runtime::{Builder, Handle, Runtime};
+use tracing_lance_native::{MAX_PAYLOAD, Source, TableLayout};
 
-/// How capture handles opaque fields on events, span opens, and span updates.
-/// Despite the name, this is not limited to `message`. Typed fields, including
-/// typed `message` values, are independent of this setting.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum MessageMode {
-    /// Render opaque values on the caller's thread, limited to 1,024 UTF-8 bytes
-    /// per field. Store `{"omitted":"too_long"}` on overflow or
-    /// `{"omitted":"format_error"}` on `fmt::Error` without overflow.
-    #[default]
-    Render,
-    /// Never invoke application formatters or the configured override in this
-    /// layer. Store opaque values as `{"omitted":"debug"}`.
-    Strict,
-}
+#[cfg(test)]
+mod fault_tests;
 
-#[derive(Clone)]
-pub struct Config {
-    /// Explicit application target roots, validated at [`start`].
+pub(crate) const MAX_TARGET_ROOT_BYTES: usize = 128;
+
+/// Queue and capture policy. Install one capture layer per tracing Registry.
+pub struct ProducerConfig {
     pub target_roots: Vec<String>,
-    /// Defaults to [`MessageMode::Render`].
     pub message_mode: MessageMode,
-    opaque_field_formatter: Option<Arc<OpaqueFieldFormatter>>,
-    pub queue_capacity: usize,
+    pub markers: bool,
+    pub include_pid: bool,
+    pub include_source_location: bool,
+    pub descriptors: Vec<(String, String)>,
+    pub queue_rows: usize,
     pub batch_rows: usize,
-    pub wal_flush_interval: Duration,
-    pub table_write_interval: Duration,
-    /// Materialize early when sealed, not-yet-verified serialized trace rows
-    /// total this many bytes. Excludes IPC/framing and retained archived rows.
-    /// Default 64 MiB. `None` disables the size trigger; `Some(0)` is invalid.
-    pub table_write_bytes: Option<u64>,
-    pub cleanup_interval: Duration,
-    pub wal_retention: Duration,
+    pub batch_bytes: usize,
+    pub batch_delay: Duration,
+    /// UTC microseconds sampled on the callback. Must not block or log.
+    pub clock: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
+    pub(crate) formatter: Option<Arc<OpaqueFieldFormatter>>,
+    pub(crate) mapper: Option<(String, Arc<Mapper>)>,
+    pub(crate) diagnostics: Option<Arc<DiagnosticSink>>,
 }
-impl Config {
-    /// Use the default settings and select `root` and its `root::…` targets.
-    /// [`start`] validates the application target root and settings.
-    pub fn for_target_root(root: impl Into<String>) -> Self {
-        Self::for_target_roots([root])
-    }
 
-    /// Use the default settings and select any of the given roots and their
-    /// `root::…` targets. Duplicate roots select a row only once. [`start`]
-    /// rejects an empty set or any invalid or reserved root.
-    pub fn for_target_roots(roots: impl IntoIterator<Item = impl Into<String>>) -> Self {
+impl ProducerConfig {
+    pub fn for_target_root(root: impl Into<String>) -> Self {
         Self {
-            target_roots: roots.into_iter().map(Into::into).collect(),
-            message_mode: MessageMode::default(),
-            opaque_field_formatter: None,
-            queue_capacity: 256,
-            batch_rows: MAX_SEGMENT_ROWS,
-            wal_flush_interval: Duration::from_millis(100),
-            table_write_interval: Duration::from_secs(300),
-            table_write_bytes: Some(64 * 1024 * 1024),
-            cleanup_interval: Duration::from_secs(60),
-            wal_retention: Duration::from_secs(3600),
+            target_roots: vec![root.into()],
+            message_mode: MessageMode::Render,
+            markers: false,
+            include_pid: false,
+            include_source_location: false,
+            descriptors: Vec::new(),
+            queue_rows: 256,
+            batch_rows: 32,
+            batch_bytes: 512 * 1024,
+            batch_delay: Duration::from_millis(10),
+            clock: Arc::new(now_us),
+            formatter: None,
+            mapper: None,
+            diagnostics: None,
         }
     }
 
-    /// Override how this capture renders each opaque field, including messages,
-    /// `%`/`?` values and native errors on events or spans. Typed fields bypass
-    /// this hook, and [`MessageMode::Strict`] bypasses it regardless of setter order.
-    /// Config clones share the same hook unless replaced.
-    ///
-    /// The hook receives the field and the opaque representation from `tracing`,
-    /// not the original typed value or the rest of the row. It runs synchronously,
-    /// without a submission or registry extension lock, and may run concurrently on
-    /// different threads. The writer caps output, not application CPU, allocations,
-    /// or side effects. Capture doesn't catch formatter panics.
-    ///
-    /// ```
-    /// use tracing_lance::{Config, default_opaque_field_formatter};
-    ///
-    /// let config = Config::for_target_root("my_app").with_opaque_field_formatter(|field, value, out| {
-    ///     if field.name() == "details" {
-    ///         out.write_str("[withheld]")
-    ///     } else {
-    ///         default_opaque_field_formatter(field, value, out)
-    ///     }
-    /// });
-    /// ```
-    pub fn with_opaque_field_formatter(
+    pub fn with_mapper(
         mut self,
-        formatter: impl Fn(&Field, &dyn fmt::Debug, &mut dyn fmt::Write) -> fmt::Result + Send + Sync + 'static,
+        label: impl Into<String>,
+        mapper: impl for<'a, 'b> Fn(&crate::ObservationView<'a>, &mut crate::FieldWriter<'b>) + Send + Sync + 'static,
     ) -> Self {
-        self.opaque_field_formatter = Some(Arc::new(formatter));
+        self.mapper = Some((label.into(), Arc::new(mapper)));
         self
     }
 
-    fn check(&self) -> Result<()> {
-        if self.target_roots.is_empty()
-            || !self.target_roots.iter().all(|root| valid_target_root(root))
-            || !(1..=MAX_SEGMENT_ROWS).contains(&self.batch_rows)
-            || !(1..=4096).contains(&self.queue_capacity)
-            || self.table_write_bytes == Some(0)
-            || [self.wal_flush_interval, self.table_write_interval, self.cleanup_interval]
-                .iter()
-                .any(|d| d.is_zero() || Instant::now().checked_add(*d).is_none())
+    pub fn with_opaque_field_formatter(
+        mut self,
+        formatter: impl Fn(&tracing::field::Field, &dyn std::fmt::Debug, &mut dyn std::fmt::Write) -> std::fmt::Result + Send + Sync + 'static,
+    ) -> Self {
+        self.formatter = Some(Arc::new(formatter));
+        self
+    }
+
+    /// Reports checked-mode field layout mismatches, without reporting values.
+    /// The hook runs on the emitter under the same reentrancy guard as mapping.
+    pub fn with_checked_diagnostics(mut self, diagnostics: impl Fn(&crate::FieldDiagnostic) + Send + Sync + 'static) -> Self {
+        self.diagnostics = Some(Arc::new(diagnostics));
+        self
+    }
+
+    fn validate(&mut self, layout: &TableLayout) -> Result<()> {
+        self.target_roots.sort_unstable();
+        self.target_roots.dedup();
+        if self.target_roots.is_empty() || self.target_roots.len() > 64 || !self.target_roots.iter().all(|s| valid_target_root(s)) {
+            return Err(Error::Invalid("invalid target roots"));
+        }
+        if !(1..=4096).contains(&self.queue_rows)
+            || !(1..=256).contains(&self.batch_rows)
+            || !(MAX_PAYLOAD..=4 * 1024 * 1024).contains(&self.batch_bytes)
+            || self.batch_delay.is_zero()
+            || self.batch_delay > Duration::from_secs(5)
         {
-            return Err(Error::Invalid);
+            return Err(Error::Invalid("invalid queue or batch bounds"));
+        }
+        if !self.markers && (self.include_pid || !self.descriptors.is_empty()) {
+            return Err(Error::Invalid("descriptors/PID require producer markers"));
+        }
+        if self.mapper.as_ref().is_some_and(|(label, _)| label.len() > 128) {
+            return Err(Error::Invalid("mapper label too long"));
+        }
+        if self.descriptors.len() + usize::from(self.include_pid) > tracing_lance_native::MAX_FIELDS
+            || self
+                .descriptors
+                .iter()
+                .any(|(name, text)| name.len() > tracing_lance_native::MAX_FIELD_NAME || text.len() > tracing_lance_native::MAX_TEXT)
+        {
+            return Err(Error::Invalid("producer descriptors exceed field bounds"));
+        }
+        if self.markers {
+            layout.validate_payload(&self.marker("producer_start", 0))?;
         }
         Ok(())
     }
-}
 
-pub(crate) const MAX_TARGET_ROOT_BYTES: usize = 128;
+    fn marker(&self, kind: &str, time: u64) -> Observation {
+        let mut row = Observation {
+            kind: kind.into(),
+            captured_us: time,
+            ..Default::default()
+        };
+        if kind == "producer_start" {
+            row.fields.extend(self.descriptors.iter().map(|(name, value)| FieldItem {
+                name: name.clone(),
+                slot: "text".into(),
+                value: FieldValue::Text(value.clone()),
+            }));
+            if self.include_pid {
+                row.fields.push(FieldItem {
+                    name: "process.pid".into(),
+                    slot: "u64".into(),
+                    value: FieldValue::U64(u64::from(std::process::id())),
+                });
+            }
+        }
+        row
+    }
+}
 
 fn valid_target_root(root: &str) -> bool {
     !root.is_empty()
@@ -127,590 +150,402 @@ fn valid_target_root(root: &str) -> bool {
             .iter()
             .any(|p| root == *p || root.strip_prefix(p).is_some_and(|s| s.starts_with('_')))
 }
-#[derive(Default)]
-struct Stats {
-    enqueued: AtomicU64,
-    drops: DropStats,
-    wal: AtomicU64,
-    table: AtomicU64,
-    floor: AtomicU64,
-    errors: AtomicU64,
-    failed: AtomicBool,
-    backlog: Mutex<Backlog>,
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub capture_id: CaptureId,
+    pub through_seq: u64,
 }
 
-pub(crate) enum DropReason {
-    QueueFull,
-    Contended,
-    RejectedPayload,
-    Unavailable,
-    ClockUnavailable,
+#[derive(Debug, thiserror::Error)]
+#[error("producer {through:?} stopped during {stage}; attempted sequence range {attempted:?}")]
+pub struct PublicationFailure {
+    pub through: Progress,
+    pub attempted: Option<(u64, u64)>,
+    pub stage: &'static str,
 }
 
-#[derive(Default)]
-struct DropStats {
-    queue_full: AtomicU64,
-    contended: AtomicU64,
-    rejected_payload: AtomicU64,
-    unavailable: AtomicU64,
-    clock_unavailable: AtomicU64,
-}
-impl DropStats {
-    fn record(&self, reason: DropReason) {
-        match reason {
-            DropReason::QueueFull => &self.queue_full,
-            DropReason::Contended => &self.contended,
-            DropReason::RejectedPayload => &self.rejected_payload,
-            DropReason::Unavailable => &self.unavailable,
-            DropReason::ClockUnavailable => &self.clock_unavailable,
-        }
-        .fetch_add(1, Relaxed);
-    }
-    fn sample(&self) -> DropCounts {
-        DropCounts {
-            queue_full: self.queue_full.load(Relaxed),
-            contended: self.contended.load(Relaxed),
-            rejected_payload: self.rejected_payload.load(Relaxed),
-            unavailable: self.unavailable.load(Relaxed),
-            clock_unavailable: self.clock_unavailable.load(Relaxed),
-        }
-    }
-}
-
-/// Per-run counts by the first rejection observed for each selected row.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DropCounts {
-    /// A nonblocking send found all queue slots occupied.
     pub queue_full: u64,
-    /// Another operation held the submission lock.
     pub contended: u64,
-    /// The payload exceeded a row admission bound or could not be encoded.
-    /// Per-field formatting omissions are not drops.
     pub rejected_payload: u64,
-    /// Submission was closed, disconnected or otherwise known unavailable.
     pub unavailable: u64,
-    /// The system clock could not provide a representable capture timestamp.
     pub clock_unavailable: u64,
 }
-impl DropCounts {
-    /// Total number of rejected rows in this sample.
-    pub fn total(self) -> u64 {
-        self.queue_full
-            .wrapping_add(self.contended)
-            .wrapping_add(self.rejected_payload)
-            .wrapping_add(self.unavailable)
-            .wrapping_add(self.clock_unavailable)
-    }
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FieldCounts {
+    pub omitted_debug: u64,
+    pub omitted_too_long: u64,
+    pub omitted_format_error: u64,
+    pub omitted_incompatible: u64,
+    pub omitted_overflow: u64,
 }
-// Publish the sealed sequence and its contribution together. A maintenance
-// snapshot cannot race ahead of the WAL writer's byte accounting.
-#[derive(Default, Clone, Copy)]
-struct Backlog {
-    sealed_seq: u64,
-    bytes: u64,
+
+macro_rules! counters {
+    ($type:ident, $snapshot:ident, $reason:ident, {$($field:ident : $variant:ident),*}) => {
+        #[derive(Default)]
+        struct $type { $($field: AtomicU64),* }
+        #[derive(Clone, Copy)]
+        pub(crate) enum $reason { $($variant),* }
+        impl $type {
+            fn snapshot(&self) -> $snapshot { $snapshot { $($field: self.$field.load(Ordering::Relaxed)),* } }
+            fn note(&self, reason: $reason) {
+                let counter = match reason { $($reason::$variant => &self.$field),* };
+                let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_add(1)));
+            }
+        }
+    };
 }
-#[derive(Debug, Clone, Copy)]
-pub struct Progress {
-    pub enqueued: u64,
-    /// Sum of `drop_reasons` in this sample.
-    pub dropped: u64,
-    pub drop_reasons: DropCounts,
-    pub wal_ordinal: u64,
-    pub table_ordinal: u64,
-    pub unmaterialized_bytes: u64,
-    pub retired_segment: u64,
-    pub maintenance_errors: u64,
-    pub wal_failed: bool,
+counters!(DropTally, DropCounts, DropReason, {queue_full: QueueFull, contended: Contended, rejected_payload: RejectedPayload, unavailable: Unavailable, clock_unavailable: ClockUnavailable});
+counters!(FieldTally, FieldCounts, FieldReason, {omitted_debug: Debug, omitted_too_long: TooLong, omitted_format_error: FormatError, omitted_incompatible: Incompatible, omitted_overflow: Overflow});
+
+enum Work {
+    Row(Box<Observation>, usize),
+    Barrier(mpsc::Sender<Progress>),
 }
-impl Progress {
-    pub fn unmaterialized_rows(self) -> u64 {
-        self.wal_ordinal.saturating_sub(self.table_ordinal)
+
+#[derive(Default)]
+struct Queue {
+    work: VecDeque<Work>,
+    rows: usize,
+    accepting: bool,
+    failure: Option<Arc<PublicationFailure>>,
+}
+
+pub(crate) struct Sink {
+    queue: Mutex<Queue>,
+    wake: Condvar,
+    capacity: usize,
+    accepting: AtomicBool,
+    published: AtomicU64,
+    drops: DropTally,
+    fields: FieldTally,
+}
+
+impl Sink {
+    fn new(capacity: usize) -> Self {
+        Self {
+            queue: Mutex::new(Queue {
+                work: VecDeque::with_capacity(capacity + 1),
+                rows: 0,
+                accepting: true,
+                failure: None,
+            }),
+            wake: Condvar::new(),
+            capacity,
+            accepting: AtomicBool::new(true),
+            published: AtomicU64::new(0),
+            drops: DropTally::default(),
+            fields: FieldTally::default(),
+        }
     }
 
-    /// Report this owned sample to the caller's subscriber. A live sample is
-    /// not an atomic cut, and emitting it does not touch the source or workers.
-    #[cfg(feature = "diagnostics")]
-    pub fn emit_diagnostic(self) {
-        crate::diagnostic::progress(self);
+    pub(crate) fn reject(&self, reason: DropReason) {
+        self.drops.note(reason);
     }
-}
-enum Message {
-    Row(Vec<u8>),
-    Flush(mpsc::Sender<u64>),
-}
-pub(crate) struct Sink {
-    tx: Mutex<Option<SyncSender<Message>>>,
-    stats: Arc<Stats>,
-}
-impl Sink {
-    pub fn reject(&self, reason: DropReason) {
-        self.stats.drops.record(reason);
+    pub(crate) fn field_omission(&self, reason: FieldReason) {
+        self.fields.note(reason);
     }
-    fn lock_sender(&self) -> std::result::Result<MutexGuard<'_, Option<SyncSender<Message>>>, DropReason> {
-        if self.stats.failed.load(Relaxed) {
-            return Err(DropReason::Unavailable);
+
+    pub(crate) fn offer(&self, row: Observation, bytes: usize) {
+        if !self.accepting.load(Ordering::Acquire) {
+            return self.reject(DropReason::Unavailable);
         }
-        match self.tx.try_lock() {
-            Ok(tx) if tx.is_some() => Ok(tx),
-            Err(TryLockError::WouldBlock) => Err(DropReason::Contended),
-            _ => Err(DropReason::Unavailable),
-        }
-    }
-    // Best effort only: no reservation and no queue lock across formatting.
-    pub fn check_submission(&self) -> std::result::Result<(), DropReason> {
-        self.lock_sender().map(drop)
-    }
-    pub fn offer(&self, b: Vec<u8>) {
-        let tx = match self.lock_sender() {
-            Ok(tx) => tx,
-            Err(reason) => return self.reject(reason),
+        let row = Box::new(row);
+        let mut q = match self.queue.try_lock() {
+            Ok(q) => q,
+            Err(TryLockError::WouldBlock) => return self.reject(DropReason::Contended),
+            Err(TryLockError::Poisoned(_)) => return self.reject(DropReason::Unavailable),
         };
-        match tx.as_ref().expect("checked by lock_sender").try_send(Message::Row(b)) {
-            Ok(()) => {
-                self.stats.enqueued.fetch_add(1, Relaxed);
-            }
-            Err(TrySendError::Full(_)) => self.reject(DropReason::QueueFull),
-            Err(TrySendError::Disconnected(_)) => self.reject(DropReason::Unavailable),
+        if !q.accepting {
+            return self.reject(DropReason::Unavailable);
         }
-    }
-}
-/// Run blocking controls and drop this handle on a blocking thread outside
-/// Tokio. Dropping drains queued WAL work and joins both owners; use
-/// [`Control::shutdown`] to observe the result. Neither forces table materialization.
-pub struct Control {
-    sink: Arc<Sink>,
-    wal: Option<JoinHandle<Result<()>>>,
-    maint: Option<JoinHandle<()>>,
-    stop: Option<SyncSender<()>>,
-}
-impl Control {
-    /// Sample per-run admission counts and history progress. Concurrent capture
-    /// and maintenance mean the fields need not describe one instant.
-    pub fn progress(&self) -> Progress {
-        let s = &self.sink.stats;
-        let drop_reasons = s.drops.sample();
-        Progress {
-            enqueued: s.enqueued.load(Relaxed),
-            dropped: drop_reasons.total(),
-            drop_reasons,
-            table_ordinal: s.table.load(Relaxed),
-            unmaterialized_bytes: s.backlog.lock().unwrap().bytes,
-            wal_ordinal: s.wal.load(Relaxed),
-            retired_segment: s.floor.load(Relaxed),
-            maintenance_errors: s.errors.load(Relaxed),
-            wal_failed: s.failed.load(Relaxed),
+        if q.rows >= self.capacity {
+            return self.reject(DropReason::QueueFull);
         }
+        q.rows += 1;
+        q.work.push_back(Work::Row(row, bytes));
+        drop(q);
+        self.wake.notify_one();
     }
-    /// Block until the FIFO barrier seals all previously enqueued rows, then
-    /// return the WAL ordinal. This does not wait for `events.lance` to catch up
-    /// or account for rows that never entered the queue.
-    pub fn flush_wal(&self) -> Result<u64> {
-        let result = self.flush_wal_inner();
-        #[cfg(feature = "diagnostics")]
-        crate::diagnostic::flush(&result);
-        result
-    }
-    fn flush_wal_inner(&self) -> Result<u64> {
-        let (reply, rx) = mpsc::channel();
-        self.sink
-            .tx
+
+    fn failure(&self) -> Error {
+        self.queue
             .lock()
-            .map_err(|_| Error::Stopped)?
-            .as_ref()
-            .ok_or(Error::Stopped)?
-            .send(Message::Flush(reply))
-            .map_err(|_| Error::Stopped)?;
-        rx.recv().map_err(|_| Error::Stopped)
+            .ok()
+            .and_then(|q| q.failure.clone())
+            .map_or(Error::Unavailable, Error::Publication)
     }
-    fn stop(&mut self) -> Result<()> {
-        self.sink.tx.lock().unwrap().take();
-        let a = self.wal.take().map(|t| t.join().unwrap_or(Err(Error::Stopped))).transpose();
-        self.stop.take();
-        let b = self.maint.take().map(|t| t.join().map_err(|_| Error::Stopped)).transpose();
-        a?;
-        b?;
-        Ok(())
+
+    fn fail(&self, failure: PublicationFailure) -> Error {
+        self.accepting.store(false, Ordering::Release);
+        let failure = Arc::new(failure);
+        let mut q = self.queue.lock().unwrap();
+        q.failure = Some(failure.clone());
+        q.accepting = false;
+        q.work.clear();
+        q.rows = 0;
+        Error::Publication(failure)
     }
-    pub fn shutdown(mut self) -> Result<Progress> {
-        let result = self.stop().map(|()| self.progress());
-        #[cfg(feature = "diagnostics")]
-        crate::diagnostic::shutdown(&result);
-        result
+
+    fn close(&self) {
+        if let Ok(mut q) = self.queue.lock() {
+            self.accepting.store(false, Ordering::Release);
+            q.accepting = false;
+        }
+        self.wake.notify_one();
     }
 }
+
+struct WorkerExit<'a>(&'a Sink);
+
+impl Drop for WorkerExit<'_> {
+    fn drop(&mut self) {
+        self.0.accepting.store(false, Ordering::Release);
+        let mut queue = self.0.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.accepting = false;
+        queue.work.clear();
+        queue.rows = 0;
+    }
+}
+
+pub struct Control {
+    id: CaptureId,
+    sink: Arc<Sink>,
+    handle: Option<JoinHandle<Result<Progress>>>,
+    flush_gate: Mutex<()>,
+}
+
+impl Control {
+    pub fn capture_id(&self) -> CaptureId {
+        self.id
+    }
+    pub fn progress(&self) -> Progress {
+        Progress {
+            capture_id: self.id,
+            through_seq: self.sink.published.load(Ordering::Acquire),
+        }
+    }
+    pub fn drop_counts(&self) -> DropCounts {
+        self.sink.drops.snapshot()
+    }
+    pub fn field_counts(&self) -> FieldCounts {
+        self.sink.fields.snapshot()
+    }
+
+    /// A FIFO durable WAL barrier. It does not wait for archival.
+    pub fn flush_wal(&self) -> Result<Progress> {
+        outside_runtime()?;
+        let _gate = self.flush_gate.lock().map_err(|_| Error::Unavailable)?;
+        let (reply, response) = mpsc::channel();
+        {
+            let mut q = self.sink.queue.lock().map_err(|_| Error::Unavailable)?;
+            if !q.accepting {
+                return Err(q.failure.clone().map_or(Error::Unavailable, Error::Publication));
+            }
+            q.work.push_back(Work::Barrier(reply));
+        }
+        self.sink.wake.notify_one();
+        response.recv().map_err(|_| self.sink.failure())
+    }
+
+    pub fn shutdown(mut self) -> Result<Progress> {
+        outside_runtime()?;
+        self.sink.close();
+        self.handle.take().expect("owned worker").join().map_err(|_| self.sink.failure())?
+    }
+}
+
 impl Drop for Control {
     fn drop(&mut self) {
-        let _ = self.stop();
+        self.sink.close();
     }
 }
 
-fn write_wal(root: Root, mut h: Head, cfg: &Config, stats: &Stats, rx: Receiver<Message>, wake: SyncSender<()>) -> Result<()> {
-    let mut rows = Vec::new();
-    let mut deadline = Instant::now();
-    let mut flush = |rows: &mut Vec<Vec<u8>>| -> Result<()> {
-        if !rows.is_empty() {
-            root.append(&mut h, rows)?;
-            stats.wal.store(h.tip.end, Relaxed);
-            let bytes = rows.iter().map(|r| r.len() as u64).sum::<u64>();
-            let mut b = stats.backlog.lock().unwrap();
-            let before = b.bytes;
-            b.bytes = b.bytes.checked_add(bytes).ok_or(Error::History)?;
-            b.sealed_seq = h.tip.seq;
-            if cfg.table_write_bytes.is_some_and(|limit| before < limit && b.bytes >= limit) {
-                let _ = wake.try_send(());
-            }
-            drop(b);
-            rows.clear();
-        }
-        Ok(())
-    };
-    loop {
-        if !rows.is_empty() && Instant::now() >= deadline {
-            flush(&mut rows)?;
-        }
-        let msg = if rows.is_empty() {
-            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
-        } else {
-            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+fn outside_runtime() -> Result<()> {
+    if Handle::try_current().is_ok() {
+        return Err(Error::Invalid("blocking control inside Tokio runtime"));
+    }
+    Ok(())
+}
+
+pub(crate) fn start_with(source: &Source, mut config: ProducerConfig, wrapper: Option<Arc<dyn WrappingObjectStore>>) -> Result<(CaptureLayer, Control)> {
+    outside_runtime()?;
+    config.validate(source.layout())?;
+    // Obtain and validate the first marker before registration.
+    let first = config
+        .markers
+        .then(|| {
+            (config.clock)()
+                .map(|t| config.marker("producer_start", t))
+                .ok_or(Error::Invalid("start marker clock unavailable"))
+        })
+        .transpose()?;
+    let sink = Arc::new(Sink::new(config.queue_rows));
+    let config = Arc::new(config);
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let worker_sink = sink.clone();
+    let worker_config = config.clone();
+    let worker_source = source.clone();
+    let handle = thread::Builder::new().name("tracing-lance-wal".into()).spawn(move || {
+        let _exit = WorkerExit(&worker_sink);
+        // Drop runtime (including local blocking I/O) before dropping guard,
+        // on normal return and on unwind. The appender has no flush worker.
+        let mut guard = None;
+        let rt = Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let (run, appender) = rt.block_on(worker_source.claim_writer(&mut guard, wrapper))?;
+        let mut writer = Writer {
+            source: worker_source,
+            rt: &rt,
+            appender,
+            progress: Progress {
+                capture_id: run,
+                through_seq: 0,
+            },
+            entry: 0,
+            sink: &worker_sink,
         };
-        match msg {
-            Ok(Message::Row(b)) => {
-                if rows.is_empty() {
-                    deadline = Instant::now() + cfg.wal_flush_interval;
-                }
-                rows.push(b);
-                if rows.len() >= cfg.batch_rows {
-                    flush(&mut rows)?;
-                }
-            }
-            Ok(Message::Flush(tx)) => {
-                flush(&mut rows)?;
-                let _ = tx.send(stats.wal.load(Relaxed));
-            }
-            Err(RecvTimeoutError::Timeout) => flush(&mut rows)?,
-            Err(RecvTimeoutError::Disconnected) => return flush(&mut rows),
+        if let Some(first) = first {
+            writer.publish(&[first])?;
         }
-    }
-}
-
-struct TableSchedule {
-    due: Instant,
-    interval: Duration,
-    limit: Option<u64>,
-    backoff: bool,
-}
-impl TableSchedule {
-    fn new(now: Instant, cfg: &Config) -> Self {
-        Self {
-            due: now + cfg.table_write_interval,
-            interval: cfg.table_write_interval,
-            limit: cfg.table_write_bytes,
-            backoff: false,
-        }
-    }
-    fn ready(&self, now: Instant, bytes: u64) -> bool {
-        now >= self.due || (!self.backoff && self.limit.is_some_and(|limit| bytes >= limit))
-    }
-    fn finish(&mut self, now: Instant, failed: bool) {
-        self.due = now + self.interval;
-        self.backoff = failed;
-    }
-}
-
-fn maintain(root: Root, table: Table, cfg: &Config, stats: &Stats, wake: Receiver<()>, mut archived: Point) {
-    let mut schedule = TableSchedule::new(Instant::now(), cfg);
-    let mut clean_due = Instant::now() + cfg.cleanup_interval;
-    let mut archive_through = 0;
-    let mut cleaning = false;
-    loop {
-        let now = Instant::now();
-        let timeout = if archive_through > 0 || cleaning || schedule.ready(now, stats.backlog.lock().unwrap().bytes) {
-            Duration::ZERO
-        } else {
-            schedule.due.min(clean_due).saturating_duration_since(now)
-        };
-        if matches!(wake.recv_timeout(timeout), Err(RecvTimeoutError::Disconnected)) {
-            return;
-        }
-        let now = Instant::now();
-        if archive_through == 0 {
-            let b = *stats.backlog.lock().unwrap();
-            if schedule.ready(now, b.bytes) {
-                if b.sealed_seq > archived.seq {
-                    archive_through = b.sealed_seq;
-                } else {
-                    schedule.finish(now, false);
-                }
-            }
-        }
-        if now >= clean_due {
-            clean_due = now + cfg.cleanup_interval;
-            cleaning = true;
-        }
-        let a = (|| -> Result<()> {
-            if archive_through > 0 {
-                let s = root.seal(archived.seq + 1)?;
-                if s.previous != archived.end {
-                    return Err(Error::History);
-                }
-                // append reads the table receipt first: after a lost reply it
-                // verifies the existing append instead of issuing another one.
-                let bytes = table.append(&root, s)?;
-                let mut b = stats.backlog.lock().unwrap();
-                b.bytes = b.bytes.checked_sub(bytes).ok_or(Error::History)?;
-                drop(b);
-                stats.table.store(s.end, Relaxed);
-                archived = s.point();
-                if archived.seq == archive_through {
-                    archive_through = 0;
-                    schedule.finish(Instant::now(), false);
-                }
-            }
-            Ok(())
-        })();
-        if a.is_err() {
-            archive_through = 0;
-            schedule.finish(Instant::now(), true);
-            stats.errors.fetch_add(1, Relaxed);
-            tracing::warn!(target:"tracing_lance", "table write not verified; retaining backlog");
-        }
-        let c = (|| -> Result<bool> {
-            if !cleaning {
-                return Ok(false);
-            }
-            let f = root.floor()?;
-            if f.deleting {
-                table.at(f.point)?;
-                root.finish_delete(f.point)?;
-            }
-            if f.point.seq >= archived.seq {
-                return Ok(false);
-            }
-            let s = root.seal(f.point.seq + 1)?;
-            if now_us()?
-                .checked_sub(s.sealed_us)
-                .is_none_or(|us| Duration::from_micros(us) < cfg.wal_retention)
-            {
-                return Ok(false);
-            }
-            table.prove(&root, s)?;
-            if !root.retire(s)? {
-                return Ok(false);
-            }
-            stats.floor.store(s.seq, Relaxed);
-            Ok(true)
-        })();
-        cleaning = c.unwrap_or_else(|_| {
-            stats.errors.fetch_add(1, Relaxed);
-            tracing::warn!(target:"tracing_lance","cleanup not verified; retaining WAL");
-            false
-        });
-    }
-}
-
-/// Take ownership of a previously initialized capture root, check its expected
-/// generation, recover and verify history, and start the workers. Call on a
-/// blocking thread outside a Tokio runtime.
-pub fn start(path: &Path, id: Uuid, cfg: Config) -> Result<(CaptureLayer, Control)> {
-    let result = start_inner(path, id, cfg);
-    #[cfg(feature = "diagnostics")]
-    crate::diagnostic::start(&result);
-    result
-}
-
-fn start_inner(path: &Path, id: Uuid, mut cfg: Config) -> Result<(CaptureLayer, Control)> {
-    cfg.check()?;
-    if tokio::runtime::Handle::try_current().is_ok() {
-        return Err(Error::Invalid);
-    }
-    let root = Root::open(path, id)?;
-    let guard = Arc::new(root.owner()?);
-    let h = root.recover_active()?;
-    let table = Table::new(root.path(), root.generation())?;
-    let archived = table.checked_head(&root)?;
-    let bytes = root.verify_retained(h.tip, archived)?;
-    let floor = root.floor()?;
-    table.at(floor.point)?;
-    if floor.deleting {
-        root.finish_delete(floor.point)?;
-    }
-    let stats = Arc::new(Stats {
-        backlog: Mutex::new(Backlog { sealed_seq: h.tip.seq, bytes }),
-        ..Stats::default()
-    });
-    stats.wal.store(h.tip.end, Relaxed);
-    stats.table.store(archived.end, Relaxed);
-    stats.floor.store(floor.point.seq, Relaxed);
-    let (tx, rx) = mpsc::sync_channel(cfg.queue_capacity);
-    // Wakes carry no progress or payload. One queued signal is sufficient:
-    // the durable-seal predicate is checked again before parking. Dropping
-    // both senders after WAL shutdown also wakes the receiver to stop it.
-    let (stop, stopped) = mpsc::sync_channel(1);
-    let sink = Arc::new(Sink {
-        tx: Mutex::new(Some(tx)),
-        stats: stats.clone(),
-    });
-    let mut target_roots = std::mem::take(&mut cfg.target_roots);
-    target_roots.sort_unstable();
-    target_roots.dedup();
-    let layer = CaptureLayer {
-        target_roots,
-        message_mode: cfg.message_mode,
-        opaque_field_formatter: cfg.opaque_field_formatter.take(),
-        sink: sink.clone(),
-        run: Uuid::new_v4(),
-        next: AtomicU64::new(1),
-    };
-    let wal = {
-        let r = root.clone();
-        let s = stats.clone();
-        let c = cfg.clone();
-        let g = guard.clone();
-        let wake = stop.clone();
-        thread::Builder::new().name("tracing-lance-wal".into()).spawn(move || {
-            let _guard = g;
-            let result = write_wal(r, h, &c, &s, rx, wake);
-            if result.is_err() {
-                s.failed.store(true, Relaxed);
-            }
-            result
-        })?
-    };
-    let maint = thread::Builder::new().name("tracing-lance-table".into()).spawn(move || {
-        let _guard = guard;
-        maintain(root, table, &cfg, &stats, stopped, archived)
+        ready_tx.send(run).map_err(|_| Error::Unavailable)?;
+        writer.run(&worker_config)?;
+        Ok(writer.progress)
     })?;
+    let id = match ready_rx.recv() {
+        Ok(id) => id,
+        Err(_) => return Err(handle.join().ok().and_then(std::result::Result::err).unwrap_or(Error::Unavailable)),
+    };
     Ok((
-        layer,
+        CaptureLayer::new(id, config, source.layout().clone(), sink.clone()),
         Control {
+            id,
             sink,
-            wal: Some(wal),
-            maint: Some(maint),
-            stop: Some(stop),
+            handle: Some(handle),
+            flush_gate: Mutex::new(()),
         },
     ))
 }
 
-#[cfg(test)]
-mod drop_tests {
-    use super::*;
-    use tracing_subscriber::prelude::*;
-
-    #[test]
-    fn submission_drop_reasons_are_distinct_and_counted_once() {
-        // Drive callback ordering with a hand-held receiver and lock, without
-        // races with a real writer or timings to fill the queue.
-        let (tx, rx) = mpsc::sync_channel(1);
-        let stats = Arc::new(Stats::default());
-        let sink = Arc::new(Sink {
-            tx: Mutex::new(Some(tx)),
-            stats,
-        });
-        let control = Control {
-            sink: sink.clone(),
-            wal: None,
-            maint: None,
-            stop: None,
-        };
-        let layer = CaptureLayer {
-            target_roots: vec!["demo".into()],
-            message_mode: MessageMode::Render,
-            opaque_field_formatter: Some(Arc::new(|_, _, _| panic!("known rejection must precede formatting"))),
-            sink: sink.clone(),
-            run: Uuid::new_v4(),
-            next: AtomicU64::new(1),
-        };
-        let event = || tracing::info!(target: "demo", n = 1_u64);
-        let formatted = || tracing::info!(target: "demo", "{}", format_args!("formatted"));
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
-            event();
-            event(); // QueueFull, not contention.
-            assert!(matches!(rx.try_recv(), Ok(Message::Row(_))));
-            let guard = sink.tx.lock().unwrap();
-            event(); // Contended at send.
-            formatted(); // Contended before rendering.
-            drop(guard);
-            drop(rx);
-            event(); // Disconnected receiver with a sender still present.
-            sink.tx.lock().unwrap().take();
-            formatted(); // Closed before rendering.
-            tracing::info!(target: "demo", message = "x".repeat(1025).as_str()); // Invalid before checking submission.
-            tracing::info!(target: "foreign", n = 1_u64); // Not counted.
-        });
-        // Sample a clock-related rejection as separate from application payload.
-        sink.reject(DropReason::ClockUnavailable);
-        let p = control.shutdown().unwrap();
-        assert_eq!((p.enqueued, p.dropped, p.wal_ordinal, p.table_ordinal), (1, 7, 0, 0));
-        assert_eq!(
-            p.drop_reasons,
-            DropCounts {
-                queue_full: 1,
-                contended: 2,
-                rejected_payload: 1,
-                unavailable: 2,
-                clock_unavailable: 1
-            }
-        );
-    }
+struct Writer<'a> {
+    source: Source,
+    rt: &'a Runtime,
+    appender: WalAppender,
+    progress: Progress,
+    entry: u64,
+    sink: &'a Sink,
 }
 
-#[cfg(test)]
-mod target_tests {
-    use super::*;
+impl Writer<'_> {
+    fn terminal(&self, stage: &'static str, attempted: Option<(u64, u64)>) -> Error {
+        self.sink.fail(PublicationFailure {
+            through: self.progress,
+            attempted,
+            stage,
+        })
+    }
 
-    #[test]
-    fn every_target_root_is_validated() {
-        for bad in [
-            "",
-            "front::requests",
-            "frönt",
-            "front-end",
-            "tracing_lance",
-            "tracing_lance_reader",
-            "lance",
-            "lance_core",
-            "arrow",
-            "arrow_array",
-            "datafusion",
-            "datafusion_common",
-            "object_store",
-            "object_store_more",
-            "tokio",
-            "tokio_util",
-        ] {
-            assert_eq!(Config::for_target_roots(["front", bad, "worker"]).check(), Err(Error::Invalid), "{bad:?}");
+    fn publish(&mut self, rows: &[Observation]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
         }
-        assert_eq!(Config::for_target_roots(Vec::<String>::new()).check(), Err(Error::Invalid));
-        assert_eq!(Config::for_target_roots(["x".repeat(129)]).check(), Err(Error::Invalid));
-        assert_eq!(Config::for_target_roots(["lanceboard".into(), "x".repeat(128)]).check(), Ok(()));
+        let first = self
+            .progress
+            .through_seq
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| self.terminal("sequence exhausted", None))?;
+        let end = self
+            .progress
+            .through_seq
+            .checked_add(rows.len() as u64)
+            .ok_or_else(|| self.terminal("sequence exhausted", None))?;
+        let position = self.entry.checked_add(1).ok_or_else(|| self.terminal("WAL positions exhausted", None))?;
+        let batch = self
+            .source
+            .layout()
+            .encode(self.source.schema().clone(), self.progress.capture_id, first, rows)
+            .map_err(|_| self.terminal("encode", None))?;
+        // One awaited append per range. No application re-put, no pending
+        // native buffer, no timer-driven native retry after this call settles.
+        let result = self
+            .rt
+            .block_on(self.appender.append(vec![batch]))
+            .map_err(|_| self.terminal("native WAL append", Some((first.get(), end))))?;
+        if result.entry_position != position || result.shard_id != self.progress.capture_id.0 || result.num_rows != rows.len() || result.num_batches != 1 {
+            return Err(self.terminal("unexpected native append extent", Some((first.get(), end))));
+        }
+        self.entry = position;
+        self.progress.through_seq = end;
+        self.sink.published.store(end, Ordering::Release);
+        Ok(())
     }
-}
 
-#[cfg(test)]
-mod schedule_tests {
-    use super::*;
-    #[test]
-    fn early_completion_resets_time_and_failure_suppresses_byte_retries() {
-        let mut cfg = Config::for_target_root("demo");
-        let span = Duration::from_secs(300);
-        assert_eq!(cfg.table_write_interval, span);
-        assert_eq!(cfg.table_write_bytes, Some(64 << 20));
-        let limit = cfg.table_write_bytes.unwrap();
-        let start = Instant::now();
-        let mut s = TableSchedule::new(start, &cfg);
-        assert!(!s.ready(start, limit - 1));
-        assert!(s.ready(start, limit));
-        let done = start + Duration::from_secs(90);
-        s.finish(done, false);
-        assert!(!s.ready(start + span, limit - 1));
-        assert!(!s.ready(done + span - Duration::from_nanos(1), 1));
-        assert!(s.ready(done + span, 1));
-        s.finish(done, true);
-        assert!(!s.ready(done + span - Duration::from_nanos(1), 2 * limit));
-        assert!(s.ready(done + span, 2 * limit));
-        cfg.table_write_bytes = None;
-        assert!(!TableSchedule::new(start, &cfg).ready(start, u64::MAX));
-        cfg.table_write_bytes = Some(0);
-        assert_eq!(cfg.check(), Err(Error::Invalid));
+    fn run(&mut self, config: &ProducerConfig) -> Result<()> {
+        let mut pending = Vec::with_capacity(config.batch_rows);
+        let mut sized = 0;
+        let mut deadline: Option<Instant> = None;
+        loop {
+            let work = {
+                let mut q = self.sink.queue.lock().unwrap();
+                loop {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        break None;
+                    }
+                    if let Some(work) = q.work.pop_front() {
+                        if matches!(work, Work::Row(..)) {
+                            q.rows -= 1;
+                        }
+                        break Some(work);
+                    }
+                    if !q.accepting {
+                        break None;
+                    }
+                    q = if let Some(d) = deadline {
+                        self.sink.wake.wait_timeout(q, d.saturating_duration_since(Instant::now())).unwrap().0
+                    } else {
+                        self.sink.wake.wait(q).unwrap()
+                    };
+                }
+            };
+            match work {
+                Some(Work::Row(row, bytes)) => {
+                    if sized + bytes > config.batch_bytes {
+                        self.publish(&pending)?;
+                        pending.clear();
+                        sized = 0;
+                        deadline = None;
+                    }
+                    if deadline.is_none() {
+                        deadline = Some(Instant::now() + config.batch_delay);
+                    }
+                    sized += bytes;
+                    pending.push(*row);
+                    if pending.len() != config.batch_rows {
+                        continue;
+                    }
+                    self.publish(&pending)?;
+                }
+                Some(Work::Barrier(reply)) => {
+                    if let Err(err) = self.publish(&pending) {
+                        drop(reply);
+                        return Err(err);
+                    }
+                    let _ = reply.send(self.progress);
+                }
+                None if pending.is_empty() => break,
+                None => self.publish(&pending)?,
+            }
+            pending.clear();
+            sized = 0;
+            deadline = None;
+        }
+        if config.markers {
+            let time = now_us().ok_or_else(|| self.terminal("stop marker clock unavailable", None))?;
+            self.publish(&[config.marker("producer_stop", time)])?;
+        }
+        Ok(())
     }
 }
