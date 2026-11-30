@@ -315,6 +315,139 @@ fn advisory_pin_growth_does_not_sleep_before_an_already_visited_run() {
 }
 
 #[test]
+fn empty_forced_overruns_coalesce_and_wait_then_revisit_unchanged_hints() {
+    // First simulate a long authority call, then two direct visits whose
+    // combined duration overruns. Both use real I/O with an injected clock.
+    for (first_ms, second_ms) in [(1100, 0), (600, 600)] {
+        let f = Fixture::new();
+        let mut b = Writer::new(&f.source);
+        let mut a = Writer::new(&f.source);
+        if b.run < a.run {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let mut follow = f.reader(&f.book(), Mode::Follow);
+        let due = follow.full_due;
+        for _ in 0..3 {
+            assert!(matches!(follow.step_at(due - FULL_INTERVAL).unwrap(), Step::Progress));
+        }
+        assert!(matches!(follow.step_at(due - FULL_INTERVAL).unwrap(), Step::Idle(_)));
+        #[cfg(feature = "diagnostics")]
+        let before = follow.metrics();
+        for _cycle in 0..3 {
+            let start = follow.full_due;
+            let between = start + Duration::from_millis(first_ms);
+            let end = between + Duration::from_millis(second_ms);
+            // Keep all advisory observations equal while allowing the probe
+            // deadline to expire during the last (600 ms) visit.
+            follow.probe_due = between + Duration::from_millis(10);
+            let mut samples = [start, between].into_iter();
+            let first = follow.step_with_clock(|| samples.next().unwrap()).unwrap();
+            assert!(matches!(first, Step::Progress));
+            let mut samples = [between, end].into_iter();
+            let second = follow.step_with_clock(|| samples.next().unwrap()).unwrap();
+            assert!(matches!(second, Step::Idle(wait) if wait > Duration::ZERO && wait <= POLL));
+            assert_eq!(follow.full_due, end + FULL_INTERVAL);
+            #[cfg(feature = "diagnostics")]
+            {
+                let after = follow.metrics();
+                assert_eq!(after.full_checks - before.full_checks, _cycle + 1);
+                assert_eq!(after.discoveries - before.discoveries, _cycle + 1);
+                assert_eq!(after.visits - before.visits, 2 * (_cycle + 1));
+            }
+        }
+
+        // Publish only B's final WAL row, with no owner and all advisory
+        // samples held where they were. B is the second forced visit.
+        b.append(&f.source, 1);
+        let start = follow.full_due;
+        follow.probe_due = start + FULL_INTERVAL * 2;
+        let pre = start - POLL;
+        assert!(matches!(follow.step_at(pre).unwrap(), Step::Progress));
+        assert!(matches!(follow.step_at(pre).unwrap(), Step::Idle(_)));
+        assert!(matches!(follow.step_at(start).unwrap(), Step::Progress));
+        let Step::Rows(rows) = follow.step_at(start).unwrap() else {
+            panic!("B must wake on the next forced visit despite unchanged hints");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_run(&rows, b.run, [1]);
+    }
+}
+
+#[test]
+fn slow_forced_turns_keep_discovery_live_and_preserve_rotation() {
+    let f = Fixture::new();
+    let mut a = Writer::new(&f.source);
+    let mut b = Writer::new(&f.source);
+    if b.run < a.run {
+        std::mem::swap(&mut a, &mut b);
+    }
+    a.append(&f.source, 1024);
+    let mut follow = f.reader(&f.book(), Mode::Follow);
+    let due = follow.full_due;
+    let start = due - FULL_INTERVAL;
+    let mut rows = Vec::new();
+    for _ in 0..4 {
+        if let Step::Rows(page) = follow.step_at(start).unwrap() {
+            rows.extend(page);
+        }
+    }
+    assert_run(&rows, a.run, 1..=128);
+
+    // Start a forced generation mid-sweep, with B already parked. A's
+    // backlog is ongoing, but B's quiet append is served on its FIFO turn.
+    let Step::Rows(page) = follow.step_at(start).unwrap() else {
+        panic!("A backlog")
+    };
+    rows.extend(page);
+    b.append(&f.source, 1);
+    follow.probe_due = due + POLL;
+    follow.probe_after = Some(b.run); // only A is probed on the next tick
+    let Step::Rows(page) = follow.step_at(due).unwrap() else {
+        panic!("forced B visit")
+    };
+    assert_run(&page, b.run, [1]);
+    assert_eq!(follow.forced_remaining, Some(1));
+
+    // While the generation is outstanding and the next full tick already
+    // expired, a genuine membership hint still admits C behind queued work.
+    let mut c = Writer::new(&f.source);
+    c.append(&f.source, 1);
+    let overrun = due + Duration::from_millis(1200);
+    let Step::Rows(page) = follow.step_at(overrun).unwrap() else {
+        panic!("A remains next")
+    };
+    rows.extend(page);
+    assert_eq!(follow.queue.iter().copied().collect::<Vec<_>>(), [b.run, c.run, a.run]);
+    assert_eq!(follow.forced_remaining, None);
+    assert_eq!(follow.full_due, overrun + FULL_INTERVAL);
+    assert!(matches!(follow.step_at(overrun).unwrap(), Step::Progress)); // B reaches tip
+    let Step::Rows(page) = follow.step_at(overrun).unwrap() else {
+        panic!("late C before A drains")
+    };
+    assert_run(&page, c.run, [1]);
+
+    // A second new member with hints held equal must join when authority
+    // rearms, without waiting for A's backlog to finish or for all runs to park.
+    let mut d = Writer::new(&f.source);
+    d.append(&f.source, 1);
+    let due = follow.full_due;
+    follow.probe_due = due + FULL_INTERVAL * 2;
+    for _ in 0..4 {
+        match follow.step_at(due).unwrap() {
+            Step::Rows(page) if page[0].advance.occurrence.capture_id == d.run => {
+                assert_run(&page, d.run, [1]);
+                assert_run(&rows, a.run, 1..=320);
+                return;
+            }
+            Step::Rows(page) => rows.extend(page),
+            Step::Progress => (),
+            step => panic!("backlog present, got {step:?}"),
+        }
+    }
+    panic!("late D missed its forced turn");
+}
+
+#[test]
 fn bound_errors_are_distinct_and_once_partial_keeps_healthy_sibling() {
     let f = Fixture::new();
     let mut a = Writer::new(&f.source);

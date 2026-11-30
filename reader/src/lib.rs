@@ -133,8 +133,9 @@ struct Candidate {
     issue: Option<RunFailureClass>,
 }
 
-/// Single synchronous driver. Open, step and drop on a blocking thread
-/// outside an async Tokio context. Holds no producer or maintenance lock.
+/// Single synchronous driver. Open, step and drop on a blocking thread with
+/// no entered Tokio runtime. Dropping in an async Tokio task can panic when
+/// the reader's private runtime shuts down. Holds no producer or maintenance lock.
 pub struct Reader {
     rt: Runtime,
     source: Source,
@@ -146,6 +147,9 @@ pub struct Reader {
     partial: bool,
     stopped: Option<ReadError>,
     full_due: Instant,
+    // FIFO turns owed to one authoritative check, independent of the quiet
+    // sweep. Late arrivals go behind these turns and cannot extend them.
+    forced_remaining: Option<usize>,
     probe_due: Instant,
     global_probe: Option<ChangeProbe>,
     probe_after: Option<CaptureId>,
@@ -242,6 +246,7 @@ impl Reader {
             partial: false,
             stopped: None,
             full_due: now + FULL_INTERVAL,
+            forced_remaining: None,
             probe_due: now + POLL,
             probe_after: None,
             remaining: 0,
@@ -281,8 +286,11 @@ impl Reader {
         Ok(reader)
     }
 
-    /// One bounded replay/follow visit. Does not sleep. An outer error stops
-    /// this handle; an isolated `RunFailed` leaves other runs readable.
+    /// At most one run visit, possibly with archive refresh and discovery.
+    /// Does not sleep, but synchronous I/O can block. Follow normally requests
+    /// a full check once per second; elapsed ticks coalesce during its visits.
+    /// `Idle` is wait advice, not an I/O or delivery deadline. An outer error
+    /// stops this handle; an isolated `RunFailed` leaves other runs readable.
     pub fn step(&mut self) -> Result<Step, ReadError> {
         if let Some(err) = self.stopped {
             return Err(err);
@@ -291,44 +299,81 @@ impl Reader {
             self.stopped = Some(ReadError::RuntimeContext);
             return Err(ReadError::RuntimeContext);
         }
-        let result = self.step_at(Instant::now());
+        let result = self.step_with_clock(Instant::now);
         if let Err(err) = result {
             self.stopped = Some(err);
         }
         result
     }
 
+    #[cfg(test)]
     fn step_at(&mut self, now: Instant) -> Result<Step, ReadError> {
+        self.step_with_clock(|| now)
+    }
+
+    fn step_with_clock(&mut self, mut now: impl FnMut() -> Instant) -> Result<Step, ReadError> {
+        let step = self.drive(now())?;
+        let finished = if self.forced_remaining == Some(0) {
+            self.forced_remaining = None;
+            let finished = now();
+            // Usual cadence is start-to-start. If authority or its visits
+            // overran, skip missed ticks and pace from actual completion.
+            if finished >= self.full_due {
+                self.full_due = finished + FULL_INTERVAL;
+            }
+            Some(finished)
+        } else {
+            None
+        };
+        Ok(step.unwrap_or_else(|| self.idle(finished.unwrap_or_else(now))))
+    }
+
+    // None means the driver has no immediately runnable work. Compute any
+    // wait with a fresh clock sample after the synchronous work is done.
+    fn drive(&mut self, now: Instant) -> Result<Option<Step>, ReadError> {
         if let Some(failure) = self.failures.pop_front() {
-            return Ok(Step::RunFailed(failure));
+            return Ok(Some(Step::RunFailed(failure)));
         }
         if self.mode == Mode::Follow {
             self.poll(now)?;
             if let Some(failure) = self.failures.pop_front() {
-                return Ok(Step::RunFailed(failure));
+                return Ok(Some(Step::RunFailed(failure)));
             }
         }
         if self.queue.is_empty() {
             return Ok(if self.mode == Mode::Follow {
-                self.idle(now)
+                None
             } else if self.partial {
-                Step::Partial
+                Some(Step::Partial)
             } else {
-                Step::Done
+                Some(Step::Done)
             });
         }
         if self.remaining == 0 {
             self.remaining = self.queue.len();
             self.made_progress = false;
         }
-        let run = self.queue.pop_front().expect("nonempty queue");
         self.remaining -= 1;
+        if let Some(remaining) = &mut self.forced_remaining {
+            *remaining -= 1;
+        }
+        let step = self.visit_next()?;
+        if matches!(step, Step::Progress) && self.mode == Mode::Follow && self.remaining == 0 && !self.made_progress && self.forced_remaining.unwrap_or(0) == 0
+        {
+            Ok(None)
+        } else {
+            Ok(Some(step))
+        }
+    }
+
+    fn visit_next(&mut self) -> Result<Step, ReadError> {
+        let run = self.queue.pop_front().expect("nonempty queue");
         let Member::Healthy(cursor) = self.members.get_mut(&run).expect("queued member") else {
-            return Ok(self.sweep_step(now, false));
+            return Ok(Step::Progress);
         };
         if cursor.parked && self.pin.coverage(run).through_seq <= cursor.offered {
             self.queue.push_back(run);
-            return Ok(self.sweep_step(now, false));
+            return Ok(Step::Progress);
         }
 
         #[cfg(feature = "diagnostics")]
@@ -349,12 +394,13 @@ impl Reader {
             Visit::Idle => {
                 cursor.parked = true;
                 self.queue.push_back(run);
-                Ok(self.sweep_step(now, false))
+                Ok(Step::Progress)
             }
             Visit::Progress => {
                 cursor.parked = false;
                 self.queue.push_back(run);
-                Ok(self.sweep_step(now, true))
+                self.made_progress = true;
+                Ok(Step::Progress)
             }
             Visit::Page(rows) => {
                 cursor.parked = false;
@@ -370,16 +416,12 @@ impl Reader {
         }
     }
 
-    fn sweep_step(&mut self, now: Instant, productive: bool) -> Step {
-        self.made_progress |= productive;
-        if self.mode == Mode::Follow && self.remaining == 0 && !self.made_progress {
-            self.idle(now)
-        } else {
-            Step::Progress
+    fn idle(&mut self, now: Instant) -> Step {
+        // A quiet visit can also run past the advisory tick. Do not let an
+        // expired hint deadline erase the empty generation's idle respite.
+        if now >= self.probe_due {
+            self.probe_due = now + POLL;
         }
-    }
-
-    fn idle(&self, now: Instant) -> Step {
         Step::Idle(
             POLL.min(self.full_due.saturating_duration_since(now))
                 .min(self.probe_due.saturating_duration_since(now)),
@@ -413,11 +455,10 @@ impl Reader {
                 }
             }
         }
-        let full = now >= self.full_due;
+        let full = self.forced_remaining.is_none() && now >= self.full_due;
         if full || changed {
             if full {
                 self.full_due = now + FULL_INTERVAL;
-                self.made_progress |= !self.queue.is_empty();
                 #[cfg(feature = "diagnostics")]
                 {
                     self.metrics.full_checks += 1;
@@ -435,6 +476,9 @@ impl Reader {
             self.pin = fresh;
             let discovery = self.rt.block_on(self.source.discover_runs()).map_err(namespace)?;
             self.admit_discovery(discovery)?;
+            if full {
+                self.forced_remaining = Some(self.queue.len());
+            }
         }
         Ok(())
     }

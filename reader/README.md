@@ -22,6 +22,10 @@ run IDs and an inclusive physical end per run during open, then drains those
 ranges. A later archive pin can supply the same required rows but cannot expand
 the cut. This is not an atomic multi-run snapshot. Empty genesis succeeds;
 missing or damaged selected ranges do not count as successful completion.
+The exact archived end comparison relies on `native/2` having
+[one receipt per WAL slot](../storage/native/src/archive.rs). Revisit
+[`coverage_at_entry` and the finite end check](src/cursor.rs) before merging
+receipts across slots.
 
 Default Follow: as soon as a run drains its own opening obligation it can offer
 new live rows on its next turn. A deep or failed sibling does not impose a
@@ -89,7 +93,11 @@ An unsaved advance can replay. No exactly-once effects are promised.
 
 ## Rust API
 
-Open, step and drop `Reader` on a blocking thread outside a Tokio runtime.
+Open, step and drop `Reader` on a blocking thread with no entered Tokio
+runtime. In an async program, keep the entire reader lifetime on a dedicated
+ordinary thread and send owned pages to the async side. `open` and `step`
+reject a Tokio context; dropping the reader from an async Tokio task can
+panic when its private runtime shuts down.
 `Reader::open(path, expected, &book, Mode::Once | Mode::Follow)` snapshots
 the book without gaining mutable access to it. A `step()` call does not sleep:
 
@@ -118,12 +126,29 @@ needed by a normal library or CLI build.
 
 Cold open strictly verifies retained history. It grows with receipt and manifest
 history; it is not a constant-time seek, even with a bookmark at the end.
-An unchanged authoritative refresh checks the head without revisiting historical
-row bodies. Advisory probes are throttled; Follow requests authoritative
-archive, registration and next-slot checks at least every monotonic second
-while stepped. These deadlines bound scheduling, not I/O time or pipe stalls.
-At most one decoded delivery extent is active; splitting a 4,096-row entry into
-64-row pages revalidates that extent per page. Cursors scale with runs and
-verified archive metadata with receipts/manifests. None of those bounds is a
+An unchanged authoritative refresh still resolves the head and checks pinned
+metadata, but does not reread old row bodies. A growing pin verifies intervening
+transactions and their archive extents and any corresponding retained WAL; an
+extension may copy the existing in-memory receipt catalog.
+
+While stepped, Follow normally requests a full archive and registration check
+and a direct visit to each queued run once per monotonic second, regardless of
+hints. Only one such pass can be outstanding: ticks missed during authority
+or its visits coalesce, and an overrun starts the next interval at completion.
+Advisory probes can still wake runs or prompt discovery during those visits;
+a confirmed miss of a required slot refreshes immediately. A quiet sweep
+yields wait advice of up to 50 ms, with a positive respite after an empty
+overrun. This paces checking, not delivery: I/O, time between caller steps,
+and blocked output are not bounded by these intervals.
+
+Advisory ticks usually stat directories and rotate one run; even a sweep of
+cached parks takes O(runs) driver turns. Full discovery enumerates and sorts
+run IDs and revalidates registrations. A hot read checks registration, and a
+direct tip miss may inventory the whole WAL directory, including retained
+lower names. Run and directory-entry guards cap those enumerations, not the
+archive audit or I/O within a turn. At most one decoded delivery extent is
+active; splitting a 4,096-row entry into 64-row pages revalidates that extent
+per page. Cursors scale with runs and verified archive metadata with receipts
+and manifests. Caller-retained pages are separate; none of these bounds is a
 total process RSS bound. See the [implementation contract](../design/reader/native-tail-build0.gpt62a.md)
-and [qualified-scope witnesses](../design/reader/native-tail-check0.gpt62s.md).
+and [replay and cost evidence](../design/reader/native-tail-check0.gpt62s.md).
