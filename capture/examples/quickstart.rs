@@ -15,7 +15,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Run setup, blocking controls and readback outside Tokio.
     let (layer, control) = start(&root, generation, Config::for_target_root("my_app"))?;
     tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
-        tracing::info!(target: "my_app", message = "job finished", job = 7_u64);
+        let job = 7_u64;
+        tracing::info!(target: "my_app", job, "finished job {job}");
     });
     let wal_ordinal = control.flush_wal()?;
     let progress = control.shutdown()?;

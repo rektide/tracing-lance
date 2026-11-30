@@ -12,7 +12,7 @@ pub use capture::CaptureLayer;
 pub use lifecycle::initialize;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
-pub use worker::{Config, Control, Progress, start};
+pub use worker::{Config, Control, MessageMode, Progress, start};
 
 /// Exact `tracing` target for caller-side operation events (feature `diagnostics`).
 /// Select events only, and send them to a sink independent of capture.

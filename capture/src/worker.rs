@@ -11,9 +11,26 @@ use std::{
 };
 use tracing_lance_history::{Head, MAX_SEGMENT_ROWS, Point};
 
+/// How capture handles event `message` values delivered through `tracing`'s
+/// opaque `Debug` visitor. Typed fields, including typed `message` values, are
+/// independent of this setting.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum MessageMode {
+    /// Render event messages on the caller's thread, limited to 1,024 UTF-8
+    /// bytes. This bounds output, not the time spent in application formatters.
+    /// An over-limit message or a formatter returning `fmt::Error` drops the row.
+    #[default]
+    Render,
+    /// Never invoke application formatters in this layer. Store opaque values,
+    /// including format strings with arguments, as `{"omitted":"debug"}`.
+    Strict,
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub target: String,
+    /// Defaults to [`MessageMode::Render`].
+    pub message_mode: MessageMode,
     pub queue_capacity: usize,
     pub batch_rows: usize,
     pub wal_flush_interval: Duration,
@@ -31,6 +48,7 @@ impl Config {
     pub fn for_target_root(root: impl Into<String>) -> Self {
         Self {
             target: root.into(),
+            message_mode: MessageMode::default(),
             queue_capacity: 256,
             batch_rows: MAX_SEGMENT_ROWS,
             wal_flush_interval: Duration::from_millis(100),
@@ -112,6 +130,10 @@ pub(crate) struct Sink {
 impl Sink {
     pub fn reject(&self) {
         self.stats.dropped.fetch_add(1, Relaxed);
+    }
+    // Best effort only: no reservation and no queue lock across formatting.
+    pub fn may_offer(&self) -> bool {
+        !self.stats.failed.load(Relaxed) && self.tx.try_lock().is_ok_and(|tx| tx.is_some())
     }
     pub fn offer(&self, b: Vec<u8>) {
         if let Ok(tx) = self.tx.try_lock()
@@ -398,6 +420,7 @@ fn start_inner(path: &Path, id: Uuid, cfg: Config) -> Result<(CaptureLayer, Cont
     });
     let layer = CaptureLayer {
         target: cfg.target.clone(),
+        message_mode: cfg.message_mode,
         sink: sink.clone(),
         run: Uuid::new_v4(),
         next: AtomicU64::new(1),

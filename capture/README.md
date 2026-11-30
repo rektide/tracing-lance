@@ -7,7 +7,7 @@ status: local-process-kill-qualified
 generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
 updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-30 }
 sources:
-  - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Rename target selection and WAL control, and clarify blocking setup and readback }
+  - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Clarify blocking setup and readback, and qualify bounded message rendering and the strict mode }
   - { resource: 'opencode://ses_dd647fef5ffexb00VO73LhgdaF', title: Connect the capture contract to a matched fmt and archive comparison }
   - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Link capture controls to the operation-event schema and routing guide }
   - { resource: 'opencode://ses_ddef207cfffe8OAl0jZktELvGq', title: Continuing the storage port to implement tracing capture, materialization, independent cleanup and recovery qualification }
@@ -24,7 +24,7 @@ Create a new root with `tracing_lance::initialize(path, generation)` once. Keep 
 
 ### What gets captured
 
-For a side-by-side example of what `fmt` displays and Lance actually stores from the same span and events, see the [Rust tracing API comparison](../design/tracing/api-peers0.gpt62a.md#same-application-calls-two-outputs).
+For a side-by-side example of what `fmt` displayed and Lance stored before the message default changed, see the [historical Rust tracing API comparison](../design/tracing/api-peers0.gpt62a.md#same-application-calls-two-outputs).
 
 `Config::for_target_root("my_app")` selects `my_app` and its `my_app::…` targets. The selection is local to this layer; other layers retain their own filtering. Use an application namespace, not a backend crate: the worker's `tracing_lance` diagnostics and storage instrumentation must never feed the capture path. Selected rows and table contents are private to the operator.
 
@@ -34,9 +34,17 @@ For a side-by-side example of what `fmt` displays and Lance actually stores from
 | `on_new_span` | `span_open` with initial attributes. `capture_id` (fresh UUID per start) and monotonic `span_id` identify this span; no pointer or registry slot persists. |
 | `on_close` | `span_close` when the subscriber closes the span, not each time a guard exits it. No fabricated close on death. Field updates, enter/exit timing, follows-from edges and distributed trace IDs aren't captured. Dropped rows can leave unmatched spans. |
 
-The table has `generation`, `segment`, `ordinal`, `captured_us`, `capture_id`, `kind`, `level`, `target`, `name`, nullable `span_id`/`parent_id` and `fields_json`. Ordinals are one-based queue delivery order, not wall-clock order. Fields are an ordered JSON list of `[name,value]` pairs. Strings, integers, booleans and finite floats have native JSON values; bytes, 128-bit integers and non-finite floats use tagged values. Values delivered only through the opaque `Debug` visitor (including `format_args!` messages) use `{"omitted":"debug"}`: formatting arbitrary application objects wouldn't respect a callback work bound. Use `tracing::info!(target: "my_app", message = text.as_str(), job = 7_u64)` for message fidelity.
+The table has `generation`, `segment`, `ordinal`, `captured_us`, `capture_id`, `kind`, `level`, `target`, `name`, nullable `span_id`/`parent_id` and `fields_json`. Ordinals are one-based queue delivery order, not wall-clock order. Fields are an ordered JSON list of `[name,value]` pairs. Strings, integers, booleans and finite floats have native JSON values; bytes, 128-bit integers and non-finite floats use tagged values.
 
-Admission caps are 16 declared fields, 128 bytes per field name, 1,024 per string, 256 per byte value, 512 for the callsite name, 256 for the target, and 64 KiB per encoded row. An oversized selected row, full queue, contended submission or stopped receiver increments `dropped`; nonselected targets aren't counted. `enqueued` means a row entered the in-memory queue. Callbacks don't wait for capacity, write files, render `Debug`, or receive a success reply. Process death can lose queued/unflushed rows.
+### Messages and typed fields
+
+By default (`MessageMode::Render`), capture renders the event field named `message` when `tracing` delivers it through the opaque `Debug` visitor. This is how `info!(job, "finished job {job}")` stores both `[["message","finished job 7"],["job",7]]` and `info!("finished job {job}")` stores only the message. Capture doesn't extract keys from text. Other opaque fields (`?value`, `%value`, errors, and opaque span attributes) still store `{"omitted":"debug"}` without executing the formatter. `tracing` doesn't distinguish ordinary format arguments from other opaque values in this visitor, so `message = ?value` or `message = %value` also renders on events.
+
+Set `config.message_mode = tracing_lance::MessageMode::Strict` before `start` to keep application formatters off this layer's capture path. Opaque messages then use the same omission marker. An explicitly typed field, such as `message = text.as_str()` or `job = 7_u64`, is unchanged in either mode. This setting doesn't affect other subscribers or already captured rows.
+
+Rendering runs synchronously on the emitting thread, without holding a capture lock. Capture ignores nested events delivered to it on that thread during formatting; this doesn't suppress other layers or events on other threads. A `fmt::Error` or output over the string cap drops the whole row, not a truncated message. Formatter panics aren't caught. The output bound doesn't bound application formatter time or allocations; use strict mode if that matters.
+
+Admission caps are 16 declared fields, 128 bytes per field name, 1,024 UTF-8 bytes per string (including a rendered message), 256 per byte value, 512 for the callsite name, 256 for the target, and 64 KiB per encoded row. A rejected selected row, full queue, contended submission or stopped receiver increments `dropped`; nonselected targets and suppressed nested events aren't counted. Capture checks the other fields and known rejection conditions before rendering, but capacity isn't reserved: formatting can finish and still lose the submission race or exceed the encoded row cap. `enqueued` means a row entered the in-memory queue. Callbacks don't wait for queue capacity, write files, or receive a success reply. Process death can lose queued/unflushed rows.
 
 ### Cadences and progress
 

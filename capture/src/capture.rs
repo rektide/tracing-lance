@@ -1,6 +1,7 @@
-use crate::{Uuid, now_us, worker::Sink};
+use crate::{MessageMode, Uuid, now_us, worker::Sink};
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     fmt,
     sync::{
         Arc,
@@ -19,64 +20,148 @@ use tracing_subscriber::{
     registry::{LookupSpan, SpanRef},
 };
 
+const MAX_STRING_BYTES: usize = 1024;
+
 #[derive(Default)]
 struct Fields {
     pairs: Vec<(&'static str, Value)>,
     bad: bool,
+    defer_messages: bool,
+    pending: Vec<usize>,
 }
 impl Fields {
-    fn put(&mut self, f: &Field, v: Value) {
+    fn put(&mut self, f: &Field, v: impl FnOnce() -> Value) {
+        if self.bad {
+            return;
+        }
         if self.pairs.len() >= 16 || f.name().len() > 128 {
             self.bad = true;
         } else {
-            self.pairs.push((f.name(), v));
+            self.pairs.push((f.name(), v()));
         }
     }
 }
 impl Visit for Fields {
     fn record_str(&mut self, f: &Field, v: &str) {
-        if v.len() > 1024 {
+        if v.len() > MAX_STRING_BYTES {
             self.bad = true;
         } else {
-            self.put(f, json!(v));
+            self.put(f, || json!(v));
         }
     }
     fn record_i64(&mut self, f: &Field, v: i64) {
-        self.put(f, json!(v));
+        self.put(f, || json!(v));
     }
     fn record_u64(&mut self, f: &Field, v: u64) {
-        self.put(f, json!(v));
+        self.put(f, || json!(v));
     }
     fn record_f64(&mut self, f: &Field, v: f64) {
-        if v.is_finite() {
-            self.put(f, json!(v));
-        } else {
-            self.put(f, json!({"float":v.to_string()}));
-        }
+        self.put(f, || if v.is_finite() { json!(v) } else { json!({"float":v.to_string()}) });
     }
     fn record_bool(&mut self, f: &Field, v: bool) {
-        self.put(f, json!(v));
+        self.put(f, || json!(v));
     }
     fn record_i128(&mut self, f: &Field, v: i128) {
-        self.put(f, json!({"i128":v.to_string()}));
+        self.put(f, || json!({"i128":v.to_string()}));
     }
     fn record_u128(&mut self, f: &Field, v: u128) {
-        self.put(f, json!({"u128":v.to_string()}));
+        self.put(f, || json!({"u128":v.to_string()}));
     }
     fn record_bytes(&mut self, f: &Field, v: &[u8]) {
         if v.len() > 256 {
             self.bad = true;
         } else {
-            self.put(f, json!({"bytes":v}));
+            self.put(f, || json!({"bytes":v}));
         }
     }
     fn record_debug(&mut self, f: &Field, _: &dyn fmt::Debug) {
-        self.put(f, json!({"omitted":"debug"}));
+        if self.defer_messages && f.name() == "message" {
+            let index = self.pairs.len();
+            // The empty string is the smallest possible rendered value. It
+            // lets the caller reject a row already over budget before rendering.
+            self.put(f, || Value::String(String::new()));
+            if !self.bad {
+                self.pending.push(index);
+            }
+        } else {
+            self.put(f, || json!({"omitted":"debug"}));
+        }
     }
+}
+
+// Values borrowed by Visit can't be kept. Revisit only after all the ordinary
+// data has been checked, and replace opaque messages in visitation order.
+struct RenderMessages<'a> {
+    pairs: &'a mut [(&'static str, Value)],
+    pending: std::slice::Iter<'a, usize>,
+    bad: bool,
+}
+impl Visit for RenderMessages<'_> {
+    // Visit defaults would forward typed values to record_debug. Ignore them
+    // even when a callsite records both typed and opaque values named message.
+    fn record_str(&mut self, _: &Field, _: &str) {}
+    fn record_i64(&mut self, _: &Field, _: i64) {}
+    fn record_u64(&mut self, _: &Field, _: u64) {}
+    fn record_f64(&mut self, _: &Field, _: f64) {}
+    fn record_bool(&mut self, _: &Field, _: bool) {}
+    fn record_i128(&mut self, _: &Field, _: i128) {}
+    fn record_u128(&mut self, _: &Field, _: u128) {}
+    fn record_bytes(&mut self, _: &Field, _: &[u8]) {}
+    fn record_debug(&mut self, f: &Field, v: &dyn fmt::Debug) {
+        if !self.bad && f.name() == "message" {
+            if let Some(&index) = self.pending.next()
+                && let Some(text) = render_message(v)
+            {
+                self.pairs[index].1 = Value::String(text);
+            } else {
+                self.bad = true;
+            }
+        }
+    }
+}
+
+thread_local! {
+    static RENDERING_MESSAGE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct RenderingMessage;
+impl Drop for RenderingMessage {
+    fn drop(&mut self) {
+        RENDERING_MESSAGE.set(false);
+    }
+}
+
+struct MessageBuffer {
+    text: String,
+    over_limit: bool,
+}
+impl fmt::Write for MessageBuffer {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if self.over_limit || s.len() > MAX_STRING_BYTES - self.text.len() {
+            // Some application formatters ignore write errors. Overflow must
+            // still invalidate the row even if the formatter returns Ok.
+            self.over_limit = true;
+            return Err(fmt::Error);
+        }
+        self.text.push_str(s);
+        Ok(())
+    }
+}
+
+fn render_message(value: &dyn fmt::Debug) -> Option<String> {
+    let mut out = MessageBuffer {
+        text: String::with_capacity(MAX_STRING_BYTES),
+        over_limit: false,
+    };
+    RENDERING_MESSAGE.set(true);
+    let _guard = RenderingMessage;
+    fmt::write(&mut out, format_args!("{value:?}")).ok()?;
+    (!out.over_limit).then_some(out.text)
 }
 
 pub struct CaptureLayer {
     pub(crate) target: String,
+    pub(crate) message_mode: MessageMode,
     pub(crate) sink: Arc<Sink>,
     pub(crate) run: Uuid,
     pub(crate) next: AtomicU64,
@@ -89,22 +174,25 @@ impl CaptureLayer {
     fn wanted(&self, m: &Metadata<'_>) -> bool {
         m.target() == self.target || m.target().strip_prefix(self.target.as_str()).is_some_and(|s| s.starts_with("::"))
     }
-    fn emit(&self, m: &Metadata<'_>, kind: &str, span: Option<u64>, parent: Option<u64>, record: impl FnOnce(&mut Fields)) {
+    fn emit(&self, m: &Metadata<'_>, kind: &str, span: Option<u64>, parent: Option<u64>, record: impl Fn(&mut dyn Visit)) {
         if m.fields().len() > 16 || m.name().len() > 512 || m.target().len() > 256 {
             self.sink.reject();
             return;
         }
-        let mut f = Fields::default();
-        record(&mut f);
-        let Ok(ts) = now_us() else {
-            self.sink.reject();
-            return;
+        let mut f = Fields {
+            defer_messages: m.is_event() && self.message_mode == MessageMode::Render,
+            ..Fields::default()
         };
+        record(&mut f);
         if f.bad {
             self.sink.reject();
             return;
         }
-        let row = TraceRow {
+        let Ok(ts) = now_us() else {
+            self.sink.reject();
+            return;
+        };
+        let mut row = TraceRow {
             capture_id: self.run.to_string(),
             captured_us: ts,
             kind: kind.into(),
@@ -115,6 +203,30 @@ impl CaptureLayer {
             parent_id: parent,
             fields_json: serde_json::to_string(&f.pairs).expect("JSON primitives"),
         };
+        let Ok(bytes) = encode_row(&row) else {
+            self.sink.reject();
+            return;
+        };
+        if f.pending.is_empty() {
+            self.sink.offer(bytes);
+            return;
+        }
+        drop(bytes);
+        if !self.sink.may_offer() {
+            self.sink.reject();
+            return;
+        }
+        let mut messages = RenderMessages {
+            pairs: &mut f.pairs,
+            pending: f.pending.iter(),
+            bad: false,
+        };
+        record(&mut messages);
+        if messages.bad || messages.pending.len() != 0 {
+            self.sink.reject();
+            return;
+        }
+        row.fields_json = serde_json::to_string(&f.pairs).expect("JSON primitives");
         match encode_row(&row) {
             Ok(bytes) => self.sink.offer(bytes),
             Err(_) => self.sink.reject(),
@@ -126,7 +238,9 @@ impl CaptureLayer {
 }
 impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for CaptureLayer {
     fn on_event(&self, e: &Event<'_>, ctx: Context<'_, S>) {
-        if self.wanted(e.metadata()) {
+        // Macro dispatch may already suppress reentry, but an explicit Dispatch
+        // can deliver an event here from inside an application's formatter.
+        if !RENDERING_MESSAGE.get() && self.wanted(e.metadata()) {
             self.emit(e.metadata(), "event", None, self.key(ctx.event_span(e)), |v| e.record(v));
         }
     }

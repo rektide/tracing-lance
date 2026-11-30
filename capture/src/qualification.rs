@@ -12,6 +12,8 @@ use tracing_lance_history::{Error as HistoryError, Point, encode_row, read_hot};
 use tracing_lance_reader::{Mode, ReadError, Reader, ReaderOptions, Record, Start, Step, Token, TraceRow};
 use tracing_subscriber::prelude::*;
 
+mod messages;
+
 const TEN: Duration = Duration::from_millis(10);
 const HOUR: Duration = Duration::from_secs(3600);
 fn config() -> Config {

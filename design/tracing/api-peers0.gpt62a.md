@@ -5,7 +5,9 @@ description: Five peer designs compared to tracing-lance, with a matched fmt/cap
 resource: /design/tracing/api-peers0.gpt62a.md
 status: researched
 generated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-29 }
+updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-30 }
 sources:
+  - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Mark the original comparison as historical and link the implemented message contract }
   - { resource: 'opencode://ses_dd647fef5ffexb00VO73LhgdaF', title: Download upstream implementations and compare their examples with a matched local capture and replay }
   - { resource: /capture/src/worker.rs, title: Current config, startup, controls and progress }
   - { resource: /capture/src/capture.rs, title: Current target admission, field visitor and span callbacks }
@@ -18,6 +20,8 @@ sources:
 ---
 
 # How Rust tracing sinks are configured, observed and read back
+
+This study records the API and capture output before the follow-up changes. The original fixture and observations below are unchanged. For current naming and readback, see the [quickstart](../../README.md#quickstart); capture now renders event messages by default, with [strict mode](../../capture/README.md#messages-and-typed-fields) retaining the previous omission behavior.
 
 **Keep the layer/control pair. The first thing to improve is what a caller can predict from a call site.** `Config::new("shop")` looks like naming a service; it actually determines which input can ever reach the archive. A familiar `info!` call can display a message on stderr and store only an omission marker in Lance. And `flush()` can succeed before that event is in `events.lance`. Each behavior is defensible; none is obvious from the spelling.
 

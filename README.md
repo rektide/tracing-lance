@@ -7,7 +7,7 @@ status: local-process-kill-qualified
 generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
 updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-30 }
 sources:
-  - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Name target selection and the WAL barrier, and verify the capture-to-reader quickstart }
+  - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Clarify target selection and the WAL barrier, and verify the quickstart with independent message and typed field capture }
   - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Point users to opt-in diagnostics and the benchmark's hardware counter modes }
   - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: Connect reader users to the timeline experiment collection }
   - { resource: 'opencode://ses_dd6bdc959ffed4D7a2PfGlAOLW', title: Locate the checked local Criterion benchmarks and Cargo workflow }
@@ -40,13 +40,16 @@ use tracing_subscriber::prelude::*;
 
 let (layer, control) = start(&root, generation, Config::for_target_root("my_app"))?;
 tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
-    tracing::info!(target: "my_app", message = "job finished", job = 7_u64);
+    let job = 7_u64;
+    tracing::info!(target: "my_app", job, "finished job {job}");
 });
 let wal_ordinal = control.flush_wal()?;
 let progress = control.shutdown()?; // A table backlog stays recoverable on disk.
 ```
 
-The explicit string `message` above is stored as a string field. The layer doesn't call `Debug` or `Display`: values passed to the opaque visitor, including `?value`, `%value` and interpolated tracing messages, get an omission marker. A tracing call is not a durability receipt: check `progress.dropped`. The blocking `flush_wal()` seals rows enqueued before its FIFO barrier; neither it nor `shutdown()` forces a table write. Check `progress.table_ordinal` for verified table progress.
+The message renders as text by default. The separate `job` field stays numeric; `{job}` alone would not create that field. Rendering is limited to 1,024 bytes, not to a fixed amount of application formatter time. Set `config.message_mode = tracing_lance::MessageMode::Strict` before `start` to [avoid running application formatters in capture](capture/README.md#messages-and-typed-fields).
+
+A tracing call is not a durability receipt: check `progress.dropped`. The blocking `flush_wal()` seals rows enqueued before its FIFO barrier; neither it nor `shutdown()` forces a table write. Check `progress.table_ordinal` for verified table progress.
 
 **Read the event.** Run the [complete example](capture/examples/quickstart.rs) from a disk-backed Linux checkout. It creates a fresh history, captures the event, then opens `Reader::open(&root, generation, Start::Beginning, Mode::Once)` outside Tokio. The reader works even when `events.lance` is behind:
 
@@ -59,7 +62,7 @@ TMPDIR="$demo" cargo +stable run --locked -p tracing-lance --example quickstart 
 
 ```text
 wal_ordinal=1 table_ordinal=0
-1 event my_app [["message","job finished"],["job",7]]
+1 event my_app [["message","finished job 7"],["job",7]]
 ```
 
 To [resume later](reader/README.md#library), save `record.token()` only after your sink accepts that row and all earlier selected rows, then reopen with `Start::After(token)`. The producer's WAL ordinal is not that acceptance checkpoint.
