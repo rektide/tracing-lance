@@ -15,7 +15,7 @@ use tracing_subscriber::prelude::*;
 const TEN: Duration = Duration::from_millis(10);
 const HOUR: Duration = Duration::from_secs(3600);
 fn config() -> Config {
-    let mut c = Config::new("demo");
+    let mut c = Config::for_target_root("demo");
     c.wal_flush_interval = TEN;
     c.table_write_interval = TEN;
     c.cleanup_interval = TEN;
@@ -140,7 +140,7 @@ fn worker_failures_and_recovery_keep_caller_dispatch_local() {
     let d = scratch();
     let root = d.path().join("root");
     let id = Uuid::new_v4();
-    let mut cfg = Config::new("demo");
+    let mut cfg = Config::for_target_root("demo");
     cfg.wal_flush_interval = HOUR;
     cfg.table_write_interval = HOUR;
     cfg.cleanup_interval = HOUR;
@@ -160,7 +160,7 @@ fn worker_failures_and_recovery_keep_caller_dispatch_local() {
         assert!(matches!(start(&root, id, cfg.clone()), Err(Error::Busy)));
         let input = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
         tracing::dispatcher::with_default(&input, || tracing::info!(target:"demo", n = 1u64));
-        assert_eq!(control.flush().unwrap(), 1);
+        assert_eq!(control.flush_wal().unwrap(), 1);
         // Wait on the observed worker outcome, never on a presumed elapsed time.
         wait(|| control.progress().maintenance_errors == 1);
         let sample = control.progress();
@@ -171,7 +171,7 @@ fn worker_failures_and_recovery_keep_caller_dispatch_local() {
         fs::create_dir(root.join("head.stage")).unwrap();
         tracing::dispatcher::with_default(&input, || tracing::info!(target:"demo", n = 2u64));
         drop(input);
-        assert_eq!(control.flush(), Err(Error::Stopped));
+        assert_eq!(control.flush_wal(), Err(Error::Stopped));
         assert!(matches!(control.shutdown(), Err(Error::Io)));
         fs::remove_dir(root.join("head.stage")).unwrap();
         fs::remove_file(root.join("fixture-lose-reply")).unwrap();
@@ -179,7 +179,7 @@ fn worker_failures_and_recovery_keep_caller_dispatch_local() {
         let (layer, recovered) = start(&root, id, cfg.clone()).unwrap();
         assert_eq!(recovered.progress().wal_ordinal, 1);
         emit(layer, || tracing::info!(target:"demo", n = 3u64));
-        assert_eq!(recovered.flush().unwrap(), 2);
+        assert_eq!(recovered.flush_wal().unwrap(), 2);
         assert_eq!(recovered.shutdown().unwrap().wal_ordinal, 2);
         let (_layer, implicit) = start(&root, id, cfg).unwrap();
         drop(implicit); // No event from Drop; drains and joins as before.
@@ -227,7 +227,7 @@ fn public_capture_wal_table_and_independent_retirement() {
         tracing::info!(target:"demo", too_long=old.as_str());
         tracing::info!(target:"lance::io",message="excluded");
     });
-    assert_eq!(ctrl.flush().unwrap(), 3);
+    assert_eq!(ctrl.flush_wal().unwrap(), 3);
     assert_eq!(ctrl.progress().dropped, 1);
     let hot = read_hot(&path, id, 0).unwrap().unwrap();
     assert_eq!(hot.segment, 1);
@@ -261,7 +261,7 @@ fn public_capture_wal_table_and_independent_retirement() {
     gate.lock_shared().unwrap();
     let (layer, ctrl) = start(&path, id, cfg).unwrap();
     emit(layer, || tracing::info!(target:"demo",message="later"));
-    ctrl.flush().unwrap();
+    ctrl.flush_wal().unwrap();
     thread::sleep(TEN * 5);
     assert!(path.join("segment-0000000000000001").exists());
     drop(gate);
@@ -313,7 +313,7 @@ fn fixture() {
             tracing::info!(target:"demo",message="third");
         }
     });
-    ctrl.flush().unwrap();
+    ctrl.flush_wal().unwrap();
     thread::park_timeout(Duration::from_secs(150));
     panic!("unreaped fixture");
 }
@@ -377,7 +377,7 @@ fn process_death_recovers_wal_table_and_retiring_intent() {
             assert_eq!(h.rows.len(), 2);
         }
         emit(layer, || tracing::info!(target:"demo",message="third"));
-        assert_eq!(ctrl.flush().unwrap(), 3);
+        assert_eq!(ctrl.flush_wal().unwrap(), 3);
         wait(|| ctrl.progress().table_ordinal == 3);
         assert!(matches!(follower.poll(), Ok(Step::Progress)));
         assert_eq!(ordinals(&page(&mut follower)), [3]);
@@ -402,7 +402,7 @@ fn archive_reply_loss_and_matching_receipt_with_wrong_data() {
         cfg.wal_retention = if wrong { Duration::ZERO } else { HOUR };
         let (layer, ctrl) = start(&root, id, cfg.clone()).unwrap();
         emit(layer, || tracing::info!(target:"demo",message="authoritative"));
-        ctrl.flush().unwrap();
+        ctrl.flush_wal().unwrap();
         wait(|| ctrl.progress().maintenance_errors >= if wrong { 3 } else { 1 });
         if !wrong {
             wait(|| ctrl.progress().table_ordinal == 1);
@@ -880,7 +880,7 @@ fn byte_trigger_recovers_without_input_and_counts_only_unarchived_payloads() {
         one();
         one();
     });
-    ctrl.flush().unwrap();
+    ctrl.flush_wal().unwrap();
     let mut sizes = vec![];
     for after in 0..2 {
         let h = read_hot(&root, id, after).unwrap().unwrap();
@@ -898,11 +898,11 @@ fn byte_trigger_recovers_without_input_and_counts_only_unarchived_payloads() {
     assert!(read_hot(&root, id, 0).unwrap().is_some());
     emit(layer, || {
         one();
-        ctrl.flush().unwrap();
+        ctrl.flush_wal().unwrap();
         assert_eq!(ctrl.progress().unmaterialized_bytes, sizes[0]);
         assert_eq!(table(&root).0, 3);
         one();
-        ctrl.flush().unwrap();
+        ctrl.flush_wal().unwrap();
     });
     // No periodic table/cleanup wake: the live seal must wake the parked owner.
     wait(|| ctrl.progress().table_ordinal == 4);
@@ -925,10 +925,10 @@ fn failed_size_run_does_not_retry_on_new_seals() {
     let (layer, ctrl) = start(&path, id, cfg).unwrap();
     emit(layer, || {
         tracing::info!(target:"demo",message="first");
-        ctrl.flush().unwrap();
+        ctrl.flush_wal().unwrap();
         wait(|| ctrl.progress().maintenance_errors == 1);
         tracing::info!(target:"demo",message="second");
-        ctrl.flush().unwrap();
+        ctrl.flush_wal().unwrap();
     });
     // The cleanup clock continues ticking, but cannot authorize deletion or
     // trigger a second archive attempt against the conflicting receipt/data.

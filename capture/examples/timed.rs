@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = PathBuf::from(std::env::args_os().nth(1).ok_or("supply a new absolute root under an owned directory")?);
     let id = Uuid::new_v4();
     initialize(&path, id)?;
-    let mut cfg = Config::new("demo");
+    let mut cfg = Config::for_target_root("demo");
     cfg.wal_flush_interval = Duration::from_millis(25);
     cfg.table_write_interval = Duration::from_secs(1);
     cfg.cleanup_interval = Duration::from_millis(100);

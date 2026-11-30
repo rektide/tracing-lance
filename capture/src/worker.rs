@@ -26,9 +26,11 @@ pub struct Config {
     pub wal_retention: Duration,
 }
 impl Config {
-    pub fn new(application_target: impl Into<String>) -> Self {
+    /// Use the default settings and select `root` and its `root::…` targets.
+    /// [`start`] validates the application target root and settings.
+    pub fn for_target_root(root: impl Into<String>) -> Self {
         Self {
-            target: application_target.into(),
+            target: root.into(),
             queue_capacity: 256,
             batch_rows: MAX_SEGMENT_ROWS,
             wal_flush_interval: Duration::from_millis(100),
@@ -122,8 +124,9 @@ impl Sink {
         }
     }
 }
-/// Blocking controls. Dropping drains queued WAL work and joins both owners;
-/// use shutdown to observe the result. Neither forces table materialization.
+/// Run blocking controls and drop this handle on a blocking thread outside
+/// Tokio. Dropping drains queued WAL work and joins both owners; use
+/// [`Control::shutdown`] to observe the result. Neither forces table materialization.
 pub struct Control {
     sink: Arc<Sink>,
     wal: Option<JoinHandle<Result<()>>>,
@@ -144,14 +147,16 @@ impl Control {
             wal_failed: s.failed.load(Relaxed),
         }
     }
-    /// FIFO barrier: seal all previously enqueued rows and return the WAL ordinal.
-    pub fn flush(&self) -> Result<u64> {
-        let result = self.flush_inner();
+    /// Block until the FIFO barrier seals all previously enqueued rows, then
+    /// return the WAL ordinal. This does not wait for `events.lance` to catch up
+    /// or account for rows that never entered the queue.
+    pub fn flush_wal(&self) -> Result<u64> {
+        let result = self.flush_wal_inner();
         #[cfg(feature = "diagnostics")]
         crate::diagnostic::flush(&result);
         result
     }
-    fn flush_inner(&self) -> Result<u64> {
+    fn flush_wal_inner(&self) -> Result<u64> {
         let (reply, rx) = mpsc::channel();
         self.sink
             .tx
@@ -349,7 +354,9 @@ fn maintain(root: Root, table: Table, cfg: &Config, stats: &Stats, wake: Receive
     }
 }
 
-/// Open a previously initialized capture root. Call outside a Tokio runtime.
+/// Take ownership of a previously initialized capture root, check its expected
+/// generation, recover and verify history, and start the workers. Call on a
+/// blocking thread outside a Tokio runtime.
 pub fn start(path: &Path, id: Uuid, cfg: Config) -> Result<(CaptureLayer, Control)> {
     let result = start_inner(path, id, cfg);
     #[cfg(feature = "diagnostics")]
@@ -430,7 +437,7 @@ mod schedule_tests {
     use super::*;
     #[test]
     fn early_completion_resets_time_and_failure_suppresses_byte_retries() {
-        let mut cfg = Config::new("demo");
+        let mut cfg = Config::for_target_root("demo");
         let span = Duration::from_secs(300);
         assert_eq!(cfg.table_write_interval, span);
         assert_eq!(cfg.table_write_bytes, Some(64 << 20));

@@ -11,7 +11,7 @@ fn main() {
     let args: Vec<_> = std::env::args().collect();
     let root = PathBuf::from(&args[2]);
     let generation = Uuid::parse_str(&args[3]).unwrap();
-    let mut cfg = Config::new("timeline");
+    let mut cfg = Config::for_target_root("timeline");
     let hour = Duration::from_secs(3600);
     cfg.wal_flush_interval = hour;
     cfg.table_write_interval = hour;
@@ -27,7 +27,7 @@ fn main() {
                 let b = tracing::info_span!(target: "timeline", "B");
                 tracing::info!(target: "timeline", parent: &a, message = "synthetic mark");
                 drop(a);
-                assert_eq!(ctl.flush().unwrap(), 4);
+                assert_eq!(ctl.flush_wal().unwrap(), 4);
                 let p = ctl.shutdown().unwrap();
                 assert_eq!(
                     (p.enqueued, p.dropped, p.wal_ordinal, p.table_ordinal, p.retired_segment, p.maintenance_errors),

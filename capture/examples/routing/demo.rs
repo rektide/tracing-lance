@@ -186,7 +186,7 @@ fn report(_control: &Control) {
 fn drive(root: &Path, emit: impl FnOnce(CaptureLayer, &Control)) -> Result<Run> {
     let generation = Uuid::new_v4();
     initialize(root, generation)?;
-    let mut config = Config::new("journallogue");
+    let mut config = Config::for_target_root("journallogue");
     let hour = Duration::from_secs(3600);
     config.wal_flush_interval = hour;
     config.table_write_bytes = None;
@@ -194,7 +194,7 @@ fn drive(root: &Path, emit: impl FnOnce(CaptureLayer, &Control)) -> Result<Run> 
     config.cleanup_interval = hour;
     let (layer, control) = start(root, generation, config)?;
     emit(layer, &control); // Close the layer before sealing enqueued rows.
-    let cut = control.flush()?;
+    let cut = control.flush_wal()?;
     let progress = control.shutdown()?;
     let mut reader = Reader::open(root, generation, Start::Beginning, Mode::Once)?;
     let mut rows = Vec::new();

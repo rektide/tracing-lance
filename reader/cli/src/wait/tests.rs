@@ -74,7 +74,7 @@ fn source() -> (tempfile::TempDir, PathBuf, Uuid, Config) {
     let root = d.path().join("root");
     let id = Uuid::new_v4();
     initialize(&root, id).unwrap();
-    let mut cfg = Config::new("demo");
+    let mut cfg = Config::for_target_root("demo");
     cfg.wal_flush_interval = Duration::from_secs(3600);
     cfg.table_write_interval = cfg.wal_flush_interval;
     cfg.cleanup_interval = cfg.wal_flush_interval;
@@ -208,7 +208,7 @@ fn strict_probe_flag_checks_archive_predecessor_at_watchdog() {
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
     let commit = |ordinal| {
         tracing::dispatcher::with_default(&dispatch, || tracing::info!(target: "demo", ordinal));
-        assert_eq!(control.flush().unwrap(), ordinal);
+        assert_eq!(control.flush_wal().unwrap(), ordinal);
         let deadline = Instant::now() + Duration::from_secs(30);
         while control.progress().table_ordinal < ordinal {
             assert!(Instant::now() < deadline, "archive did not reach the requested ordinal");

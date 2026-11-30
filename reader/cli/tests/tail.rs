@@ -104,7 +104,7 @@ fn follows_then_resumes(wait: Option<&str>) {
     assert_eq!(contents(&root), genesis);
 
     let keep_hot = Duration::from_secs(3600);
-    let mut cfg = Config::new("fixture");
+    let mut cfg = Config::for_target_root("fixture");
     cfg.wal_flush_interval = keep_hot;
     cfg.table_write_interval = keep_hot;
     cfg.cleanup_interval = keep_hot;

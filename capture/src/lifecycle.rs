@@ -25,6 +25,8 @@ fn mkdir(path: &Path) -> Result<()> {
 }
 
 /// Create an exclusive new capture root, including an empty queryable Lance table.
+/// Call on a blocking thread outside a Tokio runtime. Save the non-nil generation
+/// UUID in operator configuration for subsequent starts and reads.
 pub fn initialize(path: &Path, id: Uuid) -> Result<()> {
     let result = initialize_inner(path, id);
     #[cfg(feature = "diagnostics")]

@@ -5,8 +5,9 @@ description: Application-facing capture semantics, table commit and WAL deletion
 resource: /capture/README.md
 status: local-process-kill-qualified
 generated: { by: 'model:openai/gpt-6.2-astra#xhigh', at: 2026-11-28 }
-updated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-29 }
+updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-30 }
 sources:
+  - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Rename target selection and WAL control, and clarify blocking setup and readback }
   - { resource: 'opencode://ses_dd647fef5ffexb00VO73LhgdaF', title: Connect the capture contract to a matched fmt and archive comparison }
   - { resource: 'opencode://ses_dd674c30effekpNnE0EF2Xni6t', title: Link capture controls to the operation-event schema and routing guide }
   - { resource: 'opencode://ses_ddef207cfffe8OAl0jZktELvGq', title: Continuing the storage port to implement tracing capture, materialization, independent cleanup and recovery qualification }
@@ -19,13 +20,13 @@ sources:
 
 # From a tracing callback to a queryable row
 
-Create a new root with `tracing_lance::initialize(path, generation)` once. Use `uuid::Uuid` for the generation. For every run, `start` returns a layer and a blocking `Control`. Attach one capture layer per `Registry` and supply the subscriber wherever the application emits; `with_default` is thread-scoped. Initialization, startup, hot reads, flush and shutdown belong on a blocking thread outside a Tokio runtime. See the [setup](../README.md) and [runnable example](examples/timed.rs).
+Create a new root with `tracing_lance::initialize(path, generation)` once. Keep that canonical path and non-nil `uuid::Uuid` in operator configuration; pass the independently configured generation on every start and read. For every run, the fallible `start` returns a layer and a `Control`. Attach one capture layer per `Registry` and supply the subscriber wherever the application emits; `with_default` is thread-scoped. Run initialization, startup, readback, and blocking controls (`flush_wal`, `shutdown` and dropping `Control`) on a blocking thread outside a Tokio runtime. See the [quickstart](../README.md#quickstart) and [timed example](examples/timed.rs).
 
 ### What gets captured
 
 For a side-by-side example of what `fmt` displays and Lance actually stores from the same span and events, see the [Rust tracing API comparison](../design/tracing/api-peers0.gpt62a.md#same-application-calls-two-outputs).
 
-`Config::new("my_app")` selects `my_app` and its `my_app::…` targets. The selection is local to this layer; other layers retain their own filtering. Use an application namespace, not a backend crate: the worker's `tracing_lance` diagnostics and storage instrumentation must never feed the capture path. Selected rows and table contents are private to the operator.
+`Config::for_target_root("my_app")` selects `my_app` and its `my_app::…` targets. The selection is local to this layer; other layers retain their own filtering. Use an application namespace, not a backend crate: the worker's `tracing_lance` diagnostics and storage instrumentation must never feed the capture path. Selected rows and table contents are private to the operator.
 
 | Callback | Stored meaning |
 | --- | --- |
@@ -43,7 +44,7 @@ Admission caps are 16 declared fields, 128 bytes per field name, 1,024 per strin
 | --- | ---: | --- |
 | `queue_capacity` | 256 | Bounded slots (1–4,096). |
 | `batch_rows` | 64 | Flush at this many rows (1–64); max 4 MiB per batch. |
-| `wal_flush_interval` | 100 ms | Non-sliding deadline from the first dequeued row of a pending batch. A count trigger or explicit FIFO `flush()` can seal it earlier. |
+| `wal_flush_interval` | 100 ms | Non-sliding deadline from the first dequeued row of a pending batch. A count trigger or explicit FIFO `flush_wal()` can seal it earlier. |
 | `table_write_interval` | 5 min | Start a pass through the current sealed tip on a monotonic timer. The interval restarts when the pass finishes. No empty version is created. |
 | `table_write_bytes` | `Some(64 * 1024 * 1024)` | Start an early table pass once sealed, not-yet-verified WAL rows reach this many serialized trace-row bytes. Excludes IPC overhead and retained, already-materialized WAL. `None` disables the size trigger; zero is invalid. |
 | `cleanup_interval` | 60 s | Check the oldest retained segment for reclamation, even if nothing new was written. |
@@ -51,7 +52,7 @@ Admission caps are 16 declared fields, 128 bytes per field name, 1,024 per strin
 
 WAL intake runs on its own thread. Archive and cleanup share one maintenance owner and interleave at segment boundaries using independent monotonic deadlines; slow I/O can delay either, so these intervals aren't latency guarantees. Restart reconstructs pending bytes from the verified WAL suffix, so an early pass can start without another event. Each segment append adds data files and a manifest version; it does not rewrite existing data. Changing the cadence does not reduce the file count because a pass still appends each segment separately. Table history and data accumulate. No hard total byte cap, indexing or compaction.
 
-`Control::progress()` reports per-run admissions/drops and cumulative durable ordinals. `unmaterialized_rows()` measures verified WAL minus verified table progress, not queue length; `unmaterialized_bytes` is the byte counter used for the early trigger. A live table error increments `maintenance_errors`, leaves the unverified WAL in place and waits a full table interval before retrying. The retry checks for a committed receipt instead of assuming the prior append failed. WAL failure stops intake; `flush()`/`shutdown()` report failure. Exclude the old owner and reopen to determine what actually landed; do not replay tracing calls blindly. A successful `flush()` covers *enqueued* rows before its FIFO barrier. `shutdown()` stops admission, drains and seals the remaining queue and joins workers, without requiring a table write. A closed layer can only drop new rows. Crashing before shutdown carries no such guarantee.
+`Control::progress()` reports per-run admissions/drops and cumulative durable ordinals. `unmaterialized_rows()` measures verified WAL minus verified table progress, not queue length; `unmaterialized_bytes` is the byte counter used for the early trigger. A live table error increments `maintenance_errors`, leaves the unverified WAL in place and waits a full table interval before retrying. The retry checks for a committed receipt instead of assuming the prior append failed. WAL failure stops intake; `flush_wal()`/`shutdown()` report failure. Exclude the old owner and reopen to determine what actually landed; do not replay tracing calls blindly. A successful `flush_wal()` returns the sealed WAL ordinal covering *enqueued* rows before its FIFO barrier. `shutdown()` stops admission, drains and seals the remaining queue and joins workers. Neither forces table materialization; use `table_ordinal` for verified table progress. A closed layer can only drop new rows. Crashing before shutdown carries no such guarantee.
 
 The default-off `diagnostics` feature adds root events for explicit operations, plus `Progress::emit_diagnostic()` for an owned sample. See the [operation schema and routing guide](routing.md); these events cannot be captured by this layer.
 

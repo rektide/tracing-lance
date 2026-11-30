@@ -11,7 +11,7 @@ fn main() {
     let args: Vec<_> = std::env::args().collect();
     let root = PathBuf::from(&args[2]);
     let gen_id = Uuid::parse_str(&args[3]).unwrap();
-    let mut cfg = Config::new("timeline");
+    let mut cfg = Config::for_target_root("timeline");
     let hour = Duration::from_secs(3600);
     cfg.wal_flush_interval = hour;
     cfg.table_write_interval = hour;
@@ -38,7 +38,7 @@ fn main() {
                     }
                 }
                 drop(a);
-                assert_eq!(ctl.flush().unwrap(), 193);
+                assert_eq!(ctl.flush_wal().unwrap(), 193);
                 let p = ctl.shutdown().unwrap();
                 println!("seed {p:?}");
                 assert_eq!((p.enqueued, p.dropped, p.wal_ordinal, p.table_ordinal, p.retired_segment), (193, 0, 193, 0, 0));

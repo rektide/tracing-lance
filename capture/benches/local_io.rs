@@ -55,7 +55,7 @@ fn fresh_root() -> (TempDir, PathBuf) {
 
 fn capture_config() -> Config {
     let hour = Duration::from_secs(3600);
-    let mut cfg = Config::new(TARGET);
+    let mut cfg = Config::for_target_root(TARGET);
     cfg.queue_capacity = 256;
     cfg.batch_rows = SEGMENT_ROWS as usize;
     cfg.wal_flush_interval = hour;
@@ -100,10 +100,10 @@ fn capture_iteration<M: Measurement, const FLUSH_TIMED: bool>(meter: &M) -> M::V
     let (elapsed, flushed) = tracing::subscriber::with_default(subscriber, || {
         let started = meter.start();
         emit_groups(0, EMIT_ROWS / ROWS_PER_GROUP);
-        let reply = if FLUSH_TIMED { Some(control.flush()) } else { None };
+        let reply = if FLUSH_TIMED { Some(control.flush_wal()) } else { None };
         (meter.end(started), reply)
     });
-    let reply = flushed.unwrap_or_else(|| control.flush());
+    let reply = flushed.unwrap_or_else(|| control.flush_wal());
     assert_eq!(reply.unwrap(), EMIT_ROWS);
     check_progress(control.shutdown().unwrap(), EMIT_ROWS, EMIT_ROWS, 0, 0);
     checked_full_replay(&root, generation, EMIT_ROWS);
@@ -232,7 +232,7 @@ impl ReplayFixture {
             for seq in 1..=SEGMENTS {
                 let groups = SEGMENT_ROWS / ROWS_PER_GROUP;
                 emit_groups((seq - 1) * groups, groups);
-                assert_eq!(control.flush().unwrap(), seq * SEGMENT_ROWS);
+                assert_eq!(control.flush_wal().unwrap(), seq * SEGMENT_ROWS);
             }
         });
         check_progress(control.shutdown().unwrap(), REPLAY_ROWS, REPLAY_ROWS, 0, 0);

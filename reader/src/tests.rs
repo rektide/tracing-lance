@@ -38,7 +38,7 @@ fn scratch() -> tempfile::TempDir {
 }
 
 fn hot_config() -> Config {
-    let mut config = Config::new("demo");
+    let mut config = Config::for_target_root("demo");
     config.wal_flush_interval = Duration::from_secs(3600);
     config.table_write_interval = config.wal_flush_interval;
     config.cleanup_interval = config.wal_flush_interval;
@@ -57,7 +57,7 @@ fn refresh_observes_new_seal_without_extending_the_sampled_cut() {
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
     let publish = move |ordinal| {
         tracing::dispatcher::with_default(&dispatch, || tracing::info!(target: "demo", ordinal));
-        assert_eq!(control.flush().unwrap(), ordinal);
+        assert_eq!(control.flush_wal().unwrap(), ordinal);
     };
     let publish_before_gate = |ordinal| {
         let publish = publish.clone();
@@ -147,7 +147,7 @@ fn idle_probe_distinguishes_floor_seen_under_gate_from_validated_floor() {
     let append = |config, ordinal| {
         let (layer, control) = start(&root, id, config).unwrap();
         tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || tracing::info!(target: "demo", ordinal));
-        assert_eq!(control.flush().unwrap(), ordinal);
+        assert_eq!(control.flush_wal().unwrap(), ordinal);
         control
     };
     let mut archive_first = hot_config();
@@ -313,7 +313,7 @@ fn caller_diagnostics_open_and_latch_once() {
     initialize(&root, id).unwrap();
     let (layer, control) = start(&root, id, hot_config()).unwrap();
     tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || tracing::info!(target: "demo", n = 1u64));
-    assert_eq!(control.flush().unwrap(), 1);
+    assert_eq!(control.flush_wal().unwrap(), 1);
     control.shutdown().unwrap();
 
     let recorder = Recorder::default();

@@ -5,8 +5,9 @@ description: Checked Criterion workloads and Cargo workflows for measuring wall 
 resource: /capture/benches/README.md
 status: implemented
 generated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-29 }
-updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-29 }
+updated: { by: 'model:openai/gpt-6.2-sol#high', at: 2026-11-30 }
 sources:
+  - { resource: 'opencode://ses_dd63c926affe0GYw36xowfNPcA', title: Update the WAL barrier method name without changing benchmark IDs or timed operations }
   - { resource: 'opencode://ses_dd6bdc959ffed4D7a2PfGlAOLW', title: Implement and verify the five Wave 1 cases and clarify baseline comparisons after review }
   - { resource: 'opencode://ses_dd6968d1bffeGIRaar86735VBD', title: Implement and verify process-thread hardware counters, reporter units and the manual scope probe }
   - { resource: /design/performance/criterion0.gpt62a.md, title: Fixed workload, timing and correctness specification }
@@ -21,7 +22,7 @@ sources:
 | Criterion ID | Timed operation | Throughput units per operation |
 | --- | --- | ---: |
 | `capture_v1/emit32` | Emit eight span-open/two-event/span-close groups under an installed thread-local subscriber. Stop after the last span drops. | 32 admitted rows |
-| `capture_v1/emit32_flush` | Same emission, through the FIFO `flush()` reply that covers all 32 rows in one segment. | 32 sealed rows |
+| `capture_v1/emit32_flush` | Same emission, through the FIFO `flush_wal()` reply that covers all 32 rows in one segment. | 32 sealed rows |
 | `memwal_v1/first_append_32x256` | One conditional append to an already open empty shard through its reply. | 8,192 input bytes |
 | `replay_v1/wal_after65` | Open a default Once reader after ordinal 65 on a stopped WAL-only source and poll through `Done(192)`. | 127 returned rows |
 | `replay_v1/archive_after65` | Same open and poll after verifying, retiring and unlinking all three segments of the fixture. | 127 returned rows |
