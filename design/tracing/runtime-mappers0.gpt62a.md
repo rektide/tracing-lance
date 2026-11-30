@@ -3,10 +3,10 @@ type: DesignNote
 title: Construct trace mappers and bind them to a Lance table
 description: Runtime output declarations, table compatibility, and checked per-value conversions, with a native MemWAL witness.
 resource: /design/tracing/runtime-mappers0.gpt62a.md
-status: proposed-with-probe
+status: design-discussion-with-probe
 generated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-29 }
 sources:
-  - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: Test the user's constructor-selected mappings against different destination schemas }
+  - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: Test constructor-selected mappings and simplify the application interface to schema inspection, checks and callbacks }
   - { resource: /experiments/field-features/examples/runtime_mappers.rs, title: Same Rust constructor writing to signed and unsigned native WAL destinations }
   - { resource: /experiments/field-features/README.md, title: Separate evidence for reading optional nested children and native WAL schema checks }
   - { resource: /experiments/jsonb-field-features/README.md, title: Tagged JSONB as another representation of field occurrences }
@@ -14,9 +14,29 @@ sources:
 
 # Construct trace mappers and bind them to a Lance table
 
-**A mapper declares the Arrow fields it can produce and supplies the code to produce them.** The application constructs its set of mappers at startup. For example, a caller might promote `bytes_written` to a queryable column, choose an ordered `List<Struct>` mapper for the remaining attributes, and use a custom mapper for request metadata. A different caller can choose [tagged JSONB](../../experiments/jsonb-field-features/README.md) for its attributes. Selection belongs to the constructor, independent of what other applications using the same binary choose.
+**Proposed application interface: show the columns, let the app check the ones it needs, then register its mapping functions.** The destination schema can come from an existing Lance table or from an Arrow schema the app supplies when creating one. An app creating only an integer value slot can declare just that slot. There is no need to infer a schema by examining callbacks.
 
-## Two operations on the same configuration
+### Example: an app writes a byte count
+
+```rust
+// Proposed API, not shipped. `columns` describes the actual or planned Arrow schema.
+let bytes = columns.require::<i64>("bytes_written")?;
+mappers.on_u64("bytes", move |value, row| {
+    row.set(bytes, i64::try_from(value)?)
+});
+```
+
+`columns` should expose names, nested paths, Arrow types and nullability for programmatic inspection and human display. `require` checks one requirement and returns a typed column handle or a structured error (path, expected, actual or missing). It is an ordinary `Result`: a CLI can explain it, a service can fail startup, and an app supporting either integer type can inspect the column and register the matching callback itself. Unrelated columns may exist; the writer still has to produce a valid whole batch. Callbacks use already checked handles on a bounded row writer. A deliberately skipped input and a failed conversion should be distinguishable.
+
+Expose Arrow's `Schema` and `Field` directly: `require::<i64>` is shorthand. The general check should accept an Arrow field specification, including parameters (such as decimal precision and scale) and nested children. Allow a custom encoder to build a matching Arrow array for the batch; a convenience enum of common scalar values must not limit the output schema. For example, an app can map `price = "12.30"` to `Decimal128(18, 2)` at its chosen rounding/error policy. `tracing::Visit` limits which input representations a callback sees; an opaque `Debug` representation does not give the callback access to the original Rust object.
+
+Base-table feasibility check: PyLance 14.0.3 on disk round-tripped `Timestamp(Microsecond, UTC)`, `Decimal128(18, 2)` and `List<Struct<name: Utf8, score: Float32>>` together with equal schemas and values. This checks those output types in Lance, not their integration into the capture writer or every Arrow type in MemWAL.
+
+This follows the capture error model: incompatible schema is a setup error; [row-drop accounting](../../capture/README.md#why-rows-were-dropped) applies only when a row was actually rejected. The working-tree opaque formatter is a narrower callback precedent: if formatting a field fails it can record an omission and keep the row. A numeric overflow is a conversion failure, not a formatting error. An app can choose to omit that field or reject the row under its mapping policy. The field callback does not return a `Result` to the original `tracing` macro.
+
+The earlier constructor experiment below tested **automatic selection** among declared alternatives. Its evidence about Lance batch compatibility is useful independently of whether apps want that convenience.
+
+## Earlier experiment: two operations on the same configuration
 
 - **Create:** collect the declared outputs, taking each mapper's preferred representation. Generate a concrete schema before the first event. A catch-all attribute mapper owns its whole nested field, including the item layout; encountering a new *attribute name* does not require adding a column. Reject colliding output names. A mapper that needs multiple columns to represent one value should offer them as a group so the binder accepts the whole representation together.
 - **Bind:** inspect an existing table's logical Arrow fields. Match by name and structure (type, nullability and relevant extension metadata); choose only representations the mapper explicitly offers. Build batches in the table's order, including typed null arrays for otherwise unused nullable outputs. A required table column without a provider, or a required mapper output without a destination, is an error. Report the conflicting path, actual type and allowed representations before claiming a WAL shard. This check can be run without writing. If the table schema changes, bind again before using it.
