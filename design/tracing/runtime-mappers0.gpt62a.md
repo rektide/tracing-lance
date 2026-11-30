@@ -14,16 +14,18 @@ sources:
 
 # Construct trace mappers and bind them to a Lance table
 
-**Proposal: configure the layout of the application `fields` payload once, then register field callbacks.** Capture owns the rest of the trace row (kind, identities, time, and so on). A callback receives one tracing field and its value and may emit a mapped field or skip it. Its output is confined to that payload. A general row hook would be a separate proposal. A new table with a custom typed layout needs the list of possible output slots once for the whole capture; an existing table already carries that information. The same field name may occur repeatedly or have different types across events.
+**Proposal: call the app once per event, with the whole observation available before it decides which fields to render.** Capture supplies the fixed row metadata and a bounded writer for its application fields. A new table with a custom typed layout needs the possible output slots once for the whole capture; an existing table already carries that information. Optional schema checks still concern the output layout. The same field name may occur repeatedly or have different types across events.
 
-### Example: an app stores byte counts as signed integers
+### Example: render expensive details only for failed requests
 
 ```rust
-// Proposed API, not shipped. Shared schema for all field callbacks.
-let fields = Fields::list([Field::new("i64", DataType::Int64, true)]);
-// The list already supplies the attribute name. This emits ("bytes", 42_i64).
-mappers.on_u64("bytes", |field, n, out| out.emit(field.name(), i64::try_from(n)?));
+// Input event; `details` deliberately precedes the field that controls its rendering.
+tracing::info!(details = ?response, status = 503_u64, "request finished");
 ```
+
+The proposed event mapper can read `status`, keep it, and request bounded rendering of `details` only for a 5xx. Use `Event::record` to visit the typed values first without formatting opaque fields. A second synchronous visit can render selected occurrences by name and position. Field order does not constrain the decision, and the app's event callback runs once. The [capture layer](../../capture/src/capture.rs) already revisits fields to render opaque values under a reentrancy guard. Offer resolved span/parent context from `Layer::on_event`; do not hold registry extension locks across application code. For span callbacks, expose the corresponding notification: a span update carries only the fields supplied in that recording call, not the span's accumulated state.
+
+The callback borrows the event on the emitting thread. Own any output before queueing it. It can see metadata and the values `tracing::Visit` exposes (e.g. a `u32` arrives as `u64`); `?response` gives a `Debug` representation, not access to `response`'s Rust fields. A bounded rendering helper should respect the capture's strict/render policy. Don't promise unrestricted access to raw formatters and enforced strict mode at the same time.
 
 **Optional setup helpers.** An app may inspect the stored or planned field layout. `fields.require_slot("i64", DataType::Int64)?` asserts that the destination has that output slot; it says nothing about whether any event has an input named `bytes`. Return a `Result` with the path and expected/actual types, so the app can fail startup or choose another mapping. Neither inspection nor a per-callback list of possible outputs is required for registration.
 
@@ -33,7 +35,7 @@ The general slot check can accept an Arrow `Field`, including parameters (such a
 
 Base-table feasibility check: PyLance 14.0.3 on disk round-tripped `Timestamp(Microsecond, UTC)`, `Decimal128(18, 2)` and `List<Struct<name: Utf8, score: Float32>>` together with equal schemas and values. This checks those output types in Lance, not their integration into the capture writer or every Arrow type in MemWAL.
 
-This follows the capture error model: incompatible schema is a setup error; [row-drop accounting](../../capture/README.md#why-rows-were-dropped) applies only when a row was actually rejected. The working-tree opaque formatter is a narrower callback precedent: if formatting a field fails it can record an omission and keep the row. A numeric overflow is a conversion failure, not a formatting error. An app can choose to omit that field or reject the row under its mapping policy. The field callback does not return a `Result` to the original `tracing` macro.
+This follows the capture error model: incompatible schema is a setup error; [row-drop accounting](../../capture/README.md#why-rows-were-dropped) applies only when a row was actually rejected. If formatting `details` fails, today's formatter can keep the event, its `status`, and `details={"omitted":"format_error"}`. The value is missing, but the event still gets an ordinal if sealed. An app can also deliberately leave `details` out. By contrast, a full submission queue can reject the entire event: no row or ordinal is created for it. Only that whole-row rejection increments the drop count in this example. An event callback does not return a `Result` to the original `tracing` macro.
 
 The earlier constructor experiment below tested **automatic selection** among declared alternatives. Its evidence about Lance batch compatibility is useful independently of whether apps want that convenience.
 
