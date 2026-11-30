@@ -6,6 +6,7 @@ resource: /design/reader/handoff0.gpt62s.md
 status: current-handoff
 generated: { by: 'model:openai/gpt-6.2-sol', at: 2026-11-28 }
 sources:
+  - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: Distinguish the completed sink experiment from the MemWAL reader roadmap }
   - { resource: 'opencode://ses_de8eae350ffelJDroAHGGr9FHe', title: Join implementation, independent reviews and follow-up design; record the user's policy choices and future options }
   - { resource: 'opencode://ses_dde3055fdffeuorF9N1JostoRX', title: Implement and verify both reader options and their defaults }
   - { resource: 'opencode://ses_ddc30b371ffesZEEOfrEh1ShHN', title: Recover the GLM 5.4 review and reconcile it with the watcher design and reader contract }
@@ -20,7 +21,7 @@ sources:
 
 # Live reader handoff and opportunities
 
-**Use the reader now with the existing polling backend.** The library and CLI replay and follow by ordinal from a private local capture root, without starting a writer or claiming its lock. The recommended next effort is one downstream consumer that actually commits a resume token. Use it to measure whether we need faster wakes, faster cold replay, or both. The file watcher is designed, not implemented; grouped table appends are a separate follow-up.
+**Use the reader now with the existing polling backend.** The library and CLI replay and follow by ordinal from a private local capture root, without starting a writer or claiming its lock. The downstream acceptance witness proposed below was run as a [test fixture](../../experiments/timeline-acceptance/README.md). For product work, follow the [native MemWAL tail roadmap](native-memwal-tail0.gpt62a.md): read work straight from Lance's WAL and evaluate the integrated scanner across archival. The file watcher is designed, not implemented; grouped table appends are a separate follow-up.
 
 ## What shipped
 

@@ -25,6 +25,8 @@ sources:
 
 `tracing-lance-reader` follows a local [capture](../capture/README.md) without starting a writer, flushing a queue, claiming a MemWAL epoch, or finishing recovery. It reads **sealed** rows and emits them in global ordinal order. Run under the same effective user as the producer; independently configure the producer's **canonical absolute root** and non-nil generation UUID. Do not move, alias, externally edit, or restore the root; use private local Linux storage under controlled ancestors. A stopped producer remains readable, but it cannot seal any records still in its queue.
 
+For the next read path, see the [native MemWAL tail roadmap](../design/reader/native-memwal-tail0.gpt62a.md). Its first question is which newly written rows another process can read through Lance's tailer and integrated scanner before they reach the base table.
+
 ## Command
 
 From the checkout, for an already initialized source:

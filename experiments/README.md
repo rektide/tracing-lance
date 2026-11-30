@@ -1,18 +1,18 @@
 ---
 type: Navigation
 title: Reader and timeline experiments
-description: Four runnable reader experiments and what their results settle for the first local span timeline consumer.
+description: Runnable evidence on reader and consumer behavior, separate from the MemWAL-native product roadmap.
 resource: /experiments/README.md
 status: maintained
 generated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-29 }
 sources:
-  - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: 'Commission the experiments, connect the reproductions and recommend the first consumer build' }
+  - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: 'Commission the experiments, collect original observations and distinguish fixtures from the native reader roadmap' }
   - { resource: /design/reader/kubeless-assessment-handoff0.gpt62s.md, title: The reader assessment that motivated the experiments }
 ---
 
 # Reader and timeline experiments
 
-**Recommendation: build the local span timeline consumer now.** The reader tells it which sealed row comes next. One SQLite transaction applies that row to the timeline and saves its resume token. After a crash, the database can answer “where do I restart?” even if the original WAL segment has been retired. That is enough to build the first useful consumer.
+The product direction is [tailing work directly from MemWAL](../design/reader/native-memwal-tail0.gpt62a.md). The four experiments below use SQLite as a controlled destination to distinguish a delivered row from a committed effect. SQLite is experiment-only. It is not part of the product roadmap.
 
 ## What the four experiments settled
 
@@ -23,15 +23,9 @@ sources:
 | [Does a faster wake show up at commit?](timeline-latency/README.md) | Sparse p95 fell from about 259 to 64 ms; under sustained overload both modes took about 10.5 s. |
 | [What if the destination and checkpoint are in separate stores?](timeline-lost-reply/README.md) | After a lost reply, an exact receipt let the consumer accept 3 and send 4. Across seven restarts with unknown or mismatched receipts, it read 4 seven times and sent it zero times. [Original call and effect records](timeline-lost-reply/result.jsonl). |
 
-## First build and its acceptance test
+## What to build
 
-The [implementation RFC](../design/timeline/implementation0.gpt62a.md) specifies the command, public SQL views, recovery rules and [delivery waves](../design/timeline/implementation0.gpt62a.md#delivery-waves).
-
-Start with finite replay through the [existing reader](../reader/README.md#library) into a queryable SQLite database. Bind the input to the configured capture root and generation. For each row in order, update the span or event and save its supplied `tl1` token in the same transaction. On restart, open after the token stored in that database. Use `(capture_id, span_id)` for a span and the event’s `parent_id` to attach it; preserve “no close observed” even when every sealed row has been accepted.
-
-The first end-to-end test has a concrete answer: open A, open B, record an event on A, close A. Kill the consumer on either side of the event commit, retire the segment, and restart. Both runs must show **one event on A, A closed, B with no observed close, and token 4**. Then add follow on the same acceptance path and check that the final seal reaches the view without a later write.
-
-Two requirements would reopen an architecture question. If users miss a seal-to-commit target, measure at their archive size and input rate: the latency trial found that faster wakes helped an idle consumer, while a sink already behind needed more commit throughput. If an effect must live outside the checkpoint database, the [lost-reply trial](timeline-lost-reply/README.md#what-evidence-made-the-difference) shows what to ask of that destination: can it prove that this exact operation committed? That is where the [Walcap check-only recovery path](../design/reader/kubeless-assessment-handoff0.gpt62s.md#what-the-timeline-experiments-established) becomes useful. Neither requirement blocks the local build.
+Use the [native tail roadmap](../design/reader/native-memwal-tail0.gpt62a.md#delivery-order) for product work. The earlier [local sink RFC](../design/timeline/implementation0.gpt62a.md) is withdrawn.
 
 ## Inspect or reproduce
 

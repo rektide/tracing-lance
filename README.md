@@ -75,9 +75,9 @@ To observe capture or reader operations in a separate sink, opt into [caller-sid
 
 ## Replay or follow a capture
 
-Use the read-only `tracing-lance-reader` library or the [`tracing-lance tail` command](reader/README.md#command). They follow sealed rows across the table and WAL by generation and ordinal. Use `--since` for a captured-time starting point, `--after` for exact restart, and `--once` for a fixed opening cut. Follow polls today; the [reader handoff](design/reader/handoff0.gpt62s.md) explains the proposed file-watch backend and what to build next.
+Use the read-only `tracing-lance-reader` library or the [`tracing-lance tail` command](reader/README.md#command). They follow sealed rows directly from MemWAL before archival and replay retired rows from Lance by generation and ordinal. Use `--since` for a captured-time starting point, `--after` for exact restart, and `--once` for a fixed opening cut. Follow polls today.
 
-The [local timeline implementation RFC](design/timeline/implementation0.gpt62a.md) proposes a queryable SQLite consumer and a [four-wave build roadmap](design/timeline/implementation0.gpt62a.md#delivery-waves). The [reader and timeline experiments](experiments/README.md) supply evidence on crash recovery, backpressure, latency through commit, and lost replies.
+The [native MemWAL tail roadmap](design/reader/native-memwal-tail0.gpt62a.md) evaluates Lance's integrated scanner and independent WAL tailer for live work and replay. **SQLite is excluded from the product.** Its presence in the [consumer experiments](experiments/README.md) is confined to test fixtures.
 
 ## Measure local capture and replay
 

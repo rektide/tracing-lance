@@ -1,9 +1,9 @@
 ---
 type: ImplementationRFC
-title: A resumable local span timeline
-description: End state, SQLite acceptance contract and delivery waves for an operator-queryable span timeline over one tracing-lance generation.
+title: 'Withdrawn: a resumable local span timeline in SQLite'
+description: Historical proposal that mistook the experiment sink for a product requirement; superseded by the native MemWAL tail design.
 resource: /design/timeline/implementation0.gpt62a.md
-status: proposed
+status: withdrawn
 generated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-29 }
 sources:
   - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: 'Join the four consumer experiments and specify the first implementation and its acceptance tests' }
@@ -14,7 +14,12 @@ sources:
   - { resource: /experiments/common/sink.py, title: Transaction witness and its narrower synthetic span assumptions }
 ---
 
-# RFC: A resumable local span timeline
+# Withdrawn: A resumable local span timeline in SQLite
+
+**Do not implement this plan.** SQLite was a fixture for the [consumer experiments](../../experiments/README.md). It has no place in the product, including optional sinks, checkpoints and caches. The current [MemWAL tail roadmap](../reader/native-memwal-tail0.gpt62a.md) starts at the producer's WAL and uses Lance for history. Commit `ef13a4a1` records the original proposal.
+
+<details>
+<summary>Historical proposal and withdrawn delivery waves</summary>
 
 **End state.** An operator points one command at an initialized capture and gets a local SQLite database. They can ask which spans were observed, which events belong to each, and through which source row the answer is complete. They can stop the command, let capture retire its WAL, and run it again against the same database. A query of the resumed timeline gives the same answer as uninterrupted replay. This RFC proposes the product and its build order; today those properties have been exercised in [experiment harnesses](../../experiments/README.md).
 
@@ -81,3 +86,5 @@ The unit of acceptance is one sealed source row in one local database. An ordina
 - **An effect outside SQLite.** In the [lost-reply trial](../../experiments/timeline-lost-reply/README.md), token 2 was compatible with opposite outcomes for row 3. Only a matching receipt committed by the destination with the complete effect permitted progress. Such a sink would need a durable pending operation and a read-only way to resolve its outcome; it cannot inherit the local database guarantee.
 
 The acceptance target here is local process death on a cooperating filesystem. Machine power loss, a forged source, and external edits to the destination are outside the verified conditions. The first implementation can start at wave 1 without resolving any of those as architecture questions.
+
+</details>
