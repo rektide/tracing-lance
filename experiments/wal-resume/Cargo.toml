@@ -1,0 +1,17 @@
+[package]
+name = "wal-resume"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+arrow-array = "58"
+arrow-schema = "58"
+lance = { version = "=14.0.3", default-features = false }
+lance-index = "=14.0.3"
+lance-io = { version = "=14.0.3", default-features = false }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+uuid = { version = "1", features = ["v4"] }
