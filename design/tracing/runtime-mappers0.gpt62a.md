@@ -14,21 +14,22 @@ sources:
 
 # Construct trace mappers and bind them to a Lance table
 
-**Proposed application interface: show the columns, let the app check the ones it needs, then register its mapping functions.** The destination schema can come from an existing Lance table or from an Arrow schema the app supplies when creating one. An app creating only an integer value slot can declare just that slot. There is no need to infer a schema by examining callbacks.
+**Proposal: configure the layout of the application `fields` payload once, then register field callbacks.** Capture owns the rest of the trace row (kind, identities, time, and so on). A callback receives one tracing field and its value and may emit a mapped field or skip it. Its output is confined to that payload. A general row hook would be a separate proposal. A new table with a custom typed layout needs the list of possible output slots once for the whole capture; an existing table already carries that information. The same field name may occur repeatedly or have different types across events.
 
-### Example: an app writes a byte count
+### Example: an app stores byte counts as signed integers
 
 ```rust
-// Proposed API, not shipped. `columns` describes the actual or planned Arrow schema.
-let bytes = columns.require::<i64>("bytes_written")?;
-mappers.on_u64("bytes", move |value, row| {
-    row.set(bytes, i64::try_from(value)?)
-});
+// Proposed API, not shipped. Shared schema for all field callbacks.
+let fields = Fields::list([Field::new("i64", DataType::Int64, true)]);
+// The list already supplies the attribute name. This emits ("bytes", 42_i64).
+mappers.on_u64("bytes", |field, n, out| out.emit(field.name(), i64::try_from(n)?));
 ```
 
-`columns` should expose names, nested paths, Arrow types and nullability for programmatic inspection and human display. `require` checks one requirement and returns a typed column handle or a structured error (path, expected, actual or missing). It is an ordinary `Result`: a CLI can explain it, a service can fail startup, and an app supporting either integer type can inspect the column and register the matching callback itself. Unrelated columns may exist; the writer still has to produce a valid whole batch. Callbacks use already checked handles on a bounded row writer. A deliberately skipped input and a failed conversion should be distinguishable.
+**Optional setup helpers.** An app may inspect the stored or planned field layout. `fields.require_slot("i64", DataType::Int64)?` asserts that the destination has that output slot; it says nothing about whether any event has an input named `bytes`. Return a `Result` with the path and expected/actual types, so the app can fail startup or choose another mapping. Neither inspection nor a per-callback list of possible outputs is required for registration.
 
-Expose Arrow's `Schema` and `Field` directly: `require::<i64>` is shorthand. The general check should accept an Arrow field specification, including parameters (such as decimal precision and scale) and nested children. Allow a custom encoder to build a matching Arrow array for the batch; a convenience enum of common scalar values must not limit the output schema. For example, an app can map `price = "12.30"` to `Decimal128(18, 2)` at its chosen rounding/error policy. `tracing::Visit` limits which input representations a callback sees; an opaque `Debug` representation does not give the callback access to the original Rust object.
+**Default vs checked.** By default, run the callback and let the ordinary field writer encode its output. No callback introspection, trial execution or independent output audit. The field writer still cannot write an undeclared type or an invalid Arrow batch. For checked mode, propose a diagnostic wrapper around the same field writer: check each attempted emission against the layout and report the mapper, input field name, attempted output type and available slot types at that point. For example: `bytes mapper, input bytes: emitted Utf8; available: Int64`. Both modes invoke the callback once; conversion overflow and deliberate skips remain separate from schema mismatches. The diagnostic need not log the field value. This optional wrapper describes actual emissions; it cannot predict an unexercised branch.
+
+The general slot check can accept an Arrow `Field`, including parameters (such as decimal precision and scale) and nested children. For example an app can map `price = "12.30"` to `Decimal128(18, 2)` under its chosen rounding/error policy. `tracing::Visit` limits which input representations a callback sees; an opaque `Debug` representation does not give the callback access to the original Rust object.
 
 Base-table feasibility check: PyLance 14.0.3 on disk round-tripped `Timestamp(Microsecond, UTC)`, `Decimal128(18, 2)` and `List<Struct<name: Utf8, score: Float32>>` together with equal schemas and values. This checks those output types in Lance, not their integration into the capture writer or every Arrow type in MemWAL.
 
@@ -65,4 +66,4 @@ TMPDIR="$d" CARGO_TARGET_DIR="$PWD/target" RUSTFLAGS='-C link-arg=-fuse-ld=lld' 
   --no-default-features --example runtime_mappers -- "$d"
 ```
 
-The experiment binds synthetic scalar inputs, not a production `tracing::Visit` implementation. The next useful integration is one real event mapped into a promoted scalar **and** a catch-all field, with an explicit rule for whether the promoted occurrence is also retained in the catch-all. Keep that mapping separate from the core producer and span identities.
+The experiment binds synthetic scalar inputs, not a production `tracing::Visit` implementation. The next useful integration is one real event with two mapped fields, including a checked-mode mismatch on one of them; verify which field was omitted, that the other survived, and that an accepted row did not increment the row-drop counter.
