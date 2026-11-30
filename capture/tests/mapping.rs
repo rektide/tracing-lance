@@ -34,6 +34,57 @@ fn one(control: &Control, emit: impl FnMut()) {
     one_inner(control, emit);
 }
 
+#[test]
+fn a_rejected_open_still_names_a_parent_and_directed_predecessor() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = Source::create(scratch.path().join("traces"), TableLayout::default()).unwrap();
+    // A try-lock contention can reject a non-repeatable Registry callback.
+    // If that happens, repeat the fixture in a new run, never retry its rows.
+    for _ in 0..32 {
+        let config = ProducerConfig::for_target_root("mapping_test");
+        let (layer, control) = source.start(config).unwrap();
+        let run = control.capture_id();
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            let too_large = "x".repeat(1025);
+            let lost = tracing::info_span!(target: "mapping_test", parent: None, "lost", large = too_large.as_str());
+            let subject = tracing::info_span!(target: "mapping_test", parent: &lost, "subject");
+            subject.follows_from(&lost);
+            tracing::info!(target: "mapping_test", parent: &lost, witness = true);
+            drop(subject);
+            drop(lost);
+        });
+        control.flush_wal().unwrap();
+        let drops = control.drop_counts();
+        control.shutdown().unwrap();
+        assert_eq!(drops.rejected_payload, 1);
+        if drops.contended > 0 {
+            continue;
+        }
+        let rows = rows(&source, run);
+        assert_eq!(
+            rows.iter().map(|r| r.kind.as_str()).collect::<Vec<_>>(),
+            ["span_open", "span_follows_from", "event", "span_close", "span_close"]
+        );
+        let subject = rows[0].span_id.unwrap();
+        let lost = rows[4].span_id.unwrap();
+        assert_ne!(subject, lost);
+        assert_eq!(rows[0].parent_id, Some(lost));
+        assert_eq!(rows[1].span_id, Some(subject));
+        assert_eq!(rows[1].parent_id, Some(lost));
+        assert_eq!(
+            rows[1].related,
+            Some(tracing_lance::SpanKey {
+                capture_id: run,
+                span_id: lost
+            })
+        );
+        assert_eq!(rows[2].parent_id, Some(lost));
+        assert_eq!(rows[3].span_id, Some(subject));
+        return;
+    }
+    panic!("could not admit the fixture after 32 independent runs");
+}
+
 fn one_inner(control: &Control, mut emit: impl FnMut()) {
     let start = control.progress().through_seq;
     for _ in 0..100 {
