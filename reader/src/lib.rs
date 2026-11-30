@@ -428,7 +428,11 @@ impl Reader {
                     }
                 }
             }
-            self.pin = self.rt.block_on(self.pin.refresh()).map_err(|_| ReadError::Archive)?;
+            let fresh = self.rt.block_on(self.pin.refresh()).map_err(|_| ReadError::Archive)?;
+            // A ready receipt may be for a run already visited in this
+            // sweep. Preserve rotation, but don't sleep before its turn.
+            self.made_progress |= fresh.version() != self.pin.version();
+            self.pin = fresh;
             let discovery = self.rt.block_on(self.source.discover_runs()).map_err(namespace)?;
             self.admit_discovery(discovery)?;
         }
@@ -462,6 +466,7 @@ impl Reader {
             if let Some(Member::Healthy(cursor)) = self.members.get_mut(&run) {
                 if !cursor.registered {
                     cursor.registered = true;
+                    self.made_progress |= cursor.parked;
                     cursor.parked = false;
                 }
             } else if !self.members.contains_key(&run) {

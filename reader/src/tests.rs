@@ -281,6 +281,40 @@ fn follow_quiet_b_and_new_c_precede_completion_of_deep_cold_a() {
 }
 
 #[test]
+fn advisory_pin_growth_does_not_sleep_before_an_already_visited_run() {
+    let f = Fixture::new();
+    let mut a = Writer::new(&f.source);
+    let mut b = Writer::new(&f.source);
+    if b.run < a.run {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let mut follow = f.reader(&f.book(), Mode::Follow);
+    let start = follow.full_due - FULL_INTERVAL;
+    // Drop both empty opening obligations, then park both at their tips.
+    for _ in 0..3 {
+        assert!(matches!(follow.step_at(start).unwrap(), Step::Progress));
+    }
+    assert!(matches!(follow.step_at(start).unwrap(), Step::Idle(_)));
+    assert!(matches!(follow.step_at(start).unwrap(), Step::Progress)); // parked A's next turn
+    a.append(&f.source, 1);
+    let run = a.run;
+    drop(a);
+    let _owner = f.archive(1);
+    assert!(!f.slot(run, 1).exists());
+    follow.probe_after = Some(run);
+    let Some(Member::Healthy(b_cursor)) = follow.members.get_mut(&b.run) else {
+        panic!("parked B")
+    };
+    b_cursor.probe = Some(f.source.probe_changes(Some(b.run)).unwrap());
+    let t = start + POLL;
+    assert!(matches!(follow.step_at(t).unwrap(), Step::Progress)); // B ends sweep, A already has new work
+    let Step::Rows(rows) = follow.step_at(t).unwrap() else {
+        panic!("ready A must not wait for a sleep")
+    };
+    assert_run(&rows, run, [1]);
+}
+
+#[test]
 fn bound_errors_are_distinct_and_once_partial_keeps_healthy_sibling() {
     let f = Fixture::new();
     let mut a = Writer::new(&f.source);
