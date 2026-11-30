@@ -6,6 +6,7 @@ resource: /experiments/multi-producer-wal/README.md
 status: tested-at-pin
 generated: { by: 'model:openai/gpt-6.2-sol', at: 2026-11-30 }
 sources:
+  - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: Link the experiment to the tracked lockfile for a fresh checkout }
   - { resource: 'opencode://ses_dd5c768b3ffeZyCiIRL8HfrmmC', title: Build and execute the two-writer fixture, inspect pinned upstream ownership and discovery, verify the independent restart }
   - { resource: /experiments/multi-producer-wal/src/main.rs, title: Runnable fixture and assertions }
   - { resource: /experiments/native-memwal-read/README.md, title: Earlier visibility-only experiment with a known shard ID }
@@ -25,13 +26,12 @@ reader recovered both retained suffixes using one physical checkpoint per shard.
 ## Run
 
 From the repository root, with Rust, a C/C++ toolchain, `protoc` and lld. Seed
-the ignored local lockfile from [the previous experiment](../wal-resume/Cargo.lock)
-and reuse the existing target directory. Cargo only replaced the root package
-stanza in the observed lock; external versions and checksums were unchanged.
+the ignored local lockfile from the [checked-in native probe lockfile](../native-memwal-read/Cargo.lock)
+and reuse the existing target directory. Cargo updates the local package stanza on the first run.
 
 ```sh
 p=experiments/multi-producer-wal
-cp experiments/wal-resume/Cargo.lock "$p/Cargo.lock"
+cp experiments/native-memwal-read/Cargo.lock "$p/Cargo.lock"
 mkdir -p "$HOME/.cache/opencode/tmp"
 export TMPDIR="$HOME/.cache/opencode/tmp" CARGO_TARGET_DIR="$PWD/target"
 export RUSTFLAGS='-C link-arg=-fuse-ld=lld' CARGO_BUILD_JOBS=2

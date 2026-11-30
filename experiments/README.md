@@ -16,6 +16,8 @@ The product direction is [tailing work directly from MemWAL](../design/reader/na
 
 The [external LSM query experiment](../design/reader/lsm-freshness0.gpt62a.md) gives a new reader only the database directory and checks what it sees across flush and compaction. The [WAL restart experiment](../design/reader/wal-resume0.gpt62a.md) checks what happens to a saved position in the middle of an entry when the original WAL is removed. Together they distinguish a fresh view from a resumable stream.
 
+For multi-process capture, the [two-producer experiment](multi-producer-wal/README.md) shows one consumer discovering a second writer on the same Lance table and resuming each shard independently. The writers' events remain ordered within their respective shards.
+
 ## What the four experiments settled
 
 | Question | Recorded observation |
