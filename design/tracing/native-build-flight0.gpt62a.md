@@ -3,7 +3,7 @@ type: ImplementationFlight
 title: Native producer rebuild and independent review
 description: Commission, review targets and evidence for moving tracing capture onto native multi-producer Lance MemWAL.
 resource: /design/tracing/native-build-flight0.gpt62a.md
-status: in-progress
+status: build-qualified
 generated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-30 }
 sources:
   - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: Commission the build and join three revision-bound reviews into a decision on corrections and qualification }
@@ -17,10 +17,13 @@ sources:
   - { resource: 'opencode://ses_dd25ad09affe1D832xDoz8Xe7c', title: Independent G review of reader acceptance, scheduling and CLI behavior }
   - { resource: 'opencode://ses_dd25ad092ffeOBvVGcKF50JlsI', title: Independent Sol high review of reader cut, archive handoff and live recovery }
   - { resource: 'opencode://ses_dd242c334ffeXIohzrwb0Q8724', title: Sol xhigh corrects the slow-authority Follow overrun after the joined tail reviews }
+  - { resource: 'opencode://ses_dd239e682ffefksLx4FJ86olFi', title: Fresh Astra xhigh post-build assessment of concrete Kubeless rearchitecture options }
   - { resource: /design/tracing/native-capture0.gpt62a.md, title: Operator-selected multi-producer and archive catch-up contract }
 ---
 
 # Native producer rebuild and independent review
+
+**Qualification decision: `534f0b11`** (evidence `0cfccbc1`). The native producer, archive owner and replacement Rust reader/CLI are qualified together on a cooperative private local Linux dataset for process failure. The end-to-end test resumed from an accepted per-run bookmark across physical retirement, discovered an entirely archived producer, and kept following live WAL. After the joined reviews, the [slow-poll correction](../reader/native-tail-overrun0.gpt62s.md) let the quiet reader wait between checks even when discovery overran its interval, and it still offered B's next row. All 55 locked Nextest tests passed on the final revision, as did formatting, Clippy and all-target tests. Strict archive reopen cost still grows with history; consumer effects and bookmark persistence belong to the caller.
 
 Start at `fe9ac627`, the [multi-producer design](native-capture0.gpt62a.md) with a per-run `producer_seq` preserved in WAL and archive. The native experiments are controls for the product build. Running a harness under `experiments/` alone does not qualify the rebuilt capture layer.
 
