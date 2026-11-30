@@ -8,6 +8,7 @@ generated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-29 }
 updated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-29, note: 'Join native read, restart and multi-producer findings with the consumer experiments' }
 sources:
   - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: 'Commission the experiments and synthesize their implications for trace addressing, reader drive and downstream acceptance' }
+  - { resource: 'opencode://ses_dd408374bffeEifn5vJk4RdVcR', title: Add process-crash and quiet archive checks for the native producer' }
   - { resource: /design/reader/kubeless-assessment-handoff0.gpt62s.md, title: The reader assessment that motivated the experiments }
 ---
 
@@ -68,3 +69,5 @@ python3 experiments/timeline-latency/stats.py --table
 ```
 
 For native trials, see [live reads](native-memwal-read/README.md#run), [LSM queries](lsm-freshness/run.sh), [WAL restart](../design/reader/wal-resume0.gpt62a.md#reproduce) and [multi-producer tail](multi-producer-wal/README.md#run). For the historical sink trials, use the [shared build](common/README.md) or the [separate-destination build](timeline-lost-reply/README.md#reproduce).
+
+For the current native producer, the [local WAL process-cut harness](native-producer-checks/wal-cut-README.md) checks stage cleanup under real process death, and the [archive performance comparison](native-producer-checks/perf-README.md) separates quiet probes from strict archive reopen at growing history sizes.

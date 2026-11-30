@@ -211,6 +211,45 @@ fn quiesced_partial_upload_at_first_slot_is_not_a_run_occurrence() {
 }
 
 #[test]
+fn stage_last_alias_is_reclaimed_after_canonical_only_retirement_and_restart() {
+    use std::os::unix::fs::MetadataExt;
+    let (_fixture, source) = Fixture::new();
+    let rt = local_runtime().unwrap();
+    let mut guard = None;
+    let (run, writer) = rt.block_on(source.claim_writer(&mut guard, None)).unwrap();
+    append(&rt, &source, &writer, run, 1);
+    drop(writer);
+    drop(guard);
+    let canonical = source.wal_file(run, 1);
+    let alias = format!("{}.tmp.{}", canonical.display(), Uuid::new_v4().simple());
+    fs::hard_link(&canonical, &alias).unwrap();
+    let witness = File::open(&alias).unwrap();
+    assert_eq!(witness.metadata().unwrap().nlink(), 2);
+    let mut owner = ArchiveOwner::open(
+        &source,
+        ArchivePolicy {
+            max_stage_visits_per_step: 0,
+            ..policy()
+        },
+    )
+    .unwrap();
+    let step = owner.step().unwrap();
+    assert_eq!((step.archived_rows, step.retired_entries, step.removed_stages), (1, 1, 0));
+    assert_eq!(witness.metadata().unwrap().nlink(), 1);
+    assert!(!canonical.exists());
+    drop(owner);
+    let mut owner = ArchiveOwner::open(&source, policy()).unwrap();
+    let step = owner.step().unwrap();
+    assert_eq!((step.archived_rows, step.retired_entries, step.removed_stages), (0, 0, 1));
+    assert!(!Path::new(&alias).exists());
+    assert_eq!(witness.metadata().unwrap().nlink(), 0);
+    drop(witness);
+    let rows = rt.block_on(owner.view().read_cold(run, NonZeroU64::MIN)).unwrap().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0.producer_seq, NonZeroU64::MIN);
+}
+
+#[test]
 fn shared_registration_isolates_bad_and_incomplete_shards() {
     let (_fixture, source) = Fixture::new();
     let rt = local_runtime().unwrap();
