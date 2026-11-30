@@ -1,0 +1,24 @@
+[package]
+name = "field-features"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = ["list-struct"]
+list-struct = []
+i64 = ["list-struct"]
+u64 = ["list-struct"]
+f64 = ["list-struct"]
+
+[dependencies]
+arrow-array = "=58.4.2"
+arrow-buffer = "=58.4.2"
+arrow-schema = "=58.4.2"
+lance = { version = "=14.0.3", default-features = false }
+lance-core = { version = "=14.0.3", default-features = false }
+lance-io = { version = "=14.0.3", default-features = false }
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "time"] }
+uuid = { version = "=1.29.3", features = ["v4"] }
