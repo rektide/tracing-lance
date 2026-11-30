@@ -176,3 +176,16 @@ visits after B's append and within A's 64-call turn bound. Split replay took
 221.65 s: 262,144 rows, 4,096 offers and hot decodes, one live delivery extent,
 64-row vectors with capacity 64, caller peak 65 pages. All 130 CLI frames again
 matched byte-for-byte by key before and after owner-driven physical retirement.
+
+The Follow-only rerun at the corrected scheduler `da9a91b1` ([raw CSV](recorded-follow-da9a/raw.csv),
+[percentiles](recorded-follow-da9a/summary.csv), [revision and executable hash](recorded-follow-da9a/revision.txt))
+passed with both quiet cases forcing two rounds and reading no historical
+bodies after open. Quiet tick p50/p95/max was 0.077/0.850/2.311 ms (one run)
+and 1.986/60.908/109.303 ms (64). During the 64-run flood B arrived at A page
+74 (182 A pages still pending), 96 native visits after B's append, and the
+largest gap between A offers remained 64 calls. This rerun was shared with a
+separate Rust build; do not interpret the timing differences as regressions or
+improvements. Run just these phases by invoking the built witness as
+`tail_cost follow PATH RUNS` for `RUNS=1` and `64`; collect stdout in `raw.csv`
+and pass `--timings-only` to the summarizer. The full runner still requires
+and verifies the CLI byte-equality gate.

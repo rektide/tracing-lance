@@ -34,7 +34,7 @@ power-loss, external mutation, cloud or exactly-once qualification.
 | Last unprompted live row | After a reader observes `Idle`, B submits B:14 with no flush, stop, archive, signal or further write until two CLI followers receive it. Admission and receipt of the line have barriers and bounded waits. This proves the real producer timer plus end-to-end waiting, not that the delivered row bypassed advisory detection; the frozen-hint unit test is the independent forced-check witness. |
 | Local fds and retirement | [Actual libc shim](../../experiments/native-tail-checks/races/tail_syscalls.c), on another process only: (1) park before the real canonical open; owner retires; open returns `ENOENT` and the reader recovers exact rows cold. (2) park after actual fd acquisition but before bytes; `/proc` and `fstat` show that inode's link count going 1 → 0 and the provider's real body read still returns all 5,000 bytes. (3) explicit negative control: replace that acquired descriptor with a write-only fd just before body read, preserving descriptor ownership; the real read returns `EBADF`. Its now-absent pathname is **not** a miss; stderr is only `hot_read_failed <run>` then `partial`, exit 1, with a separate healthy run still delivered. The third case is deliberate fd substitution, not a claim about natural unlink failure. |
 | Framing and backpressure | A 4,096-byte Linux pipe blocks a 12,743-byte frame write after a complete first line and part of the next; the owner retires the extent while the CLI is blocked. Releasing one CLI gives all 67 exact rows; killing another and reopening after the last complete accepted line gives exactly 2–67. Closing the third yields a real short write then `EPIPE`; stderr is only `output_io`, exit 1. On resume at uid 1000 the dataset and caller book are non-writable; tree, permissions and bytes are unchanged. CLI goldens round-trip stock typed, narrow typed, custom typed and tagged JSONB; ordered field duplicates, all value variants, embedded LF, nulls, negative decimal scale and exact floating-point bits are checked. |
-| Consumer interoperability | Invoked the [public CLI journal example](../../reader/examples/accept-prefix.py) on a successfully provisioned quickstart dataset: one finite offer, one accepted complete line, byte-identical accepted book to the [public Rust example](../../reader/examples/accepted.rs) run twice, and zero offers on exclusive CLI reopen. The Rust example also exercises retry after its effect but before its save. Normal dependency trees contain native storage, not capture, historical storage, SQLite, Kubeless, or an OpenTelemetry runtime. |
+| Consumer interoperability | Invoked the [public CLI journal example](../../reader/examples/accept-prefix.py) on a successfully provisioned quickstart dataset: one finite offer, one accepted complete line, byte-identical accepted book to the [public Rust example](../../reader/examples/accepted.rs) run twice, and zero offers on exclusive CLI reopen. The Rust example also exercises retry after its effect but before its save. Its source was compiled and run twice in a separate Cargo package with only `tracing-lance-reader` as a declared dependency, against a separately generated locked offline resolution, and produced the same checkpoint. Normal dependency trees contain native storage, not capture, historical storage, SQLite, Kubeless, or an OpenTelemetry runtime. |
 
 ## Reproduce
 
@@ -56,11 +56,12 @@ cargo +stable tree --locked -p tracing-lance-cli -e normal --prefix none
 cargo +stable tree --locked -p tracing-lance-reader -e normal --prefix none
 ```
 
-Formatting and all-target/all-feature Clippy passed. Workspace Nextest
-`b519ed53-ef3f-4189-9b3a-142d29c9ff79` passed 52 tests, with two exec-only
-fixture entrypoints skipped as direct tests. Locked Cargo tests passed the
-same gates and the public `accepted` example test. Both normal dependency
-trees and the standalone stale-fd/retirement witness passed.
+Formatting and all-target Clippy passed, both with and without diagnostics.
+Workspace Nextest at `da9a91b1`, run `4b3646a3-55a7-4e4f-b031-63ef73f265a8`,
+passed 53 tests, with two exec-only fixture entrypoints skipped as direct
+tests. The CLI subprocess suite passed separately on the same tip. At
+`2446e883`, locked all-target Cargo tests also passed, including the public
+`accepted` example test. Both normal dependency trees passed.
 
 The [opt-in cost harness](../../experiments/native-tail-checks/perf/README.md)
 provides the locked rerun command, raw distributions, input hashes, and exact
@@ -73,4 +74,6 @@ pages, with one peak live delivery extent and 64 rows per offered vector;
 130 real CLI frames matched byte-for-byte across owner-driven retirement.
 These are descriptive, input-hashed measurements, not release-mode budgets.
 Ownership counts do not bound total RSS, Lance's internal temporary
-allocations or pages retained by a caller.
+allocations or pages retained by a caller. The Follow-only recheck on
+`da9a91b1` again found B with 182 A pages pending and observed a maximum
+64-call gap between A offers at 64 runs.

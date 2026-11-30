@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check CLI LF frames against the fixture and print exact nearest-rank timings."""
 
+from argparse import ArgumentParser
 from collections import defaultdict
 from hashlib import sha256
 from pathlib import Path
@@ -45,20 +46,23 @@ def frames(path, source, first, second):
     return out
 
 
-def report(work):
+def report(work, timings_only):
     samples = defaultdict(list)
+    frame_fixture = None
     with (work / "raw.csv").open(newline="") as f:
         for kind, scenario, *fields in csv.reader(f):
             if kind == "timing":
                 phase, _index, ns = fields
                 samples[scenario, phase].append(int(ns))
             elif (kind, scenario) == ("fixture", "frames"):
-                source, first, second = fields
-    hot = frames(work / "hot.jsonl", source, first, second)
-    cold = frames(work / "cold.jsonl", source, first, second)
-    assert hot == cold, "tier reads do not reproduce exact CLI bytes per key"
-    with (work / "frames.sha256").open("w") as f:
-        print(f"sha256,frames,{len(hot)},{sha256(b''.join(hot[key] for key in sorted(hot))).hexdigest()}", file=f)
+                frame_fixture = fields
+    if not timings_only:
+        assert frame_fixture is not None, "missing CLI frame fixture in full cost run"
+        hot = frames(work / "hot.jsonl", *frame_fixture)
+        cold = frames(work / "cold.jsonl", *frame_fixture)
+        assert hot == cold, "tier reads do not reproduce exact CLI bytes per key"
+        with (work / "frames.sha256").open("w") as f:
+            print(f"sha256,frames,{len(hot)},{sha256(b''.join(hot[key] for key in sorted(hot))).hexdigest()}", file=f)
 
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow("scenario phase n p50_ns p95_ns max_ns".split())
@@ -69,4 +73,8 @@ def report(work):
 
 
 if __name__ == "__main__":
-    report(Path(sys.argv[1]))
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("work", type=Path)
+    parser.add_argument("--timings-only", action="store_true", help="summarize an explicitly partial run without evaluating frame gates")
+    args = parser.parse_args()
+    report(args.work, args.timings_only)
