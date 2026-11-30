@@ -1,0 +1,36 @@
+commit=3d5e266bd08f50d5f6dbe51fef4e41303f9e9873
+history_tiers=1,64,256,1024
+split_runs=64
+profile=dev,unoptimized,debug=0; lld
+2026-11-30T17:53:51Z
+Linux 7.1.0-debplus.1 x86_64 GNU/Linux
+filesystem=btrfs
+model name	: AMD Ryzen 7 5800X 8-Core Processor
+rustc 1.99.0 (b940084d7 2026-09-28)
+cargo 1.99.0 (5f94df478 2026-08-27)
+ M Cargo.lock
+ M Cargo.toml
+ M reader/Cargo.toml
+ M reader/cli/Cargo.toml
+ M reader/cli/src/main.rs
+ D reader/cli/src/wait.rs
+ D reader/cli/src/wait/tests.rs
+ D reader/src/archive.rs
+ D reader/src/diagnostic.rs
+ M reader/src/lib.rs
+ M reader/src/tests.rs
+ D reader/src/token.rs
+ M storage/native/Cargo.toml
+ M storage/native/src/archive/view.rs
+ M storage/native/src/lib.rs
+ M storage/native/src/source.rs
+ M storage/native/src/wal.rs
+?? experiments/native-tail-checks/perf/run.sh
+?? experiments/native-tail-checks/perf/summarize.py
+?? experiments/native-tail-checks/perf/witness.rs
+?? reader/cli/src/frame.rs
+?? reader/cli/src/frame/
+?? reader/examples/tail_cost.rs
+?? reader/src/bookmark.rs
+?? reader/src/cursor.rs
+?? storage/native/src/read_metrics.rs

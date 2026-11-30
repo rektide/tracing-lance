@@ -13,6 +13,9 @@ their original revisions; old flags, tokens and schemas are not supported.
 tracing-lance tail --dataset "$DATASET" --source-id "$SOURCE" [--after-file BOOK] [--once]
 ```
 
+Build it from the checkout with `cargo +stable build --locked -p tracing-lance-cli`
+and use `target/debug/tracing-lance` if the command is not on your `PATH`.
+
 Without a book, delivery starts at `1` in each run. With one, resume
 **exclusively** after that run's saved prefix. `--once` freezes the selected
 run IDs and an inclusive physical end per run during open, then drains those
@@ -122,4 +125,5 @@ while stepped. These deadlines bound scheduling, not I/O time or pipe stalls.
 At most one decoded delivery extent is active; splitting a 4,096-row entry into
 64-row pages revalidates that extent per page. Cursors scale with runs and
 verified archive metadata with receipts/manifests. None of those bounds is a
-total process RSS bound. See [implementation contract](../design/reader/native-tail-build0.gpt62a.md).
+total process RSS bound. See the [implementation contract](../design/reader/native-tail-build0.gpt62a.md)
+and [qualified-scope witnesses](../design/reader/native-tail-check0.gpt62s.md).
