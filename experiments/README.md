@@ -12,7 +12,7 @@ sources:
 
 # Reader and timeline experiments
 
-The product direction is [tailing work directly from MemWAL](../design/reader/native-memwal-tail0.gpt62a.md). The four experiments below use SQLite as a controlled destination to distinguish a delivered row from a committed effect. SQLite is experiment-only. It is not part of the product roadmap.
+The product direction is [tailing work directly from MemWAL](../design/reader/native-memwal-tail0.gpt62a.md). Start with the [native Lance live-read probe](native-memwal-read/README.md#observed-run): before any SSTable was published, the writer-local integrated scan saw both events; a separate process saw both via the raw WAL tailer and neither via the manifest-only scan. The four earlier experiments below used SQLite as a controlled destination to distinguish a delivered row from a committed effect. SQLite is experiment-only.
 
 ## What the four experiments settled
 
