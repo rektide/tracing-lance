@@ -41,6 +41,8 @@ One row is **one published observation**, not the current state of a span. The s
 
 **Three keys for three questions.** Look up a row by `(capture_id, producer_seq)`, a span by `(capture_id, span_id)`, and an accepted resume position by `(source_id, {capture_id: last_accepted_seq})`. `source_id` identifies the dataset incarnation. There is no global sequence across runs. A consumer combining multiple datasets should include `source_id` in its occurrence key.
 
+The stored `span_id` is assigned by capture. In the [upstream ID rollover test](design/tracing/span-id-rollover0.gpt62s.md#contract-source-witness), the pinned default x86-64 Registry returned the same full raw ID on allocations 1 and 8,192 when one thread repeatedly opened and closed spans in the same slot. A producer UUID alone would give those two lifetimes the same stored key.
+
 The [source binding](storage/native/src/source.rs) puts `tracing-lance.format` (`native/2`), `tracing-lance.source-id`, `tracing-lance.canonical-location`, and `tracing-lance.fields-codec` in Arrow schema metadata. Every producer binds to the same provisioned schema. `native/2` is a format version, independent of Lance's increasing dataset commit version. The pre-release `native/1` had an unused fixed `pid` column; reprovision rather than mixing layouts. Archive range receipts are [transaction metadata](storage/native/README.md), not columns or extra trace rows.
 
 ## What Rust `tracing` actually records
