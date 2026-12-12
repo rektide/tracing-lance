@@ -18,6 +18,16 @@ pub struct Geometry {
     pub quantum: usize,
 }
 
+impl Geometry {
+    /// Requested heap payload model for the pinned implementation. Includes
+    /// ring headers, endpoints, backing slots, shared state and two Arc counts.
+    /// Excludes allocator granularity, TLS, inline handles and worker output.
+    pub fn heap_bytes<T>(self) -> usize {
+        let block = size_of::<Loan<T>>() + size_of::<Head<T>>() + size_of::<RingBuffer<T>>() + self.rows_per_block * size_of::<T>();
+        self.blocks * block + size_of::<Shared<T>>() + 2 * size_of::<usize>()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reject {
     /// Every block observed full in a complete pass (not an atomic snapshot).
