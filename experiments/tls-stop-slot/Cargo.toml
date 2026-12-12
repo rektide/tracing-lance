@@ -1,0 +1,11 @@
+[package]
+name = "stop-slot-witness"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+crossbeam-utils = "=0.8.23"
+arc-swap = "=1.9.4"
