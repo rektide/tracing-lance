@@ -87,6 +87,7 @@ struct Run {
     threads: usize,
     cycles: usize,
     trial: usize,
+    hold_reader: bool,
 }
 
 impl Run {
@@ -169,6 +170,7 @@ impl Run {
         let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
         let ready = Barrier::new(self.threads + 1);
         let go = Barrier::new(self.threads + 1);
+        let release_reader = Barrier::new(self.threads + 1);
         let finished = AtomicUsize::new(0);
         let worker = |id| {
             tracing::dispatcher::with_default(&dispatch, || {
@@ -189,6 +191,9 @@ impl Run {
                 }
                 let elapsed = cpu.elapsed();
                 finished.fetch_add(1, Ordering::AcqRel);
+                if self.hold_reader {
+                    release_reader.wait(); // outside the measured emitter loop
+                }
                 let mut t = TALLY.take();
                 t.cpu = elapsed;
                 t
@@ -211,6 +216,10 @@ impl Run {
             let cpu = ProcessTime::now();
             let wall = Instant::now();
             go.wait();
+            if self.hold_reader {
+                // No capacity can be recycled until every offer returns.
+                release_reader.wait();
+            }
             let mut rows = 0;
             loop {
                 // Require an entire empty sweep *after* all producers finish.
@@ -267,9 +276,17 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let cycles = args.next().map_or(40_000, |v| v.parse().unwrap());
     let trials = args.next().map_or(4, |v| v.parse().unwrap());
-    assert!(cycles > 0 && trials > 0 && args.next().is_none(), "compare [cycles/thread] [trials]");
+    let hold_reader = match args.next().as_deref() {
+        Some("--hold-reader") => true,
+        None => false,
+        _ => panic!("unknown reader setting"),
+    };
+    assert!(
+        cycles > 0 && trials > 0 && args.next().is_none(),
+        "compare [cycles/thread] [trials] [--hold-reader]"
+    );
     eprintln!(
-        "row={} ring={} {CONFIG:?}",
+        "row={} ring={} {CONFIG:?} hold_reader={hold_reader}",
         size_of::<Observation>(),
         size_of::<rtrb::RingBuffer<Observation>>()
     );
@@ -281,7 +298,13 @@ fn main() {
             let mut modes = ["fifo", "fifo-bytes", "one-ring", "pool"];
             modes.rotate_left(trial % 4);
             for mode in modes {
-                Run { threads, cycles, trial }.compare(mode);
+                Run {
+                    threads,
+                    cycles,
+                    trial,
+                    hold_reader,
+                }
+                .compare(mode);
             }
         }
     }
