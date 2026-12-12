@@ -1,0 +1,20 @@
+[package]
+name = "tls-grants"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+rtrb = "=0.4.1"
+try-lock = "=0.2.5"
+
+[dev-dependencies]
+tls-batch = { path = "../tls-batch" }
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry"] }
+cpu-time = "=1.0.0"
