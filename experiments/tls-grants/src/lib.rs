@@ -219,9 +219,16 @@ impl<T> Reader<T> {
         if prev == FREE {
             return turn;
         }
-        if prev != ROOT && self.heads[(prev & 63) as usize].completed < prev >> 6 {
-            turn.waiting_for_prior = true;
-            return turn;
+        if prev != ROOT {
+            let earlier = &self.heads[(prev & 63) as usize];
+            // A full prefix has already left the ring, even if a stale
+            // writer inspecting its lease delays physical recycling. The
+            // reader sees every generation; none can be skipped or reused.
+            let through = earlier.completed + u64::from(earlier.extracted == self.pool.depth);
+            if through < prev >> 6 {
+                turn.waiting_for_prior = true;
+                return turn;
+            }
         }
         let head = &mut self.heads[id];
         let take = head.rx.slots().min(quantum).min(out.capacity() - out.len());

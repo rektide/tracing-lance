@@ -49,6 +49,23 @@ fn one_stream_survives_reversed_scan_and_cross_thread_handoff() {
 }
 
 #[test]
+fn successor_does_not_wait_for_recycling_after_full_predecessor_drains() {
+    let (pool, mut reader) = pool(2, 1);
+    let mut cursor = Cursor::default();
+    pool.offer(&mut cursor, 1).unwrap();
+    pool.offer(&mut cursor, 2).unwrap();
+    // Simulate a dormant old cursor paused inside ticket validation.
+    let held = pool.blocks[0].loan.try_lock().unwrap();
+    let mut out = Vec::with_capacity(3);
+    assert!(!reader.visit(&mut out, 1, false).retired);
+    assert!(reader.visit(&mut out, 1, false).retired);
+    assert_eq!(out, [1, 2]);
+    assert_eq!(pool.free_blocks(), 1);
+    drop(held);
+    assert!(reader.visit(&mut out, 1, false).retired);
+}
+
+#[test]
 fn sleeping_writer_does_not_own_capacity_or_alias_its_successor() {
     let (pool, mut reader) = pool(1, 4);
     let gate = Barrier::new(2);
