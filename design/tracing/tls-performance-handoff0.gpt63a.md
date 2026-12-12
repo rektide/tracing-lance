@@ -7,6 +7,8 @@ status: draft
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-12 }
 sources:
   - { resource: 'opencode://ses_d95fc2336ffe3r3JviH4YMLLQv', title: Identify the handoff targets, inventory synchronization and distinguish 100 percent burst delivery from durable event sourcing }
+  - { resource: 'opencode://ses_d95db4483ffeFRBO3eL3R0k7R6', title: Instrument routing, reader service and shared dispatch costs and run 168 geometry and placement trials }
+  - { resource: /design/tracing/tls-batch-instrumentation0.gpt63a.md, title: Follow-up measurements, exact misses and reproduction commands }
   - { resource: /experiments/tls-batch/src/pool.rs, title: Write-head probes, ring publication, reader cuts and close }
   - { resource: /experiments/tls-batch/src/capture.rs, title: Thread-local stamping and limits on event fidelity }
   - { resource: /experiments/tls-batch/compare.csv, title: Original four unpaced 16-emitter trials }
@@ -25,7 +27,15 @@ sources:
 | `b45de22c` — Astra xhigh, working transport | [Published prefix, reader rotation and results](tls-batch-build0.gpt63a.md) | [Run commands & raw data](../../experiments/tls-batch/README.md), [routing](../../experiments/tls-batch/src/pool.rs), [preemption and reorder witnesses](../../experiments/tls-batch/src/pool/tests.rs). |
 | `b8d31b53` — parent, alternative cutover | [Stop-slot protocol](tls-batch-stop-slot0.gpt63a.md) | [Four-slot Rust witness](../../experiments/tls-stop-slot/src/main.rs). A one-block correctness experiment, **not** a performance peer yet. |
 
-Both are present together at `c74b3aef` with the [three-design assessment](tls-batch-comparison0.gpt63a.md), including G's proposed [columnar lease](tls-batch-alternative0.glm53.md). Use the original revisions for the baseline, and pin any newer instrumentation separately. Production still uses [one FIFO](../../capture/src/worker.rs#L295-L315). Do not assume the standalone tracing adapter or FIFO benchmark has the cost, field limits, wakeups or reliability of production.
+Both are present together at `c74b3aef` with the [three-design assessment](tls-batch-comparison0.gpt63a.md), including G's proposed [columnar lease](tls-batch-alternative0.glm53.md). **Use `d97e2592` for the instrumented review**, retaining the original cuts for comparison. Production still uses [one FIFO](../../capture/src/worker.rs#L295-L315). Do not assume the standalone tracing adapter or FIFO benchmark has the cost, field limits, wakeups or reliability of production.
+
+## Start here: the one missing row
+
+Read [Astra's 168-trial follow-up](tls-batch-instrumentation0.gpt63a.md) and use its [reproduction and audit instructions](../../experiments/tls-batch/README.md#follow-up-where-do-the-losses-happen). In `heads0` run 50, writer 13 missed one offer among 3,840,000 total attempts across all writers. Thirty-seven rings were never used in that timed run. The [controlled gate](../../experiments/tls-batch/src/pool/tests.rs#L171) separately proves that a four-ring search can reject with 3,840 slots free. Compare three separate hypotheses:
+
+- **Capacity reachable from this route:** 64 rings × 256 rows held every one of 4,080 rows in all eight stopped-reader burst trials, each of 16 writers starting with a distinct empty home and writing only 255 rows. The same geometry still lost rows on long runs. Test a cold fallback that retains the rejected value before growing the pool.
+- **Reader service:** compare the `heads0` and `reader7` ledgers. Reserving a logical CPU for the reader among the test participants improved baseline delivery; it also changed emitter placement. Measure service gaps and paced demand before drawing conclusions about core count or a WAL writer.
+- **Shared state outside routing:** scoped `tracing` dispatch clones a shared subscriber `Arc` per span. A static-reference control lowered median emitter CPU from 442 to 216 ns/attempt but increased loss at unconstrained input speed. Repeat at fixed arrival rates. `perf stat` succeeded, `perf c2c` was denied; neither counter data nor probe outcomes identify the contested cache line.
 
 ## What is shared?
 
