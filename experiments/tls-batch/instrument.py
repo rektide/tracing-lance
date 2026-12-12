@@ -25,6 +25,9 @@ CASES = {
     "buffered": (16, 64, 1024, 4, "pause", "arc"),
     "held": (16, 64, 64, 4, "held", "arc"),
 }
+DEFAULTS = list(CASES)
+# Opt-in finite burst comparison: 85 cycles = 255 rows per distinct home.
+CASES["held256"] = (16, 64, 256, 4, "held", "arc")
 EVENTS = ["cycles:u", "instructions:u", "cache-references:u", "cache-misses:u"]
 HISTOGRAMS = {"rings", "retries", "visible", "sizes"}
 LABELS = {"case", "reader", "dispatch", "profile"}
@@ -64,7 +67,7 @@ def execute(args, case, rep, profile, run):
 
 def collect(args):
     runs, emitters = [], []
-    cases = args.case or list(CASES)
+    cases = args.case or DEFAULTS
     for rep in range(args.reps):
         shift = (rep * 5) % len(cases)
         for case in cases[shift:] + cases[:shift]:
