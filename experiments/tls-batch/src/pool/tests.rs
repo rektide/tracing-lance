@@ -223,3 +223,36 @@ fn mixed_probes_are_visible_on_both_success_and_rejection() {
     assert_eq!(tx.search::<true>(&route(0), 2, &mut miss), Err(Reject::Busy));
     assert_eq!((miss.full, miss.busy, miss.accepted), (2, 1, None));
 }
+
+#[test]
+fn suspended_read_keeps_the_moved_slot_until_head_release() {
+    let (tx, mut reader) = pool(Geometry { rows_per_block: 1, ..SMALL });
+    tx.offer_at(&route(0), 10).unwrap();
+    let (ready, fixed) = sync_channel(0);
+    let (release, paused) = sync_channel(0);
+    thread::scope(|scope| {
+        let release = release;
+        let rx = &mut reader.heads[0].rx;
+        let consumer = scope.spawn(move || {
+            // Pause between moving out the value and publishing the new head,
+            // the two sides of the ordinary `extend(read_chunk(..))`.
+            let mut chunk = rx.read_chunk(1).unwrap().into_iter();
+            assert_eq!(chunk.next(), Some(10));
+            ready.send(()).unwrap();
+            paused.recv().unwrap();
+            drop(chunk);
+        });
+        fixed.recv().unwrap();
+        let mut paths = Probes::default();
+        tx.search::<true>(&route(0), 20, &mut paths).unwrap();
+        assert_eq!((paths.full, paths.accepted), (1, Some(1)));
+        assert_eq!(tx.offer(30), Err(Reject::FullPass));
+        release.send(()).unwrap();
+        consumer.join().unwrap();
+    });
+    tx.offer_at(&route(0), 40).unwrap();
+    let mut out = Vec::with_capacity(2);
+    reader.visit(&mut out);
+    reader.visit(&mut out);
+    assert_eq!(out, [40, 20]);
+}
