@@ -31,6 +31,8 @@ Both are present together at `c74b3aef` with the [three-design assessment](tls-b
 
 ## Start here: the one missing row
 
+**Follow-up at `cd22d9d2`:** the [free-ID experiment](../../experiments/tls-grants/README.md) removes probe windows and orders block changes within a cursor. With the same 4,096 slots it held the 4,080-row burst without loss. Its four-block counterexample isolates a different failure: quiet partial grants can leave 252 slots unused but no whole block available to another writer. Compare the one-shot and returned-row retry cases separately.
+
 Read [Astra's 168-trial follow-up](tls-batch-instrumentation0.gpt63a.md) and use its [reproduction and audit instructions](../../experiments/tls-batch/README.md#follow-up-where-do-the-losses-happen). In `heads0` run 50, writer 13 missed one offer among 3,840,000 total attempts across all writers. Thirty-seven rings were never used in that timed run. The [controlled gate](../../experiments/tls-batch/src/pool/tests.rs#L171) separately proves that a four-ring search can reject with 3,840 slots free. Compare three separate hypotheses:
 
 - **Capacity reachable from this route:** 64 rings × 256 rows held every one of 4,080 rows in all eight stopped-reader burst trials, each of 16 writers starting with a distinct empty home and writing only 255 rows. The same geometry still lost rows on long runs. Test a cold fallback that retains the rejected value before growing the pool.
