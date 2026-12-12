@@ -12,7 +12,7 @@ fn main() {
     };
     let (tx, mut reader) = pool(geometry);
     let subscriber = tracing_subscriber::registry().with(Capture::new(Opaque::Render, move |row| tx.offer(row).unwrap()));
-    let (ready, emitted) = mpsc::channel();
+    // Only the reader can send. There is no wake signal from the emitter.
     let (release, parked) = mpsc::channel();
     let emitter = thread::spawn(move || {
         tracing::subscriber::with_default(subscriber, || {
@@ -22,12 +22,10 @@ fn main() {
             span.record("status", 200_u64);
             drop(span);
             drop(label);
-            ready.send(()).unwrap(); // test gate only; no queue operation
             parked.recv().unwrap();
         });
     });
 
-    emitted.recv().unwrap();
     let mut batch = Vec::with_capacity(geometry.quantum);
     let mut through = 0;
     let mut idle = 0;
@@ -35,6 +33,7 @@ fn main() {
         if reader.visit(&mut batch).rows == 0 {
             idle += 1;
             if idle == geometry.blocks {
+                assert!(!emitter.is_finished(), "emitter stopped before the tail was observed");
                 thread::sleep(Duration::from_millis(1));
                 idle = 0;
             }
@@ -55,7 +54,10 @@ fn main() {
             }
         }
     }
-    assert!(reader.try_seal());
+    // The sixth publication can become visible just before loan release.
+    while !reader.try_seal() {
+        thread::yield_now();
+    }
     assert_eq!(reader.cut().remaining(), 0);
     release.send(()).unwrap();
     emitter.join().unwrap();
