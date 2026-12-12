@@ -1,0 +1,146 @@
+use super::*;
+use std::{sync::mpsc::sync_channel, thread};
+
+const SMALL: Geometry = Geometry {
+    blocks: 2,
+    rows_per_block: 3,
+    probes: 2,
+    quantum: 2,
+};
+
+fn route(hint: usize) -> Cell<Route> {
+    Cell::new(Route { hint, stride: 1 })
+}
+
+#[test]
+fn drain_before_commit_and_before_unlock() {
+    let (tx, mut reader) = pool(SMALL);
+    let (pause, paused) = sync_channel(0);
+    let (resume, go) = sync_channel(0);
+    thread::scope(|scope| {
+        let writer = &tx;
+        let handle = scope.spawn(move || {
+            writer.offer_at(&route(0), 1).unwrap();
+            let mut loan = writer.0.loans[0].0.try_lock().unwrap();
+            assert!(!writer.0.closed.load(Ordering::Acquire));
+            // Use the public safe split form of push to force a pause *in*
+            // the write, with an initialized but unpublished successor.
+            let mut chunk = loan.write_chunk(1).unwrap();
+            chunk.as_mut_slices().0[0] = 2;
+            pause.send(()).unwrap();
+            go.recv().unwrap();
+            chunk.commit_all();
+            pause.send(()).unwrap();
+            go.recv().unwrap();
+            drop(loan);
+        });
+        paused.recv().unwrap();
+        let mut out = Vec::with_capacity(4);
+        // This contender can reach a spare, not the half-written block.
+        tx.offer_at(&route(0), 3).unwrap();
+        let mut cut = reader.cut();
+        assert_eq!(cut.remaining(), 2);
+        while cut.visit(&mut out).is_some() {}
+        assert_eq!(out, [1, 3]);
+        assert!(!reader.try_seal());
+        assert_eq!(tx.offer(4), Err(Reject::Closed));
+        assert_eq!(reader.visit(&mut out).rows, 0);
+        resume.send(()).unwrap();
+        paused.recv().unwrap();
+        assert!(!reader.try_seal()); // visibility does not confer reuse
+        assert_eq!(reader.visit(&mut out).rows, 0);
+        assert_eq!(reader.visit(&mut out).rows, 1);
+        assert_eq!(out, [1, 3, 2]);
+        resume.send(()).unwrap();
+        handle.join().unwrap();
+        assert!(reader.try_seal());
+        assert_eq!(reader.cut().remaining(), 0);
+    });
+}
+
+#[test]
+fn idle_live_thread_pins_nothing_even_when_its_hint_is_reused() {
+    let (tx, mut reader) = pool(SMALL);
+    let (pause, paused) = sync_channel(0);
+    let (resume, go) = sync_channel(0);
+    thread::scope(|scope| {
+        let writer = &tx;
+        let handle = scope.spawn(move || {
+            writer.offer(99).unwrap();
+            pause.send(()).unwrap();
+            go.recv().unwrap();
+            writer.offer(100)
+        });
+        paused.recv().unwrap();
+        let mut out = Vec::with_capacity(8);
+        for _ in 0..SMALL.blocks {
+            reader.visit(&mut out);
+        }
+        assert_eq!(out, [99]);
+        for n in 1..=6 {
+            tx.offer(n).unwrap();
+        }
+        assert_eq!(tx.offer(7), Err(Reject::FullPass));
+        assert!(reader.try_seal());
+        let mut cut = reader.cut();
+        while cut.visit(&mut out).is_some() {}
+        out.sort_unstable();
+        assert_eq!(out, [1, 2, 3, 4, 5, 6, 99]);
+        resume.send(()).unwrap();
+        assert_eq!(handle.join().unwrap(), Err(Reject::Closed));
+    });
+}
+
+#[test]
+fn cut_is_finite_across_wrap_and_excludes_subsequent_offers() {
+    let (tx, mut reader) = pool(SMALL);
+    let home = route(0);
+    for n in 1..=4 {
+        tx.offer_at(&home, n).unwrap();
+    }
+    let mut out = Vec::with_capacity(8);
+    let mut cut = reader.cut();
+    assert_eq!(cut.visit(&mut out), Some(Turn { block: 0, rows: 2 }));
+    tx.offer_at(&route(0), 5).unwrap();
+    tx.offer_at(&home, 6).unwrap();
+    while cut.visit(&mut out).is_some() {}
+    assert_eq!(out, [1, 2, 4, 3]); // the spill can overtake the first block
+    let mut cut = reader.cut();
+    while cut.visit(&mut out).is_some() {}
+    assert_eq!(out, [1, 2, 4, 3, 6, 5]);
+}
+
+#[test]
+fn saturated_neighbor_cannot_starve_a_quiet_tail() {
+    let (tx, mut reader) = pool(Geometry { quantum: 1, ..SMALL });
+    let mut out = Vec::with_capacity(8);
+    for _ in 0..32 {
+        out.clear();
+        tx.offer_at(&route(0), 1).unwrap();
+        tx.offer_at(&route(1), 2).unwrap();
+        reader.visit(&mut out);
+        tx.offer_at(&route(0), 3).unwrap();
+        reader.visit(&mut out);
+        assert_eq!(out, [1, 2]);
+        reader.visit(&mut out);
+        assert_eq!(out[2], 3);
+        reader.visit(&mut out);
+    }
+}
+
+#[test]
+fn suspended_loan_can_deny_space_but_not_stall_a_probe() {
+    let (tx, mut reader) = pool(Geometry {
+        probes: 1,
+        rows_per_block: 1,
+        ..SMALL
+    });
+    let home = route(0);
+    let held = tx.0.loans[0].0.try_lock().unwrap();
+    assert_eq!(tx.offer_at(&home, 0), Err(Reject::Busy));
+    tx.offer_at(&home, 1).unwrap();
+    drop(held);
+    assert_eq!(tx.offer_at(&home, 2), Err(Reject::FullWindow));
+    tx.offer_at(&home, 3).unwrap();
+    assert_eq!(reader.cut().remaining(), 2);
+}

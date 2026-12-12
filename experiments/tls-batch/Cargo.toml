@@ -1,0 +1,14 @@
+[package]
+name = "tls-batch"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+rtrb = "=0.4.1"
+try-lock = "=0.2.5"
