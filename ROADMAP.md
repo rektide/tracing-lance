@@ -6,6 +6,7 @@ resource: /ROADMAP.md
 status: proposed
 generated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-30 }
 sources:
+  - { resource: 'opencode://ses_d95fc2336ffe3r3JviH4YMLLQv', title: Link the independent pooled capture designs to the ordering and overload gates for adoption }
   - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: Map completed capabilities to evidence and prioritize follow-on tickets with acceptance criteria }
   - { resource: /design/tracing/native-build-flight0.gpt62a.md, title: Producer and end-to-end qualification decisions }
   - { resource: /design/tracing/kubeless-rearchitecture0.gpt62a.md, title: Archive wait-advice witness and adoption criteria }
@@ -26,6 +27,13 @@ sources:
 | **Consumption — replay, follow and acceptance** | **reader-cut:** finite per-run cut and verified archive/WAL reads. **reader-resume:** caller-owned sparse bookmarks and lossless JSONL. **reader-fairness:** live runs advance during cold replay; missed polling ticks coalesce. | [Offline restart and pipe tests](design/reader/native-tail-check0.gpt62s.md) and [overrun correction](design/reader/native-tail-overrun0.gpt62s.md). Resume `{A:41,B:7}` at A:42 cold, B:8 inside a hot batch and C:1 entirely cold; see B's last live event without another write. |
 
 ## Proposed epics and acceptance criteria
+
+### Capture ingress — serve many emitters from a fixed pool
+
+The [three-design comparison](design/tracing/tls-batch-comparison0.gpt63a.md) separates draining a committed prefix from reusing the underlying storage. The [experimental crate](experiments/tls-batch/README.md) drains a parked emitter's published rows. It also demonstrates that changing rings can reorder one thread's updates.
+
+- **Decide first · `ingress-order` — Define the publication and flush contract.** Compare the existing FIFO, a fixed home ring, and a bounded spill path. Exercise two successive updates on one emitter, a cross-thread close, a rejected open and a flush racing both sides of a ring change. Check actual publication order and the contents of the acknowledged prefix.
+- **Measure · `ingress-pressure` — Put the real writer behind the pool.** Use equivalent typed observations and memory budgets, paced traffic, a stalled append and recovery. Report the slowest emitter's losses, p99 callback time, CPU per durable row and last-row visibility. Ring drain throughput alone is insufficient for adoption.
 
 ### Trace fidelity — make idiomatic Rust instrumentation predictable
 
