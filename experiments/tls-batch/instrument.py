@@ -33,6 +33,8 @@ LABELS = {"case", "reader", "dispatch", "profile"}
 def execute(args, case, rep, profile, run):
     threads, heads, depth, probes, reader, dispatch = CASES[case]
     command = [str(args.binary.resolve()), threads, args.cycles, heads, depth, probes, reader, dispatch, profile]
+    if args.reader_cpu is not None:
+        command.append(args.reader_cpu)
     if args.perf:
         command = ["perf", "stat", "-x,", "-e", ",".join(EVENTS), "--", *command]
     result = subprocess.run(list(map(str, command)), env={**os.environ, "LC_ALL": "C"}, capture_output=True, text=True)
@@ -40,6 +42,8 @@ def execute(args, case, rep, profile, run):
         raise SystemExit(result.stderr or f"probe failed: {result.returncode}")
     record = dict(run=run, case=case, rep=rep, profile=profile, threads=threads, cycles=args.cycles,
                   heads=heads, depth=depth, probes=probes, reader=reader, dispatch=dispatch)
+    if args.reader_cpu is not None:
+        record["reader_cpu"] = args.reader_cpu
     writers = []
     for line in result.stdout.splitlines():
         tag, *pairs = line.split()
@@ -171,6 +175,7 @@ if __name__ == "__main__":
     parser.add_argument("--cycles", type=int, default=80000)
     parser.add_argument("--reps", type=int, default=4)
     parser.add_argument("--perf", action="store_true", help="include unprivileged perf stat user-space counters")
+    parser.add_argument("--reader-cpu", type=int, help="Linux: place reader on this logical CPU and exclude emitters from it")
     args = parser.parse_args()
     if args.collect:
         if args.directory.exists():

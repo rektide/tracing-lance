@@ -160,7 +160,39 @@ fn latency(label: &str, mut ns: Vec<u64>) {
     print!(" {label}_samples={} {label}_p50_ns={} {label}_p99_ns={}", ns.len(), quantile(50), quantile(99));
 }
 
-fn trial<const PROFILE: bool>(threads: usize, cycles: usize, g: Geometry, reader: &str, dispatch: &str) {
+// Optional Linux placement control, entirely outside the timed interval.
+// Apply and verify both masks before spawning. The emitters inherit the
+// reduced mask; only the main (reader) thread switches back to its own CPU.
+fn placement(cpu: Option<usize>) -> impl FnOnce() {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::thread::{CpuSet, sched_getaffinity, sched_setaffinity};
+        let reader = cpu.map(|cpu| {
+            let mut emitters = sched_getaffinity(None).unwrap();
+            assert!(cpu < CpuSet::MAX_CPU && emitters.is_set(cpu) && emitters.count() > 1);
+            emitters.unset(cpu);
+            let mut reader = CpuSet::new();
+            reader.set(cpu);
+            for mask in [reader, emitters] {
+                sched_setaffinity(None, &mask).unwrap();
+                assert_eq!(sched_getaffinity(None).unwrap(), mask);
+            }
+            reader
+        });
+        move || {
+            if let Some(reader) = reader {
+                sched_setaffinity(None, &reader).unwrap();
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(cpu.is_none(), "the placement control requires Linux");
+        || {}
+    }
+}
+
+fn trial<const PROFILE: bool>(threads: usize, cycles: usize, g: Geometry, reader: &str, dispatch: &str, reader_cpu: Option<usize>) {
     let (tx, mut rx) = pool(g);
     let mut out = Vec::with_capacity(g.quantum);
     touch(g, tx.clone(), &mut rx, &mut out);
@@ -224,8 +256,10 @@ fn trial<const PROFILE: bool>(threads: usize, cycles: usize, g: Geometry, reader
             ledger
         })
     };
+    let place_reader = placement(reader_cpu);
     thread::scope(|scope| {
         let writers: Vec<_> = (0..threads).map(|id| scope.spawn(move || worker(id))).collect();
+        place_reader();
         ready.wait();
         let cpu = ProcessTime::now();
         let driver = ThreadTime::now();
@@ -303,7 +337,10 @@ fn trial<const PROFILE: bool>(threads: usize, cycles: usize, g: Geometry, reader
 
 fn main() {
     let a: Vec<_> = std::env::args().skip(1).collect();
-    assert_eq!(a.len(), 8, "probe THREADS CYCLES HEADS DEPTH PROBES live|pause|held arc|static off|on");
+    assert!(
+        matches!(a.len(), 8 | 9),
+        "probe THREADS CYCLES HEADS DEPTH PROBES live|pause|held arc|static off|on [READER_CPU]"
+    );
     let n = |i: usize| a[i].parse::<usize>().unwrap();
     let g = Geometry {
         blocks: n(2),
@@ -312,9 +349,10 @@ fn main() {
         quantum: 32,
     };
     assert!(matches!(a[5].as_str(), "live" | "pause" | "held") && n(0) > 0 && n(1) > 0);
+    let reader_cpu = a.get(8).map(|cpu| cpu.parse().unwrap());
     match a[7].as_str() {
-        "off" => trial::<false>(n(0), n(1), g, &a[5], &a[6]),
-        "on" => trial::<true>(n(0), n(1), g, &a[5], &a[6]),
+        "off" => trial::<false>(n(0), n(1), g, &a[5], &a[6], reader_cpu),
+        "on" => trial::<true>(n(0), n(1), g, &a[5], &a[6], reader_cpu),
         _ => panic!("expected off or on"),
     }
 }
