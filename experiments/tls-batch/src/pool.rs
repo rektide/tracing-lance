@@ -46,6 +46,15 @@ pub struct Turn {
     pub rows: usize,
 }
 
+/// Local observations for one opt-in search, including probes before a hit.
+/// No shared counters. `accepted` is the successful block, not a reservation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Probes {
+    pub busy: usize,
+    pub full: usize,
+    pub accepted: Option<usize>,
+}
+
 #[derive(Clone, Copy)]
 struct Route {
     hint: usize,
@@ -131,15 +140,36 @@ impl<T> Ingress<T> {
     /// loan. Rejected values are dropped outside the guard; prefer inline data
     /// without user destructors. Successful order is FIFO within a block only.
     pub fn offer(&self, row: T) -> Result<(), Reject> {
+        self.route::<false>(row, &mut Probes::default())
+    }
+
+    /// Same path as `offer`, plus a stack-local description of this search.
+    /// Count only after returning from each loan. No callbacks under the loan.
+    pub fn offer_profiled(&self, row: T) -> (Result<(), Reject>, Probes) {
+        let mut probes = Probes::default();
+        let result = self.route::<true>(row, &mut probes);
+        (result, probes)
+    }
+
+    #[inline]
+    fn route<const PROFILE: bool>(&self, row: T, counts: &mut Probes) -> Result<(), Reject> {
         // Keep post-close traffic away from the seal attempts. This hint
         // cannot replace the check made while owning a loan.
         if self.0.closed.load(Ordering::Relaxed) {
             return Err(Reject::Closed);
         }
-        ROUTE.try_with(|route| self.offer_at(route, row)).unwrap_or(Err(Reject::TlsUnavailable))
+        ROUTE
+            .try_with(|route| self.search::<PROFILE>(route, row, counts))
+            .unwrap_or(Err(Reject::TlsUnavailable))
     }
 
+    #[cfg(test)]
     fn offer_at(&self, route: &Cell<Route>, row: T) -> Result<(), Reject> {
+        self.search::<false>(route, row, &mut Probes::default())
+    }
+
+    #[inline]
+    fn search<const PROFILE: bool>(&self, route: &Cell<Route>, row: T, counts: &mut Probes) -> Result<(), Reject> {
         let pool = &*self.0;
         let Route { mut hint, stride } = route.get();
         let Geometry { blocks, probes, .. } = pool.geometry;
@@ -157,10 +187,20 @@ impl<T> Ingress<T> {
                     assert!(tx.push(row).is_ok());
                     drop(tx);
                     route.set(Route { hint, stride });
+                    if PROFILE {
+                        counts.accepted = Some(hint);
+                    }
                     return Ok(());
+                }
+                drop(tx);
+                if PROFILE {
+                    counts.full += 1;
                 }
             } else {
                 miss = Reject::Busy;
+                if PROFILE {
+                    counts.busy += 1;
+                }
             }
             hint = hint.wrapping_add(stride);
         }
@@ -174,22 +214,30 @@ impl<T> Reader<T> {
     /// the read head, including on an empty block. Requires at least one free
     /// output slot. The caller controls pacing and retirement of the batch.
     pub fn visit(&mut self, out: &mut Vec<T>) -> Turn {
+        self.take(out, usize::MAX).0
+    }
+
+    /// Return the pre-take visibility count from the same tail load used for
+    /// the transfer. Not a simultaneous occupancy reading across the pool.
+    pub fn visit_profiled(&mut self, out: &mut Vec<T>) -> (Turn, usize) {
         self.take(out, usize::MAX)
     }
 
-    fn take(&mut self, out: &mut Vec<T>, limit: usize) -> Turn {
+    #[inline]
+    fn take(&mut self, out: &mut Vec<T>, limit: usize) -> (Turn, usize) {
         let room = out.capacity() - out.len();
         assert!(room > 0, "retire the full batch before visiting");
         let block = self.next;
         self.next = (block + 1) & (self.heads.len() - 1);
         let rx = &mut self.heads[block].rx;
-        let rows = rx.slots().min(self.shared.geometry.quantum).min(room).min(limit);
+        let visible = rx.slots();
+        let rows = visible.min(self.shared.geometry.quantum).min(room).min(limit);
         if rows != 0 {
             // Exactly one consumer. Concurrent pushes can only extend this
             // prefix. Dropping the exhausted iterator releases these slots.
             out.extend(rx.read_chunk(rows).expect("committed prefix"));
         }
-        Turn { block, rows }
+        (Turn { block, rows }, visible)
     }
 
     /// Freeze a vector of committed prefixes. Covers every offer completed
@@ -250,7 +298,7 @@ impl<T> Cut<'_, T> {
             return None;
         }
         let owed = self.reader.heads[self.reader.next].owed;
-        let turn = self.reader.take(out, owed);
+        let (turn, _) = self.reader.take(out, owed);
         self.reader.heads[turn.block].owed -= turn.rows;
         self.remaining -= turn.rows;
         Some(turn)

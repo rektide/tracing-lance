@@ -166,3 +166,60 @@ fn real_cross_thread_close_can_arrive_before_open() {
     assert_ne!(rows[0].stamp.thread, rows[1].stamp.thread);
     assert_eq!(rows[0].subject, Some(rows[1].stamp));
 }
+
+#[test]
+fn a_four_full_miss_with_3840_free_slots() {
+    let g = Geometry {
+        blocks: 64,
+        rows_per_block: 64,
+        probes: 4,
+        quantum: 32,
+    };
+    let (tx, mut reader) = pool(g);
+    let (ready, fixed) = sync_channel(0);
+    let (resume, paused) = sync_channel(0);
+    thread::scope(|scope| {
+        let resume = resume; // also disconnect the gate on assertion failure
+        let source = &tx;
+        scope.spawn(move || {
+            let sequential = route(0);
+            for n in 0..256 {
+                source.offer_at(&sequential, n).unwrap();
+            }
+            ready.send(()).unwrap();
+            paused.recv().unwrap();
+        });
+        fixed.recv().unwrap();
+        // No reader progress, no concurrent writers; both have the same
+        // view regardless of when individual heads are read.
+        let mut probes = Probes::default();
+        let cursor = route(0);
+        assert_eq!(tx.search::<true>(&cursor, 256, &mut probes), Err(Reject::FullWindow));
+        assert_eq!((probes.full, probes.busy, probes.accepted), (4, 0, None));
+        assert_eq!(g.blocks * g.rows_per_block - reader.cut().remaining(), 3840);
+        assert_eq!(cursor.get().hint, 4);
+        tx.offer_at(&cursor, 257).unwrap();
+        let mut out = Vec::with_capacity(32);
+        let (turn, visible) = reader.visit_profiled(&mut out);
+        assert_eq!((turn.rows, visible), (32, 64));
+        resume.send(()).unwrap();
+    });
+}
+
+#[test]
+fn mixed_probes_are_visible_on_both_success_and_rejection() {
+    let (tx, _reader) = pool(Geometry {
+        blocks: 4,
+        rows_per_block: 1,
+        probes: 3,
+        quantum: 1,
+    });
+    tx.offer_at(&route(0), 0).unwrap();
+    let _held = tx.0.loans[1].0.try_lock().unwrap();
+    let mut hit = Probes::default();
+    tx.search::<true>(&route(0), 1, &mut hit).unwrap();
+    assert_eq!((hit.full, hit.busy, hit.accepted), (1, 1, Some(2)));
+    let mut miss = Probes::default();
+    assert_eq!(tx.search::<true>(&route(0), 2, &mut miss), Err(Reject::Busy));
+    assert_eq!((miss.full, miss.busy, miss.accepted), (2, 1, None));
+}

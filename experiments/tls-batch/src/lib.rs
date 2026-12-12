@@ -4,4 +4,4 @@
 mod capture;
 mod pool;
 pub use capture::{Capture, Kind, Observation, Omission, Opaque, Stamp, Value};
-pub use pool::{Cut, Geometry, Ingress, Reader, Reject, Turn, pool};
+pub use pool::{Cut, Geometry, Ingress, Probes, Reader, Reject, Turn, pool};
