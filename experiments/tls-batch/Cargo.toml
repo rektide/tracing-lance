@@ -10,5 +10,8 @@ publish = false
 unsafe_code = "forbid"
 
 [dependencies]
+arrayvec = "=0.7.9"
 rtrb = "=0.4.1"
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry"] }
 try-lock = "=0.2.5"

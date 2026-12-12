@@ -144,3 +144,25 @@ fn suspended_loan_can_deny_space_but_not_stall_a_probe() {
     tx.offer_at(&home, 3).unwrap();
     assert_eq!(reader.cut().remaining(), 2);
 }
+
+#[test]
+fn real_cross_thread_close_can_arrive_before_open() {
+    use crate::{Capture, Kind, Opaque};
+    use tracing_subscriber::prelude::*;
+
+    let (tx, mut reader) = pool(SMALL);
+    // Force these otherwise legal TLS choices regardless of test scheduling.
+    let subscriber = tracing_subscriber::registry().with(Capture::new(Opaque::Omit, move |row| {
+        tx.offer_at(&route(usize::from(row.kind == Kind::Open)), row).unwrap();
+    }));
+    tracing::subscriber::with_default(subscriber, || {
+        let span = tracing::info_span!("mobile");
+        thread::spawn(move || drop(span)).join().unwrap();
+    });
+    let mut rows = Vec::with_capacity(2);
+    reader.visit(&mut rows);
+    reader.visit(&mut rows);
+    assert_eq!([rows[0].kind, rows[1].kind], [Kind::Close, Kind::Open]);
+    assert_ne!(rows[0].stamp.thread, rows[1].stamp.thread);
+    assert_eq!(rows[0].subject, Some(rows[1].stamp));
+}
