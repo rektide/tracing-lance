@@ -18,7 +18,7 @@ sources:
 
 ## Where to resume
 
-- [Decision brief](crossroads0.gpt63a.md) — what is worth choosing now, and what would change the recommendation.
+- [Decision brief](crossroads0.gpt63a.md) — what is worth choosing now, including the [requirement for complete flight recording through `tracing`](crossroads0.gpt63a.md#complete-flight-recording-through-tracing).
 - [Conversation guide](discovery0.gpt62s.md) — jump back into the Antigravity sessions by question or message range.
 - [The recorder kept the error. Where was its parent?](quiet-lane0.gpt63a.md) — three small follow-up probes of visibility, retention and capacity.
 

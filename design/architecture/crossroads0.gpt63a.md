@@ -6,7 +6,7 @@ resource: /design/architecture/crossroads0.gpt63a.md
 status: advisory
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-22 }
 sources:
-  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Reconcile the architecture options with their prototypes and test incident capture across CPUs' }
+  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Reconcile the prototypes, test incident capture across CPUs and record the human requirement for complete flight recording through tracing' }
   - { resource: 'opencode://ses_d606535a8ffeMB7fnzR728oj3V', title: 'Sol identified the original delivery and ordering direction and mapped the research sessions' }
   - { resource: 'opencode://ses_d95fc2336ffe3r3JviH4YMLLQv', title: 'Messages 1479–1481: quiet writers, 100% acceptance goal, deterministic block grants over neighbor probing' }
   - { resource: 'opencode://ses_de8eae350ffelJDroAHGGr9FHe', title: 'Messages 237–239: persisted WAL as the restart point for the systemd journal use case' }
@@ -46,6 +46,10 @@ CPU, how much fits by a shared memory budget, and what to build by consumer.
 Let the required streams decide when we may forget a row. Keep `tracing`
 first-class and let Arrow be the demanding consumer that pushes the design.
 
+**User direction after the review:** ordinary `tracing` must be capable of
+complete flight recording. Internal tools are welcome in many cases. The
+choice of emitter and the choice of how much history to keep are independent.
+
 [Conversation guide](discovery0.gpt62s.md) · [What actually ran together](index.md#which-parts-ran-together) · [New two-CPU evidence](quiet-lane0.gpt63a.md)
 
 ## What you already answered
@@ -76,6 +80,32 @@ the [earlier schema](../../SCHEMA.md#columns-in-physical-order) carries over:
 | Which update comes next? | Logical stream and position, when order matters. |
 | How far can I safely replay or resume? | The named writer's confirmation or the consumer's own accepted position, depending on the job. |
 
+## Complete flight recording through tracing
+
+My proposed test: start recording, run an already instrumented application
+and its dependencies, then ask **“do I have everything through this point?”**
+The recorder should be able to answer without changing those callsites.
+
+- **Define the scope before capture.** Record the filters, field policy and
+  interval. Cover every selected event, span open, update, enter, exit,
+  follows-from edge and close delivered to the recorder. Preserve field
+  occurrences and links across CPU changes. A span opened before the interval
+  is a boundary case; an open lost inside it is a gap.
+- **Check completeness at a checkpoint or stop.** Include quiet lanes and
+  unfinished processor work. A successful checkpoint must account for all
+  in-scope observations through its boundary, including the last event if
+  nothing follows it. A lost row or unexpected field omission prevents a
+  complete result. Numbering only successful admissions can hide both.
+- **Keep retention explicit.** A rolling recorder can guarantee a declared
+  window; a full session must retain or continuously drain its earlier data.
+  A trigger can select what to display or export. It cannot retroactively
+  collect a disabled event. State separately whether the result is in memory,
+  survives application death, or has been confirmed by durable storage.
+
+Use a direct API when the caller needs an immediate refusal, ownership back
+for retry, or confirmation of a particular event. Both paths can feed a
+complete recording. A per-event receipt is an additional caller capability.
+
 ## The decision I would make first
 
 **Which events need a promise, and who can give it?** I'd make that an
@@ -86,19 +116,19 @@ explicit choice per stream. My proposed starting division:
 | **Optional diagnostics:** continue within a byte budget, then shed or evict. | Counters distinguish refused input, omitted fields and evicted history. An incident report labels missing context. |
 | **Required history:** grow to a cap, then wait for space or return the unaccepted event. | Acceptance into memory transfers responsibility. A separate receipt says which events the chosen destination confirmed. An ambiguous write stays unresolved until reconciled. |
 
-Today [`Authoritative`](../../crates/capture/src/lib.rs#L253-L280) selects
-[blocking admission](../../crates/lease/src/lib.rs#L610-L642); `info!` does
-not return a receipt. A whole recording run could instead report its
-confirmed prefix and omissions at a barrier. That serves a different caller
-than “can I tell this customer their order was paid?” [FanOut](../../crates/lease/src/lib.rs#L81-L105)
-also calls both processors synchronously, so a slow optional export currently
-can delay required work. Growing the pool buys burst time, not independence.
+In complete mode the recorder belongs in **required history**, even when
+the source is `tracing`. Today [`Authoritative`](../../crates/capture/src/lib.rs#L253-L280)
+selects [blocking admission](../../crates/lease/src/lib.rs#L610-L642);
+`info!` does not return a receipt. [FanOut](../../crates/lease/src/lib.rs#L81-L105)
+calls both processors synchronously, so a slow optional export can still
+delay required work. Growing the pool buys burst time, not independence.
 
-**My lean:** start with a direct submission and a separate wait for a confirmed
-stream position. Keep ordinary `tracing` useful without waiting for each row.
-The open fork is whether a selected `tracing` recording must **itself** be
-complete. If yes, its barrier must account for every in-scope callback and
-field, including omissions. A count of dropped queue entries won't do.
+**Open choice:** when the budget is exhausted, may complete recording slow
+the application? I'd allow waiting when an independent reader can free space.
+On a thread that must itself drive the reader, blocking can deadlock. If
+progress is impossible, surface an incomplete recording and the last confirmed
+boundary rather than passing it off as complete.
+
 For the [journal example](opencode://ses_de8eae350ffelJDroAHGGr9FHe) #237–239,
 you already chose the last persisted WAL row as the restart point. The
 analogous boundary for a generic processor is still a design choice.
@@ -182,8 +212,10 @@ it should have to beat simpler rows.
 
 **One request, two promises, one deliberately slow consumer.** Start with
 leased rows, one reader on an OS thread and a bounded amount of work per turn
-so an application loop could drive it too. Use ordinary `tracing` for the
-request and direct submissions for two ordered changes to that same order.
+so an application loop could drive it too. First use ordinary `tracing` alone,
+with a required recording and an optional live view. Compare the recording to
+an independent list of expected observations and values. Then add two direct
+submissions to test ordered acknowledgements separately.
 
 1. Repeat the [4,080-row burst into 4,096 slots](../../experiments/tls-grants/README.md#results-and-reproduction)
    with the reader stopped, then concentrate the same traffic on one CPU.
@@ -196,8 +228,9 @@ request and direct submissions for two ordered changes to that same order.
    stream order; refusals must be explicit. For a durable claim add the
    [kill and replay test](../tracing/tls-performance-handoff0.gpt63a.md#new-requirement-event-sourcing)
    against an actual writer. A mock receipt only tests coordination.
-4. Move the request across CPUs and leave a lone error. Require a timely
-   report that either joins the request or explains the missing evidence.
+4. Move the request across CPUs and leave a lone error. A complete recording
+   must contain the matching in-scope open; the optional view may explicitly
+   report missing context. Force a gap and require the completeness check to fail.
    Compare the per-CPU alternative with **the same fields, promises and total
    byte budget**. Measure time to see the last event as well as peak rate.
 
