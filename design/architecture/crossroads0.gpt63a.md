@@ -6,7 +6,7 @@ resource: /design/architecture/crossroads0.gpt63a.md
 status: advisory
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-22 }
 sources:
-  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Reconcile the prototypes, test incident capture across CPUs and record the human requirement for complete flight recording through tracing' }
+  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Test cross-CPU recording and capture the requirements for complete tracing, optional backpressure and uncapped growth' }
   - { resource: 'opencode://ses_d606535a8ffeMB7fnzR728oj3V', title: 'Sol identified the original delivery and ordering direction and mapped the research sessions' }
   - { resource: 'opencode://ses_d95fc2336ffe3r3JviH4YMLLQv', title: 'Messages 1479–1481: quiet writers, 100% acceptance goal, deterministic block grants over neighbor probing' }
   - { resource: 'opencode://ses_de8eae350ffelJDroAHGGr9FHe', title: 'Messages 237–239: persisted WAL as the restart point for the systemd journal use case' }
@@ -19,7 +19,7 @@ sources:
   - { resource: /design/tracing/tls-performance-handoff0.gpt63a.md, title: Direct event sourcing and replay acceptance test }
   - { resource: /SCHEMA.md, title: Historical native/2 distinction between occurrences, span relationships and consumer positions }
   - { resource: /crates/capture/src/lib.rs, title: Layer admission, drop counters and references to an opening stamp }
-  - { resource: /crates/lease/src/lib.rs, title: Borrowed slices, sequential fan-out and current cut implementation }
+  - { resource: /crates/lease/src/lib.rs, title: Current block directory and growth limits, borrowed slices, sequential fan-out and cuts }
   - { resource: /experiments/predecessor-free-and-flight-recorder/src/predecessor_free.rs, title: Cursor stamp mutation and the adversarial cut test }
   - { resource: /experiments/per-cpu-soa-pipeline/src/frontends.rs, title: Numeric coercion at collection time }
   - { resource: /experiments/per-cpu-soa-pipeline/README.md, title: Mixed tracing and pre-sealed consumer trials }
@@ -33,8 +33,8 @@ sources:
 # After the two waves: what do we want to be able to ask?
 
 **The opportunity is to capture a fact once, close to the CPU doing the
-work, and let several consumers put it to different uses. The hard choice
-is which of them the application has to wait for.**
+work, and let several consumers put it to different uses. When consumers
+fall behind, the application can pay in memory, waiting time or lost detail.**
 
 Imagine a checkout changes from `pending` to `paid`. A counter can fold the
 event and forget it. A flight recorder can keep nearby details until the next
@@ -42,13 +42,14 @@ incident. A system rebuilding the order tomorrow needs the change intact, in
 the right stream, even if the process died just after saying “paid.”
 
 I'd start with an **embedded, general collector**. Choose where to write by
-CPU, how much fits by a shared memory budget, and what to build by consumer.
+CPU, how to grow the shared pool by policy, and what to build by consumer.
 Let the required streams decide when we may forget a row. Keep `tracing`
 first-class and let Arrow be the demanding consumer that pushes the design.
 
 **User direction after the review:** ordinary `tracing` must be capable of
-complete flight recording. Internal tools are welcome in many cases. The
-choice of emitter and the choice of how much history to keep are independent.
+complete flight recording. Internal tools are welcome in many cases.
+Backpressure is optional. A recording must also be able to grow without a
+configured ceiling, even if that ultimately exhausts memory.
 
 [Conversation guide](discovery0.gpt62s.md) · [What actually ran together](index.md#which-parts-ran-together) · [New two-CPU evidence](quiet-lane0.gpt63a.md)
 
@@ -106,28 +107,30 @@ Use a direct API when the caller needs an immediate refusal, ownership back
 for retry, or confirmation of a particular event. Both paths can feed a
 complete recording. A per-event receipt is an additional caller capability.
 
-## The decision I would make first
+## Capacity and backpressure are separate policies
 
-**Which events need a promise, and who can give it?** I'd make that an
-explicit choice per stream. My proposed starting division:
+Choose **what must be retained** separately from **how to absorb a backlog**.
+The same complete `tracing` recording should work under either of the first
+two policies below. These are proposed configurations, not current API names.
 
-| When the destination stalls | What the producer learns |
+| Policy | When the reader falls behind |
 |---|---|
-| **Optional diagnostics:** continue within a byte budget, then shed or evict. | Counters distinguish refused input, omitted fields and evicted history. An incident report labels missing context. |
-| **Required history:** grow to a cap, then wait for space or return the unaccepted event. | Acceptance into memory transfers responsibility. A separate receipt says which events the chosen destination confirmed. An ambiguous write stays unresolved until reconciled. |
+| **Grow without a cap** | Reuse free blocks first, then allocate more for rows and variable-length data. No intentional wait for reader credit, eviction, or shedding due to backlog. Allocation takes time; OOM may end the process. |
+| **Backpressure** | Use fixed capacity or grow to a limit, then wait for the reader to release capacity. Requires a reader that can make progress independently. |
+| **Refuse** | Return an unaccepted value to a direct caller for retry. A `tracing` callback cannot return it to its caller; a missed required event makes the recording incomplete. |
+| **Best effort or rolling history** | Count refused input or evict history outside the promised window. Distinguish both from omitted fields. |
 
-In complete mode the recorder belongs in **required history**, even when
-the source is `tracing`. Today [`Authoritative`](../../crates/capture/src/lib.rs#L253-L280)
-selects [blocking admission](../../crates/lease/src/lib.rs#L610-L642);
-`info!` does not return a receipt. [FanOut](../../crates/lease/src/lib.rs#L81-L105)
+Uncapped **backlog** doesn't require keeping processed blocks forever. A
+full recording held entirely in RAM also needs growing **retention**; a
+recording streamed to storage can recycle confirmed blocks. Neither growth
+policy determines what survives process death.
+
+Today [`Authoritative`](../../crates/capture/src/lib.rs#L253-L280) selects
+[blocking admission](../../crates/lease/src/lib.rs#L610-L642). A recording's
+completeness should be independent of that choice. [FanOut](../../crates/lease/src/lib.rs#L81-L105)
 calls both processors synchronously, so a slow optional export can still
-delay required work. Growing the pool buys burst time, not independence.
-
-**Open choice:** when the budget is exhausted, may complete recording slow
-the application? I'd allow waiting when an independent reader can free space.
-On a thread that must itself drive the reader, blocking can deadlock. If
-progress is impossible, surface an incomplete recording and the last confirmed
-boundary rather than passing it off as complete.
+delay required work or cause an uncapped pool to grow. A destination's
+confirmation is separate from admission to memory.
 
 For the [journal example](opencode://ses_de8eae350ffelJDroAHGGr9FHe) #237–239,
 you already chose the last persisted WAL row as the restart point. The
@@ -144,12 +147,22 @@ and normally publishes at rotation. The [older grants](../../experiments/tls-gra
 lend block IDs while the reader keeps access to committed rows.
 
 Try a CPU-local current block with a short writer loan. Get additional block
-IDs from the shared budget on turnover. Keep a reader able to see committed
+IDs from the shared pool on turnover. Keep a reader able to see committed
 prefixes before the block fills. Make contention, local exhaustion and
 global exhaustion observable separately. This buys a chance to handle a hot
 CPU and a quiet CPU well at once. It costs coordination on turnover and a
 protocol for deciding when a partially read block is safe to reuse. Start
 with ordinary synchronization; test that cost before optimizing it.
+
+**Bound the number of active write positions by CPU count; let outstanding
+data determine the number of backing blocks.** The current
+[directory](../../crates/lease/src/lib.rs#L33-L41) has 1,024 entries per pool,
+block IDs occupy 16 bits, and [construction](../../crates/lease/src/lib.rs#L319-L329)
+reserves reader capacity up front. Setting a very large `max_blocks` cannot
+provide uncapped growth. Try adding segments on demand, each with its own
+free directory and stable block addresses. A block reference needs to
+identify its segment as well as its slot and generation. Keep this work on
+block turnover, off the common per-event path.
 
 ## How the three options fit
 
@@ -223,16 +236,21 @@ submissions to test ordered acknowledgements separately.
 2. Stall the optional export while the required consumer keeps acknowledging.
    Hold an Arrow array. Check the accounting of every byte still pinned, the
    worst emitter delay and the required consumer's progress.
-3. Stall the required consumer instead. Exhaust credits, race flush and close,
-   then resume. Every accepted change must reach the required consumer in
+3. Stall the required consumer instead. In capped mode verify waiting and
+   wakeup. In uncapped mode use small blocks and a finite input that crosses
+   the old 1,024-block limit before the reader resumes, including spill data.
+   Check that the producer finishes without reader credit, then verify exact
+   contents and reuse after drain. Race flush and close separately.
+   Every accepted change must reach the required consumer in
    stream order; refusals must be explicit. For a durable claim add the
    [kill and replay test](../tracing/tls-performance-handoff0.gpt63a.md#new-requirement-event-sourcing)
    against an actual writer. A mock receipt only tests coordination.
 4. Move the request across CPUs and leave a lone error. A complete recording
    must contain the matching in-scope open; the optional view may explicitly
    report missing context. Force a gap and require the completeness check to fail.
-   Compare the per-CPU alternative with **the same fields, promises and total
-   byte budget**. Measure time to see the last event as well as peak rate.
+   Compare the per-CPU alternative with the same fields, promises and capacity
+   policy. Match byte budgets for capped trials and measure peak bytes for
+   uncapped trials. Measure time to see the last event as well as peak rate.
 
 If rows meet the workload, keep the simpler representation. If continuous
 conversion dominates, specialize columns. If the limiting factor is how far
