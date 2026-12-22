@@ -1,0 +1,48 @@
+---
+type: Navigation
+title: Multicore collection — architecture reading map
+description: Where to resume the discovery conversation, compare the seven experiments and find the boundaries of each result.
+resource: /design/architecture/index.md
+status: draft
+generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-22 }
+sources:
+  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Connect the discovery and decision guides to the actual experimental combinations' }
+  - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Two waves and proposed architectures, especially messages 89–91' }
+  - { resource: /design/architecture/discovery0.gpt62s.md, title: Sol's map of the primary and earlier discussions }
+  - { resource: /Cargo.toml, title: Working workspace boundary }
+  - { resource: /design/architecture/options0.gemini-4-carbon.md, title: Seven original questions }
+  - { resource: /experiments/README.md, title: Earlier transport and storage experiments }
+---
+
+# Multicore collection — architecture reading map
+
+## Where to resume
+
+- [Decision brief](crossroads0.gpt63a.md) — what is worth choosing now, and what would change the recommendation.
+- [Conversation guide](discovery0.gpt62s.md) — jump back into the Antigravity sessions by question or message range.
+- [The recorder kept the error. Where was its parent?](quiet-lane0.gpt63a.md) — three small follow-up probes of visibility, retention and capacity.
+
+## What should a caller be able to rely on?
+
+- [Observation versus authoritative event](../tracing/tls-performance-handoff0.gpt63a.md#new-requirement-event-sourcing) — two interfaces and the earlier replay test. [Current admission](../../crates/lease/src/lib.rs#L517-L642) now returns the unaccepted value from `offer`.
+- [What order must survive?](../tracing/tls-batch-comparison0.gpt63a.md#first-decision-what-order-must-survive) — examples where all rows arrive and the final state is still wrong.
+- [What should survive a crash?](../sinks/lance-review0.gpt63a.md#what-were-buying) — admission, confirmed log, query visibility and consumer restart.
+
+## Which parts ran together?
+
+The [workspace](../../Cargo.toml) contains seven collection crates. Its [end-to-end test](../../crates/arrow/tests/end_to_end.rs#L24-L93) feeds metrics and Arrow from the same `tracing` capture. The experiments below are **standalone**. Start with the combination closest to your question.
+
+| Second wave | Exercised together | Limit of the comparison |
+|---|---|---|
+| [Per-CPU columnar pipeline](../../experiments/per-cpu-soa-pipeline/README.md) | `tracing` Layer, custom Subscriber or native calls → CPU-selected, locked column tiles → Arrow or a triggered recorder | Five named application columns plus JSON extras. Sealed tiles, not a generic borrowed row stream. |
+| [Zonal lanes and compio](../../experiments/zonal-compio-lanes/README.md) | `tracing` on [existing leases](../../experiments/zonal-compio-lanes/src/topology.rs#L1-L12) with elastic lanes; separately, local cooperative drain and remote mailbox | One physical L3, synthetic zones, `Poll` fallback. No integrated compact byte-slab transport or Lance writer. |
+| [Shared-memory sidecar](../../experiments/rseq-shm-sidecar/README.md) | `tracing` → per-CPU slots, spill bytes and site IDs → separate Arrow process, including host `SIGKILL` | Tests account for slot reservations under host death. No durable replay or simultaneous sidecar failure test. |
+
+## Where did each idea come from?
+
+- [Original seven axes](options0.gemini-4-carbon.md) and [topology proposal](zonal-topology0.gemini-4-carbon.md) — hypotheses before the trials.
+- [CPU arenas](../../experiments/rseq-per-cpu-arena/README.md) — separate choosing a CPU from using a restartable sequence to reserve a slot.
+- [Front ends](../../experiments/zero-registry-frontends/README.md) — global dispatch, Registry, direct Subscriber, native spans, dormant taps and allocators.
+- [Memory geometry](../../experiments/memory-geometry-allocators/README.md) — compact frames, column tiles, allocator and scratch-copy controls on synthetic inputs.
+- [Ordering, flight recording and process death](../../experiments/predecessor-free-and-flight-recorder/README.md) — three separate probes in one crate. Read alongside the [original flush and shutdown witnesses](../sinks/lance-review0.gpt63a.md#four-findings-that-change-the-plan).
+- [Earlier experiment index](../../experiments/README.md) — the leasing sequence and historical Lance work. [Performance notes](../../experiments/PERF.md) explain the Tracy comparison and cache-line lessons. The [earlier roadmap](../../ROADMAP.md) is useful for request-level acceptance criteria; its `native/2` tree is historical in this checkout.
