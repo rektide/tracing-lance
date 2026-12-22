@@ -5,8 +5,9 @@ description: "Decision brief for a general multicore collector: where to special
 resource: /design/architecture/crossroads0.gpt63a.md
 status: advisory
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-22 }
+updated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-23 }
 sources:
-  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Test cross-CPU recording and capture the requirements for complete tracing, optional backpressure and uncapped growth' }
+  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Test cross-CPU recording, recover the capacity and completeness requirements and frame a continuation for the three options' }
   - { resource: 'opencode://ses_d606535a8ffeMB7fnzR728oj3V', title: 'Sol identified the original delivery and ordering direction and mapped the research sessions' }
   - { resource: 'opencode://ses_d95fc2336ffe3r3JviH4YMLLQv', title: 'Messages 1479–1481: quiet writers, 100% acceptance goal, deterministic block grants over neighbor probing' }
   - { resource: 'opencode://ses_de8eae350ffelJDroAHGGr9FHe', title: 'Messages 237–239: persisted WAL as the restart point for the systemd journal use case' }
@@ -51,7 +52,7 @@ complete flight recording. Internal tools are welcome in many cases.
 Backpressure is optional. A recording must also be able to grow without a
 configured ceiling, even if that ultimately exhausts memory.
 
-[Conversation guide](discovery0.gpt62s.md) · [What actually ran together](index.md#which-parts-ran-together) · [New two-CPU evidence](quiet-lane0.gpt63a.md)
+[Three options](#how-the-three-options-fit) · [Resume the session](#resume-the-experiment-session) · [Conversation guide](discovery0.gpt62s.md) · [What actually ran together](index.md#which-parts-ran-together) · [New two-CPU evidence](quiet-lane0.gpt63a.md)
 
 ## What you already answered
 
@@ -166,14 +167,51 @@ block turnover, off the common per-event path.
 
 ## How the three options fit
 
-The final Antigravity answer bundled several independent choices. Here is
-how I would use each:
+Using [Antigravity's original numbering](discovery0.gpt62s.md#decisions-the-rfc-must-make):
 
-| What I want to do | Take forward | What I would pay for only when needed |
-|---|---|---|
-| **Ask a new question of the same capture.** | A general embedded collector. Keep typed values and site identity available to several processors. Use the current leased rows as a control. | A compact byte layout if it buys more useful history per MiB. The [16-byte frame](../../experiments/memory-geometry-allocators/src/byte_slab.rs#L246-L272) is for a specific fieldless lifecycle workload. |
-| **Produce continuous, high-rate analytical batches.** | Direct column tiles for known fields. A strong option even with an ordinary `tracing` Layer. | Letting a chosen projection dictate what every emitter writes, and letting an Arrow reader hold scarce input memory. |
-| **Inspect the last events after the application dies.** | Shared memory and a surviving reader. This can become the first deployment if that failure matters most. | A relocatable format, metadata publication and process supervision. [Host `SIGKILL` recovery](../../experiments/rseq-shm-sidecar/tests/sigkill_sidecar.rs#L130-L186) ends at a live reader's Arrow batches. Restartable durable history needs [another acknowledgement](../sinks/lance-review0.gpt63a.md#what-were-buying). |
+1. **Per-CPU columns — strongest measured challenger.** Take the locality
+   and direct column writes seriously. The distinction I care about is
+   *whose schema*: time, kind, identity and links are useful to almost
+   everyone; turning `status` into an unsigned integer is an application
+   decision. A general collector can be columnar. The prototype's particular
+   application schema should have to earn its place.
+2. **General collector with elastic lanes — my choice for the public design.**
+   Preserve typed facts, defer interpretation and let one or several workers
+   drive the readers. Start with a dedicated thread; keep a bounded drain turn
+   usable from `compio`. This choice doesn't commit us to a byte codec. The
+   [16-byte frame](../../experiments/memory-geometry-allocators/src/byte_slab.rs#L246-L272)
+   targets fieldless lifecycle events; the elastic experiment used existing
+   leases. The whole proposed combination hasn't run together.
+3. **Shared-memory sidecar — choose by failure model.** Move this first if the
+   decisive demonstration is killing the app and reading its last unflushed
+   events. Otherwise keep it as a second deployment. A fixed mapping needs
+   a growth protocol to offer uncapped backlog. [Host `SIGKILL` recovery](../../experiments/rseq-shm-sidecar/tests/sigkill_sidecar.rs#L130-L186)
+   ends at a surviving reader's Arrow batches; durable replay needs
+   [another acknowledgement](../sinks/lance-review0.gpt63a.md#what-were-buying).
+
+## Resume the experiment session
+
+The saved Antigravity conversation is **Rseq And Allocator Experiments**.
+From `~/src/tracing-lance`, run `agy --conversation 93066a9d-27db-40c8-ba01-7b5702285c03`.
+Here is the next turn I'd give it:
+
+> Read `design/architecture/crossroads0.gpt63a.md` and the two-CPU
+> counterexample in `design/architecture/quiet-lane0.gpt63a.md`. Since our
+> last turn I've clarified that ordinary `tracing` must support complete
+> flight recording. Native emitters are welcome too. Both backpressure and
+> uncapped growth to OOM must be available.
+>
+> Give me a short architecture recommendation in chat. Challenge the idea
+> that Option 2's generality and Option 1's columnar layout are compatible.
+> Walk one request through two candidate designs: readable row prefixes, and
+> column tiles with a way for the reader to seal a partial tile. A writer
+> goes quiet after one event, the request fails on another CPU, and an Arrow
+> consumer holds an old batch. Who can see the event, who still owns the
+> memory, and when can we honestly say the recording is complete?
+>
+> Pick one design, give the strongest reason it might lose, and propose the
+> smallest experiment that would change your mind. Say what Option 3 would
+> force us to decide now. Keep this turn to the design discussion.
 
 ## What the numbers change
 
