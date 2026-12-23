@@ -125,13 +125,29 @@ fn exercise_3_stalled_required_consumer_and_value_fidelity() {
     assert!(r.capped_col.completeness.complete);
 
     // 3b: >1,024-block growth stress with spill strings.
-    // Row hits hard MAX_POOL_BLOCKS=1,024 ceiling (panics above 1,024; caps at 16,384/20,000 rows).
-    assert!(r.uncapped_row.rejected_above_1024_blocks);
-    assert_eq!(r.uncapped_row.peak_units_allocated, 1_024);
-    assert_eq!(r.uncapped_row.admitted_before_resume, 16_384);
-    assert_eq!(r.uncapped_row.drops, 3_616);
+    // Bounded control: `max_blocks = 1,024` still enforces its configured cap cleanly
+    // (16,384/20,000 rows, 3,616 drops, 1 segment, all blocks recycled after drain),
+    // while >1,024 blocks no longer panics.
+    assert!(!r.capped_1024_row.rejected_above_1024_blocks);
+    assert_eq!(r.capped_1024_row.peak_units_allocated, 1_024);
+    assert_eq!(r.capped_1024_row.directory_segments, 1);
+    assert_eq!(r.capped_1024_row.admitted_before_resume, 16_384);
+    assert_eq!(r.capped_1024_row.drops, 3_616);
+    assert!(r.capped_1024_row.recycled_all_after_drain);
+    assert!(!r.capped_1024_row.completeness.complete);
+
+    // Parallel Row uncapped mode (`Config::with_uncapped_blocks`): absorbs all 20,000 rows +
+    // exact spill bytes across >1,024 blocks (1,250 blocks / 2 directory segments) with 0 drops,
+    // recycles all blocks after drain, and reuses both segments cleanly on wave 2 without growth.
+    assert!(!r.uncapped_row.rejected_above_1024_blocks);
+    assert!(r.uncapped_row.peak_units_allocated > 1_024);
+    assert_eq!(r.uncapped_row.peak_units_allocated, 1_250);
+    assert_eq!(r.uncapped_row.directory_segments, 2);
+    assert_eq!(r.uncapped_row.admitted_before_resume, 20_000);
+    assert_eq!(r.uncapped_row.drops, 0);
     assert!(r.uncapped_row.recycled_all_after_drain);
-    assert!(!r.uncapped_row.completeness.complete);
+    assert_eq!(r.uncapped_row.second_wave_reused_cleanly, Some(true));
+    assert!(r.uncapped_row.completeness.complete);
 
     // Column absorbs all 20,000 events with spill strings without reader credit (in ~20 tiles)
     // and recycles every tile after drain.
@@ -153,7 +169,10 @@ fn exercise_3_stalled_required_consumer_and_value_fidelity() {
         Some(&TypedValue::I64(-99))
     );
 
-    // Row with `status: u64` schema hits `ArrowProcessor` mismatch bit-cast + `extra` stringification.
+    // Row with `status: u64` schema routes mismatched `status = -3_i64` and unknown
+    // `custom_neg = -99_i64` into untyped `Utf8` `extra` — now properly decoded as
+    // `Str("-3")` and `Str("-99")` (fixing the old raw-bits `18446744073709551613` bug,
+    // while still failing strict typed `I64` comparison vs the `i64`-typed schema).
     assert!(!r.fidelity_row_matching_soa_schema.completeness.complete);
     assert_eq!(
         r.fidelity_row_matching_soa_schema.completeness.field_mismatches,
@@ -163,7 +182,13 @@ fn exercise_3_stalled_required_consumer_and_value_fidelity() {
         r.fidelity_row_matching_soa_schema
             .observed_fields
             .get("status"),
-        Some(&TypedValue::Str((-3_i64 as u64).to_string()))
+        Some(&TypedValue::Str("-3".to_owned()))
+    );
+    assert_eq!(
+        r.fidelity_row_matching_soa_schema
+            .observed_fields
+            .get("custom_neg"),
+        Some(&TypedValue::Str("-99".to_owned()))
     );
 
     // Row with `i64`-typed schema recovers all 5 fields losslessly (proving `trace-capture`
@@ -221,15 +246,32 @@ fn exercise_4_quiet_lane_migration_lone_error_and_forced_gap() {
     }
 
     // 4b: Lone ERROR visibility without explicit flush.
-    // Row transport wakes immediately and delivers the row to Processor::on_batch without flush,
-    // while ArrowProcessor[64] holds pending_rows=1 until on_flush (no on_idle flush).
+    // Row default (`max_batch_age = None`): transport wakes immediately and delivers the row
+    // to Processor::on_batch without flush, while ArrowProcessor[64] waits for on_flush.
     assert!(r.lone_error_row.transport_visible_without_flush);
     assert!(!r.lone_error_row.arrow_batch_visible_without_flush);
+    assert_eq!(r.lone_error_row.rows_before_flush, 0);
     assert!(r.lone_error_row.visible_after_explicit_flush);
+
+    // Row opt-in (`max_batch_age = 10ms` driven via DriverHandle / on_idle):
+    // materializes the lone ERROR into a 1-row Arrow RecordBatch automatically with zero flush().
+    assert!(r.lone_error_row_max_age.transport_visible_without_flush);
+    assert!(r.lone_error_row_max_age.arrow_batch_visible_without_flush);
+    assert_eq!(r.lone_error_row_max_age.rows_before_flush, 1);
+    assert!(r.lone_error_row_max_age.visible_after_explicit_flush);
+    let max_age_us = r
+        .lone_error_row_max_age
+        .arrow_batch_latency_us
+        .expect("ArrowProcessor + max_batch_age=10ms must emit batch without flush");
+    assert!(
+        (10_000..=50_000).contains(&max_age_us),
+        "expected lone ERROR Arrow batch latency in [10ms, 50ms], got {max_age_us} us"
+    );
 
     // Column leaves the lone ERROR invisible in the unrotated partial tile until flush_all().
     assert!(!r.lone_error_col.transport_visible_without_flush);
     assert!(!r.lone_error_col.arrow_batch_visible_without_flush);
+    assert_eq!(r.lone_error_col.rows_before_flush, 0);
     assert!(r.lone_error_col.visible_after_explicit_flush);
 
     // 4c: Forced gap MUST make CompletenessReport::complete == false on BOTH assemblies.

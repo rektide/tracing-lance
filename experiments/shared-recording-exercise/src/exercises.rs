@@ -769,10 +769,14 @@ pub struct UncappedGrowthResult {
     pub configured_limit: String,
     pub rejected_above_1024_blocks: bool,
     pub peak_units_allocated: usize,
+    pub directory_segments: usize,
     pub peak_bytes_estimate: usize,
     pub admitted_before_resume: usize,
     pub drops: u64,
     pub recycled_all_after_drain: bool,
+    /// When a second identical wave is run after drain, proves all blocks across
+    /// directory segments are reused with zero additional allocations and 100% completeness.
+    pub second_wave_reused_cleanly: Option<bool>,
     pub completeness: CompletenessReport,
 }
 
@@ -787,6 +791,7 @@ pub struct ValueFidelityResult {
 pub struct Exercise3Report {
     pub capped_row: CappedBackpressureResult,
     pub capped_col: CappedBackpressureResult,
+    pub capped_1024_row: UncappedGrowthResult,
     pub uncapped_row: UncappedGrowthResult,
     pub uncapped_col: UncappedGrowthResult,
     pub fidelity_col: ValueFidelityResult,
@@ -904,26 +909,28 @@ fn run_exercise_3a_col() -> CappedBackpressureResult {
     }
 }
 
-fn run_exercise_3b_row() -> UncappedGrowthResult {
+fn run_exercise_3b_row_capped() -> UncappedGrowthResult {
     const TOTAL: usize = 20_000;
     const DEPTH: usize = 16;
     const SPILL_PER_BLOCK: usize = 1024;
+    const CAPPED_MAX_BLOCKS: usize = 1_024;
     let route_val = "/api/v1/checkout/items";
 
-    // Prove `trace_lease::pool` panics when requesting > MAX_POOL_BLOCKS (1,024).
-    let panics_above_1024 = std::panic::catch_unwind(|| {
+    // Probe whether `trace_lease::pool` still rejects >1,024 blocks (now false with
+    // segmented directories supporting up to `MAX_POOL_BLOCKS = 2^24 - 1`).
+    let rejected_above_1024 = std::panic::catch_unwind(|| {
         let _ = pool::<EventSlot<TracingSite>>(Config::growable(
             4,
-            MAX_POOL_BLOCKS + 1,
+            CAPPED_MAX_BLOCKS + 1,
             DEPTH,
             SPILL_PER_BLOCK,
         ));
     })
     .is_err();
 
-    // Run at the maximum legal directory ceiling (1,024 blocks * 16 = 16,384 slots)
-    // with the reader stopped until all 20,000 events with spill strings finish.
-    let (p, mut r) = pool(Config::growable(4, MAX_POOL_BLOCKS, DEPTH, SPILL_PER_BLOCK));
+    // Keep the bounded `max_blocks = 1,024` control (`1,024 * 16 = 16,384` slots)
+    // to prove capped defaults still enforce their configured ceiling cleanly.
+    let (p, mut r) = pool(Config::growable(4, CAPPED_MAX_BLOCKS, DEPTH, SPILL_PER_BLOCK));
     let layer = TracingLayer::single(p.clone(), NoClock, RowPolicy::Observability, false);
     let drops = layer.drop_stats();
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
@@ -937,6 +944,7 @@ fn run_exercise_3b_row() -> UncappedGrowthResult {
     reset_thread_cursor();
 
     let peak_blocks = p.allocated_blocks();
+    let directory_segments = p.directory_segments();
     let drop_count = drops.total_dropped();
     let peak_bytes = peak_blocks
         * (DEPTH * std::mem::size_of::<EventSlot<TracingSite>>() + SPILL_PER_BLOCK);
@@ -956,16 +964,114 @@ fn run_exercise_3b_row() -> UncappedGrowthResult {
     let completeness = verify_completeness(&expected, &obs, drop_count);
 
     UncappedGrowthResult {
-        assembly: "Row (depth=16, max=1024)",
+        assembly: "Row (capped max=1024, depth=16)",
         total_emitted: TOTAL,
-        configured_limit: format!("MAX_POOL_BLOCKS={MAX_POOL_BLOCKS} (hard assert)"),
-        rejected_above_1024_blocks: panics_above_1024,
+        configured_limit: format!("Capped({CAPPED_MAX_BLOCKS}) (bounded control)"),
+        rejected_above_1024_blocks: rejected_above_1024,
         peak_units_allocated: peak_blocks,
+        directory_segments,
         peak_bytes_estimate: peak_bytes,
         admitted_before_resume: obs.len(),
         drops: drop_count,
         recycled_all_after_drain: recycled_all,
+        second_wave_reused_cleanly: None,
         completeness,
+    }
+}
+
+fn run_exercise_3b_row_uncapped() -> UncappedGrowthResult {
+    const TOTAL: usize = 20_000;
+    const DEPTH: usize = 16;
+    const SPILL_PER_BLOCK: usize = 1024;
+    let route_val = "/api/v1/checkout/items";
+
+    let cfg = Config::growable(4, 4, DEPTH, SPILL_PER_BLOCK).with_uncapped_blocks();
+    let (p, mut r) = pool(cfg);
+    let layer = TracingLayer::single(p.clone(), NoClock, RowPolicy::Observability, false);
+    let drops = layer.drop_stats();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
+
+    // Wave 1: reader completely stopped; emit 20,000 rows + spill strings across >1,024 blocks.
+    reset_thread_cursor();
+    tracing::dispatcher::with_default(&dispatch, || {
+        for i in 0..TOTAL {
+            tracing::info!(parent: None, seq = i as u64, route = route_val);
+        }
+    });
+    reset_thread_cursor();
+
+    let peak_blocks = p.allocated_blocks();
+    let peak_segments = p.directory_segments();
+    let drop_count = drops.total_dropped();
+    let peak_bytes = peak_blocks
+        * (DEPTH * std::mem::size_of::<EventSlot<TracingSite>>() + SPILL_PER_BLOCK);
+
+    // Resume reader and drain Wave 1 without closing the pool so we can verify segment reuse.
+    let known = row_known_keys_standard();
+    let batches_w1: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
+    let b_out1 = batches_w1.clone();
+    let mut arrow_w1 = ArrowProcessor::new(&known, 512, move |b| {
+        b_out1.lock().unwrap().push(b);
+    });
+    loop {
+        let got = r.sweep_active(64, true, &mut arrow_w1);
+        if got == 0 && p.free_blocks() == p.allocated_blocks() {
+            break;
+        }
+        if got == 0 {
+            thread::yield_now();
+        }
+    }
+    arrow_w1.flush();
+
+    let w1_recycled = p.free_blocks() == p.allocated_blocks();
+    let expected = make_seq_expected(TOTAL, &[("route", TypedValue::Str(route_val.to_owned()))]);
+    let obs_w1 = normalize_row_batches(&batches_w1.lock().unwrap(), arrow_w1.extra_keys());
+    let completeness_w1 = verify_completeness(&expected, &obs_w1, drop_count);
+
+    // Wave 2: reader stopped again on the same pool; emit another 20,000 rows + spill strings
+    // and prove all blocks across both directory segments are reused with zero extra growth.
+    reset_thread_cursor();
+    tracing::dispatcher::with_default(&dispatch, || {
+        for i in 0..TOTAL {
+            tracing::info!(parent: None, seq = i as u64, route = route_val);
+        }
+    });
+    reset_thread_cursor();
+
+    let wave2_blocks = p.allocated_blocks();
+    let wave2_segments = p.directory_segments();
+    let wave2_drops = drops.total_dropped();
+
+    let batches_w2: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
+    let b_out2 = batches_w2.clone();
+    let mut arrow_w2 = ArrowProcessor::new(&known, 512, move |b| {
+        b_out2.lock().unwrap().push(b);
+    });
+    drain_row_reader_to_end(&mut r, &mut arrow_w2, 64);
+
+    let recycled_all = w1_recycled && p.free_blocks() == p.allocated_blocks();
+    let obs_w2 = normalize_row_batches(&batches_w2.lock().unwrap(), arrow_w2.extra_keys());
+    let completeness_w2 = verify_completeness(&expected, &obs_w2, wave2_drops);
+    let second_wave_reused_cleanly = wave2_blocks == peak_blocks
+        && wave2_segments == peak_segments
+        && wave2_drops == 0
+        && completeness_w2.complete
+        && recycled_all;
+
+    UncappedGrowthResult {
+        assembly: "Row (uncapped mode, depth=16)",
+        total_emitted: TOTAL,
+        configured_limit: format!("Uncapped (segmented up to MAX_POOL_BLOCKS={MAX_POOL_BLOCKS})"),
+        rejected_above_1024_blocks: false,
+        peak_units_allocated: peak_blocks,
+        directory_segments: peak_segments,
+        peak_bytes_estimate: peak_bytes,
+        admitted_before_resume: obs_w1.len(),
+        drops: drop_count,
+        recycled_all_after_drain: recycled_all,
+        second_wave_reused_cleanly: Some(second_wave_reused_cleanly),
+        completeness: completeness_w1,
     }
 }
 
@@ -1015,10 +1121,12 @@ fn run_exercise_3b_col() -> UncappedGrowthResult {
         configured_limit: "finite max_tiles (pre-sized Vec)".to_owned(),
         rejected_above_1024_blocks: false,
         peak_units_allocated: peak_tiles,
+        directory_segments: 0,
         peak_bytes_estimate: peak_bytes,
         admitted_before_resume: obs.len(),
         drops: drop_count,
         recycled_all_after_drain: recycled_all,
+        second_wave_reused_cleanly: None,
         completeness,
     }
 }
@@ -1106,7 +1214,8 @@ fn run_exercise_3c_row(label: &'static str, known: &[KnownKey]) -> ValueFidelity
 pub fn run_exercise_3() -> Exercise3Report {
     let capped_row = run_exercise_3a_row();
     let capped_col = run_exercise_3a_col();
-    let uncapped_row = run_exercise_3b_row();
+    let capped_1024_row = run_exercise_3b_row_capped();
+    let uncapped_row = run_exercise_3b_row_uncapped();
     let uncapped_col = run_exercise_3b_col();
 
     let fidelity_col = run_exercise_3c_col();
@@ -1133,6 +1242,7 @@ pub fn run_exercise_3() -> Exercise3Report {
     Exercise3Report {
         capped_row,
         capped_col,
+        capped_1024_row,
         uncapped_row,
         uncapped_col,
         fidelity_col,
@@ -1168,6 +1278,7 @@ pub struct LoneErrorVisibilityResult {
     pub transport_latency_us: Option<u64>,
     pub arrow_batch_visible_without_flush: bool,
     pub arrow_batch_latency_us: Option<u64>,
+    pub rows_before_flush: usize,
     pub visible_after_explicit_flush: bool,
 }
 
@@ -1189,6 +1300,7 @@ pub struct Exercise4Report {
     pub col_triggered_no_flush: QuietLaneMigrationResult,
     pub col_triggered_flush_on_move: QuietLaneMigrationResult,
     pub lone_error_row: LoneErrorVisibilityResult,
+    pub lone_error_row_max_age: LoneErrorVisibilityResult,
     pub lone_error_col: LoneErrorVisibilityResult,
     pub forced_gap_row: ForcedGapResult,
     pub forced_gap_col: ForcedGapResult,
@@ -1549,12 +1661,18 @@ impl Processor<EventSlot<TracingSite>> for LoneErrorRowProbe {
     fn on_flush(&mut self) {
         self.arrow.flush();
     }
+
+    fn on_idle(&mut self) {
+        Processor::<EventSlot<TracingSite>>::on_idle(&mut self.arrow);
+    }
 }
 
-fn run_exercise_4b_lone_error() -> (LoneErrorVisibilityResult, LoneErrorVisibilityResult) {
+fn run_lone_error_row_case(
+    assembly: &'static str,
+    max_batch_age: Option<Duration>,
+) -> LoneErrorVisibilityResult {
     const PROBE_MS: u64 = 50;
 
-    // --- Row Assembly ---
     let (p, r) = pool(Config::fixed(4, 64, 512));
     let layer = TracingLayer::single(p, NoClock, RowPolicy::Authoritative, false);
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
@@ -1580,7 +1698,8 @@ fn run_exercise_4b_lone_error() -> (LoneErrorVisibilityResult, LoneErrorVisibili
                 *seen = Some(t0.elapsed().as_micros() as u64);
             }
         }) as Box<dyn FnMut(RecordBatch) + Send>,
-    );
+    )
+    .with_optional_max_batch_age(max_batch_age);
 
     let probe = LoneErrorRowProbe {
         t_emit: t_emit.clone(),
@@ -1617,21 +1736,43 @@ fn run_exercise_4b_lone_error() -> (LoneErrorVisibilityResult, LoneErrorVisibili
 
     let row_transport_us = *transport_seen_us.lock().unwrap();
     let row_arrow_us = *arrow_seen_us.lock().unwrap();
+    let rows_before_flush = batches_count.load(Ordering::Acquire);
 
-    // Now call explicit flush() and confirm the Arrow batch materializes.
+    // Now call explicit flush() and confirm total materialized rows is exactly 1.
     let _ = drv.flush();
     let row_after_flush = batches_count.load(Ordering::Acquire) == 1;
     let _ = drv.shutdown();
 
-    let lone_error_row = LoneErrorVisibilityResult {
-        assembly: "Row (DriverHandle + ArrowProcessor[64])",
+    LoneErrorVisibilityResult {
+        assembly,
         probe_window_ms: PROBE_MS,
         transport_visible_without_flush: row_transport_us.is_some(),
         transport_latency_us: row_transport_us,
         arrow_batch_visible_without_flush: row_arrow_us.is_some(),
         arrow_batch_latency_us: row_arrow_us,
+        rows_before_flush,
         visible_after_explicit_flush: row_after_flush,
-    };
+    }
+}
+
+fn run_exercise_4b_lone_error() -> (
+    LoneErrorVisibilityResult,
+    LoneErrorVisibilityResult,
+    LoneErrorVisibilityResult,
+) {
+    const PROBE_MS: u64 = 50;
+
+    // --- Row Assembly (default max_batch_age = None) ---
+    let lone_error_row = run_lone_error_row_case(
+        "Row (DriverHandle + ArrowProcessor[64], max_batch_age=None)",
+        None,
+    );
+
+    // --- Row Assembly (opt-in max_batch_age = 10ms via on_idle) ---
+    let lone_error_row_max_age = run_lone_error_row_case(
+        "Row (ArrowProcessor[64] + max_batch_age=10ms)",
+        Some(Duration::from_millis(10)),
+    );
 
     // --- Column Assembly ---
     let soa_pool = SoaTilePool::new(2, 8, 8, ColPolicy::Observability);
@@ -1676,6 +1817,7 @@ fn run_exercise_4b_lone_error() -> (LoneErrorVisibilityResult, LoneErrorVisibili
     }
 
     let col_before_flush = *col_seen_us.lock().unwrap();
+    let col_rows_before_flush = col_rows.load(Ordering::Acquire);
 
     // Now explicitly flush_all() and wait briefly for consumer visibility.
     soa_pool.flush_all();
@@ -1694,10 +1836,11 @@ fn run_exercise_4b_lone_error() -> (LoneErrorVisibilityResult, LoneErrorVisibili
         transport_latency_us: col_before_flush,
         arrow_batch_visible_without_flush: col_before_flush.is_some(),
         arrow_batch_latency_us: col_before_flush,
+        rows_before_flush: col_rows_before_flush,
         visible_after_explicit_flush: col_after_flush,
     };
 
-    (lone_error_row, lone_error_col)
+    (lone_error_row, lone_error_row_max_age, lone_error_col)
 }
 
 fn run_forced_gap_on_observations(
@@ -1831,7 +1974,7 @@ pub fn run_exercise_4() -> Exercise4Report {
     let (row_complete, row_triggered) = run_exercise_4a_row(cpu_a, cpu_b);
     let (col_complete, col_triggered_no_flush, col_triggered_flush_on_move) =
         run_exercise_4a_col(cpu_a, cpu_b);
-    let (lone_error_row, lone_error_col) = run_exercise_4b_lone_error();
+    let (lone_error_row, lone_error_row_max_age, lone_error_col) = run_exercise_4b_lone_error();
     let (forced_gap_row, forced_gap_col) = run_exercise_4c_forced_gap();
 
     Exercise4Report {
@@ -1843,6 +1986,7 @@ pub fn run_exercise_4() -> Exercise4Report {
         col_triggered_no_flush,
         col_triggered_flush_on_move,
         lone_error_row,
+        lone_error_row_max_age,
         lone_error_col,
         forced_gap_row,
         forced_gap_col,

@@ -99,11 +99,16 @@ fn main() {
         sc.ex3.capped_col.drops,
     );
     println!(
-        "| **Ex3b** >1,024-block backlog stress (20,000 rows + spill, reader stopped) | {} ({}/20000, {} drops at `MAX_POOL_BLOCKS=1024`; >1024 panics={}) | {} ({}/20000, {} drops, {} tiles / {} KiB; requires finite `max_tiles`) |",
+        "| **Ex3b** >1,024-block backlog stress (20,000 rows + spill, reader stopped) | Capped `max=1024`: {} ({}/20000, {} drops); Uncapped: {} ({}/20000, {} drops, {} blocks / {} segs, wave2 reuse={:?}) | {} ({}/20000, {} drops, {} tiles / {} KiB; requires finite `max_tiles`) |",
+        pass_fail(sc.ex3.capped_1024_row.completeness.complete),
+        sc.ex3.capped_1024_row.admitted_before_resume,
+        sc.ex3.capped_1024_row.drops,
         pass_fail(sc.ex3.uncapped_row.completeness.complete),
         sc.ex3.uncapped_row.admitted_before_resume,
         sc.ex3.uncapped_row.drops,
-        sc.ex3.uncapped_row.rejected_above_1024_blocks,
+        sc.ex3.uncapped_row.peak_units_allocated,
+        sc.ex3.uncapped_row.directory_segments,
+        sc.ex3.uncapped_row.second_wave_reused_cleanly,
         pass_fail(sc.ex3.uncapped_col.completeness.complete),
         sc.ex3.uncapped_col.admitted_before_resume,
         sc.ex3.uncapped_col.drops,
@@ -111,11 +116,12 @@ fn main() {
         sc.ex3.uncapped_col.peak_bytes_estimate / 1024,
     );
     println!(
-        "| **Ex3c** Strict typed value fidelity (`status = -3_i64`, `custom_neg = -99_i64`) | {} w/ `i64` schema ({} mismatches); {} w/ `status:u64` schema ({} mismatches) | {} ({} mismatch: `status=-3_i64` coerced to `U64(0)`) |",
+        "| **Ex3c** Strict typed value fidelity (`status = -3_i64`, `custom_neg = -99_i64`) | {} w/ `i64` schema ({} mismatches); {} w/ `status:u64` schema ({} mismatches; decoded `status={:?}` in `extra`) | {} ({} mismatch: `status=-3_i64` coerced to `U64(0)`) |",
         pass_fail(sc.ex3.fidelity_row_lossless_schema.completeness.complete),
         sc.ex3.fidelity_row_lossless_schema.completeness.field_mismatches,
         pass_fail(sc.ex3.fidelity_row_matching_soa_schema.completeness.complete),
         sc.ex3.fidelity_row_matching_soa_schema.completeness.field_mismatches,
+        sc.ex3.fidelity_row_matching_soa_schema.observed_fields.get("status"),
         pass_fail(sc.ex3.fidelity_col.completeness.complete),
         sc.ex3.fidelity_col.completeness.field_mismatches,
     );
@@ -163,10 +169,13 @@ fn main() {
         ),
     );
     println!(
-        "| **Ex4b** Lone `ERROR` visibility without explicit flush (50 ms window) | Transport: {} ({:?} us); Arrow[64] batch: {} (waits for `on_flush`) | Transport & Arrow: {} (invisible until `flush_all()`) |",
+        "| **Ex4b** Lone `ERROR` visibility without explicit flush (50 ms window) | Default (`max_batch_age=None`): Transport {} ({:?} us), Arrow[64] {}; Opt-in (`max_batch_age=10ms`): Arrow[64] {} ({:?} us, {} row) | Transport & Arrow: {} (invisible until `flush_all()`) |",
         pass_fail(sc.ex4.lone_error_row.transport_visible_without_flush),
         sc.ex4.lone_error_row.transport_latency_us,
         pass_fail(sc.ex4.lone_error_row.arrow_batch_visible_without_flush),
+        pass_fail(sc.ex4.lone_error_row_max_age.arrow_batch_visible_without_flush),
+        sc.ex4.lone_error_row_max_age.arrow_batch_latency_us,
+        sc.ex4.lone_error_row_max_age.rows_before_flush,
         pass_fail(sc.ex4.lone_error_col.transport_visible_without_flush),
     );
     println!(
@@ -261,14 +270,28 @@ fn main() {
         pass_fail(sc.ex3.capped_col.completeness.complete),
     );
     println!(
-        "| 3b Uncapped stress (+spill) | {} | {} blocks | {} KiB | {}/{} | {} | {} | {} |",
+        "| 3b Bounded control (+spill) | {} | {} blocks ({} seg) | {} KiB | {}/{} | {} | {} | {} |",
+        sc.ex3.capped_1024_row.assembly,
+        sc.ex3.capped_1024_row.peak_units_allocated,
+        sc.ex3.capped_1024_row.directory_segments,
+        sc.ex3.capped_1024_row.peak_bytes_estimate / 1024,
+        sc.ex3.capped_1024_row.admitted_before_resume,
+        sc.ex3.capped_1024_row.total_emitted,
+        sc.ex3.capped_1024_row.drops,
+        sc.ex3.capped_1024_row.recycled_all_after_drain,
+        pass_fail(sc.ex3.capped_1024_row.completeness.complete),
+    );
+    println!(
+        "| 3b Uncapped stress (+spill) | {} | {} blocks ({} segs) | {} KiB | {}/{} | {} | {} (wave2 reuse={:?}) | {} |",
         sc.ex3.uncapped_row.assembly,
         sc.ex3.uncapped_row.peak_units_allocated,
+        sc.ex3.uncapped_row.directory_segments,
         sc.ex3.uncapped_row.peak_bytes_estimate / 1024,
         sc.ex3.uncapped_row.admitted_before_resume,
         sc.ex3.uncapped_row.total_emitted,
         sc.ex3.uncapped_row.drops,
         sc.ex3.uncapped_row.recycled_all_after_drain,
+        sc.ex3.uncapped_row.second_wave_reused_cleanly,
         pass_fail(sc.ex3.uncapped_row.completeness.complete),
     );
     println!(
@@ -326,6 +349,28 @@ fn main() {
             m.has_close,
             m.error_parent_found,
             m.broken_parent_links,
+        );
+    }
+
+    println!();
+    println!("### 4b — Lone `ERROR` Visibility Without Explicit Flush (50 ms Window)");
+    println!();
+    println!("| Assembly | Transport Visible (us) | Arrow Batch Visible (us) | Rows Before Flush | After Explicit Flush |");
+    println!("|---|---|---|---:|---|");
+    for l in [
+        &sc.ex4.lone_error_row,
+        &sc.ex4.lone_error_row_max_age,
+        &sc.ex4.lone_error_col,
+    ] {
+        println!(
+            "| {} | {} ({:?}) | {} ({:?}) | {} | {} |",
+            l.assembly,
+            pass_fail(l.transport_visible_without_flush),
+            l.transport_latency_us,
+            pass_fail(l.arrow_batch_visible_without_flush),
+            l.arrow_batch_latency_us,
+            l.rows_before_flush,
+            pass_fail(l.visible_after_explicit_flush),
         );
     }
 }
