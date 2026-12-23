@@ -19,7 +19,9 @@ use trace_event::{
 use trace_lease::{Cursor, Pool, Refusal, ShardedPool};
 use tracing::{
     Event, Level, Metadata, Subscriber,
-    field::{Field, Visit},
+    callsite::{DefaultCallsite, Identifier},
+    field::{Field, FieldSet, Visit},
+    metadata::Kind as MetaKind,
     span::{Attributes, Id, Record},
 };
 use tracing_subscriber::{
@@ -36,6 +38,26 @@ use tracing_subscriber::{
 pub struct TracingSite(pub &'static Metadata<'static>);
 
 const _: () = assert!(size_of::<EventSlot<TracingSite>>() == 64);
+
+// Static metadata for `Layer::on_follows_from(span, follows)` links emitted as
+// `Kind::Record` with `related = span_key` and inline `v0 = follows_key`.
+static FOLLOWS_FROM_CALLSITE: DefaultCallsite = DefaultCallsite::new(&FOLLOWS_FROM_META);
+static FOLLOWS_FROM_META: Metadata<'static> = Metadata::new(
+    "follows_from",
+    "trace_capture",
+    Level::INFO,
+    Some(file!()),
+    Some(line!()),
+    Some(module_path!()),
+    FieldSet::new(&["follows_from"], Identifier(&FOLLOWS_FROM_CALLSITE)),
+    MetaKind::SPAN,
+);
+
+/// Static metadata emitted by [`Layer::on_follows_from`].
+#[inline]
+pub fn follows_from_metadata() -> &'static Metadata<'static> {
+    &FOLLOWS_FROM_META
+}
 
 impl SiteDescriptor for TracingSite {
     #[inline]
@@ -213,6 +235,31 @@ impl<C: Clock> TracingLayer<C> {
     }
 
     #[inline]
+    fn push_slot(&self, slot: EventSlot<TracingSite>, spill: &[u8]) {
+        let pool = self.target.select();
+        TLS_CURSOR.with_borrow_mut(|cursor| {
+            let res = match self.policy {
+                DeliveryPolicy::Observability => pool.try_emit(cursor, slot, spill),
+                DeliveryPolicy::Authoritative => pool.emit_blocking(cursor, slot, spill),
+            };
+            if let Err(reason) = res {
+                if reason == Refusal::WrongRun {
+                    *cursor = Cursor::default();
+                    let retry = match self.policy {
+                        DeliveryPolicy::Observability => pool.try_emit(cursor, slot, spill),
+                        DeliveryPolicy::Authoritative => pool.emit_blocking(cursor, slot, spill),
+                    };
+                    if let Err(r2) = retry {
+                        self.drops.record(r2);
+                    }
+                } else {
+                    self.drops.record(reason);
+                }
+            }
+        });
+    }
+
+    #[inline]
     fn emit(
         &self,
         site: &'static Metadata<'static>,
@@ -250,35 +297,7 @@ impl<C: Clock> TracingLayer<C> {
             if kind == Kind::Record && slot.count == 0 && slot.spill_fields == 0 {
                 return;
             }
-            let pool = self.target.select();
-            TLS_CURSOR.with_borrow_mut(|cursor| {
-                let res = match self.policy {
-                    DeliveryPolicy::Observability => {
-                        pool.try_emit(cursor, slot, spill_buf.as_slice())
-                    }
-                    DeliveryPolicy::Authoritative => {
-                        pool.emit_blocking(cursor, slot, spill_buf.as_slice())
-                    }
-                };
-                if let Err(reason) = res {
-                    if reason == Refusal::WrongRun {
-                        *cursor = Cursor::default();
-                        let retry = match self.policy {
-                            DeliveryPolicy::Observability => {
-                                pool.try_emit(cursor, slot, spill_buf.as_slice())
-                            }
-                            DeliveryPolicy::Authoritative => {
-                                pool.emit_blocking(cursor, slot, spill_buf.as_slice())
-                            }
-                        };
-                        if let Err(r2) = retry {
-                            self.drops.record(r2);
-                        }
-                    } else {
-                        self.drops.record(reason);
-                    }
-                }
-            });
+            self.push_slot(slot, spill_buf.as_slice());
         });
     }
 
@@ -338,6 +357,35 @@ where
     #[inline]
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
         self.transition(id, ctx, Kind::Record, |v| values.record(v));
+    }
+
+    #[inline]
+    fn on_follows_from(&self, span: &Id, follows: &Id, ctx: Context<'_, S>) {
+        let Some(_guard) = Guard::enter() else { return };
+        let Some(span_key) = ctx.span(span).and_then(|s| tracked(&s)).map(|t| t.key) else {
+            return;
+        };
+        let Some(follows_key) = ctx.span(follows).and_then(|s| tracked(&s)).map(|t| t.key) else {
+            return;
+        };
+        let slot = EventSlot {
+            site: TracingSite(&FOLLOWS_FROM_META),
+            timestamp: self.clock.now(),
+            stamp: next_stamp(),
+            related: span_key,
+            v0: follows_key,
+            v1: 0,
+            spill_bytes: 0,
+            spill_fields: 0,
+            kind: Kind::Record,
+            idx0: 0,
+            tag0: ScalarTag::U64,
+            idx1: 0,
+            tag1: ScalarTag::Empty,
+            count: 1,
+            _pad: [0; 7],
+        };
+        self.push_slot(slot, &[]);
     }
 
     #[inline]
@@ -454,5 +502,73 @@ impl Write for VecFmt<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         self.0.extend_from_slice(s.as_bytes());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trace_event::NoClock;
+    use trace_lease::{Config, Processor, pool};
+    use tracing_subscriber::prelude::*;
+
+    struct CollectSlots(Vec<EventSlot<TracingSite>>);
+    impl Processor<EventSlot<TracingSite>> for CollectSlots {
+        fn on_batch(&mut self, items: &[EventSlot<TracingSite>], _spill_bytes: &[u8]) {
+            self.0.extend_from_slice(items);
+        }
+    }
+
+    #[test]
+    fn on_follows_from_emits_inline_u64_record() {
+        let (p, mut reader) = pool(Config::fixed(2, 16, 256));
+        let layer = TracingLayer::single(p, NoClock, DeliveryPolicy::Authoritative, false);
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
+
+        reset_thread_cursor();
+        tracing::dispatcher::with_default(&dispatch, || {
+            let req_a = tracing::info_span!(parent: None, "req_a");
+            let req_b = tracing::info_span!(parent: None, "req_b");
+            req_b.follows_from(&req_a);
+            drop(req_b);
+            drop(req_a);
+        });
+        reset_thread_cursor();
+
+        let mut collector = CollectSlots(Vec::new());
+        while !reader.try_seal() {
+            reader.sweep_active(16, true, &mut collector);
+        }
+        while reader.sweep_active(16, true, &mut collector) > 0 {}
+
+        let req_a_stamp = collector
+            .0
+            .iter()
+            .find(|s| s.kind == Kind::Open && s.site.target_name().1 == "req_a")
+            .expect("req_a Open emitted")
+            .stamp;
+        let req_b_stamp = collector
+            .0
+            .iter()
+            .find(|s| s.kind == Kind::Open && s.site.target_name().1 == "req_b")
+            .expect("req_b Open emitted")
+            .stamp;
+
+        let ff = collector
+            .0
+            .iter()
+            .find(|s| s.site.ptr_key() == TracingSite(follows_from_metadata()).ptr_key())
+            .expect("follows_from Record emitted");
+
+        assert_eq!(ff.kind, Kind::Record);
+        assert_eq!(ff.related, req_b_stamp);
+        assert_eq!(ff.count, 1);
+        assert_eq!(ff.idx0, 0);
+        assert_eq!(ff.tag0, ScalarTag::U64);
+        assert_eq!(ff.v0, req_a_stamp);
+        assert_eq!(ff.spill_bytes, 0);
+        assert_eq!(ff.spill_fields, 0);
+        assert_eq!(ff.site.target_name(), ("trace_capture", "follows_from"));
+        assert_eq!(ff.site.level_u8(), 2);
     }
 }
