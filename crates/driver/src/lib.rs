@@ -1,8 +1,11 @@
+#![forbid(unsafe_code)]
+
 //! Composable OS-thread consumer drivers with pluggable [`WaitStrategy`],
 //! synchronous finite-`cut()` flush receipts, graceful `try_seal()` shutdown,
 //! and multi-shard parallel consumer management ([`ShardedDriver`]).
 
 use std::{
+    fmt,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -111,13 +114,62 @@ impl WaitStrategy for ParkedWake {
     }
 }
 
+/// Error returned when a consumer driver thread cannot complete a flush or
+/// shutdown because it already stopped or panicked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverError {
+    /// The driver thread already stopped or its control channel closed.
+    Stopped,
+    /// The driver thread panicked while processing, flushing, or idling.
+    Panicked,
+}
+
+impl fmt::Display for DriverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stopped => f.write_str("consumer driver thread has stopped"),
+            Self::Panicked => f.write_str("consumer driver thread panicked"),
+        }
+    }
+}
+
+impl std::error::Error for DriverError {}
+
 enum ControlMsg {
-    Flush(Arc<FlushReply>),
+    Flush(PendingFlush),
     Shutdown,
 }
 
+struct PendingFlush {
+    reply: Arc<FlushReply>,
+    panicked: Arc<AtomicBool>,
+}
+
+impl PendingFlush {
+    fn complete(self, drained_in_cut: usize) {
+        self.reply.complete(drained_in_cut);
+    }
+
+    fn fail(self, err: DriverError) {
+        self.reply.fail(err);
+    }
+}
+
+impl Drop for PendingFlush {
+    fn drop(&mut self) {
+        // Covers any message left inside `mpsc::Receiver` if it arrives in the
+        // window between the final `try_recv` drain and `drop(rx)`.
+        let err = if self.panicked.load(Ordering::Acquire) {
+            DriverError::Panicked
+        } else {
+            DriverError::Stopped
+        };
+        self.reply.fail(err);
+    }
+}
+
 struct FlushReply {
-    done: Mutex<Option<usize>>,
+    done: Mutex<Option<Result<usize, DriverError>>>,
     cv: Condvar,
 }
 
@@ -130,17 +182,54 @@ impl FlushReply {
     }
 
     fn complete(&self, drained_in_cut: usize) {
-        let mut g = self.done.lock().unwrap();
-        *g = Some(drained_in_cut);
-        self.cv.notify_one();
+        let mut g = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            *g = Some(Ok(drained_in_cut));
+        }
+        self.cv.notify_all();
     }
 
-    fn wait(&self) -> usize {
-        let mut g = self.done.lock().unwrap();
+    fn fail(&self, err: DriverError) {
+        let mut g = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            *g = Some(Err(err));
+        }
+        self.cv.notify_all();
+    }
+
+    fn try_wait(&self) -> Result<usize, DriverError> {
+        let mut g = self.done.lock().unwrap_or_else(|e| e.into_inner());
         while g.is_none() {
-            g = self.cv.wait(g).unwrap();
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
         g.unwrap()
+    }
+}
+
+struct ExitGuard {
+    rx: mpsc::Receiver<ControlMsg>,
+    active_flush: Option<PendingFlush>,
+    panicked: Arc<AtomicBool>,
+}
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        let err = if thread::panicking() {
+            self.panicked.store(true, Ordering::Release);
+            DriverError::Panicked
+        } else {
+            DriverError::Stopped
+        };
+        if let Some(active) = self.active_flush.take() {
+            active.fail(err);
+        }
+        while let Ok(msg) = self.rx.try_recv() {
+            if let ControlMsg::Flush(pending) = msg {
+                pending.fail(err);
+            }
+        }
+        // `self.rx` drops immediately after this body; any late `Flush` arriving
+        // concurrently is failed by `PendingFlush::drop` using `self.panicked`.
     }
 }
 
@@ -148,17 +237,27 @@ impl FlushReply {
 ///
 /// Created by [`DriverHandle::begin_flush`] so multiple drivers can overlap
 /// their cut and `Processor::on_flush` I/O concurrently before awaiting
-/// completion via [`FlushTicket::wait`].
-#[must_use = "call wait() to await flush completion"]
+/// completion via [`FlushTicket::try_wait`] or [`FlushTicket::wait`].
+#[must_use = "call try_wait() or wait() to await flush completion"]
 pub struct FlushTicket {
     reply: Arc<FlushReply>,
 }
 
 impl FlushTicket {
     /// Block until the driver finishes draining its finite `Cut` and running
+    /// `Processor::on_flush`, returning the number of rows drained in the cut
+    /// or [`DriverError`] if the driver stopped or panicked.
+    pub fn try_wait(self) -> Result<usize, DriverError> {
+        self.reply.try_wait()
+    }
+
+    /// Block until the driver finishes draining its finite `Cut` and running
     /// `Processor::on_flush`, returning the number of rows drained in the cut.
+    ///
+    /// Panics if the driver thread stopped or panicked instead of hanging.
     pub fn wait(self) -> usize {
-        self.reply.wait()
+        self.try_wait()
+            .unwrap_or_else(|err| panic!("driver flush failed: {err}"))
     }
 }
 
@@ -166,7 +265,9 @@ impl FlushTicket {
 pub struct DriverHandle<P> {
     tx: mpsc::Sender<ControlMsg>,
     wake_flag: Arc<AtomicBool>,
+    panicked: Arc<AtomicBool>,
     wake_pool_fn: Box<dyn Fn() + Send>,
+    close_pool_fn: Box<dyn Fn() + Send>,
     join: Option<JoinHandle<P>>,
 }
 
@@ -185,26 +286,41 @@ impl<P: Send + 'static> DriverHandle<P> {
         let (tx, rx) = mpsc::channel::<ControlMsg>();
         let wake_flag = Arc::new(AtomicBool::new(false));
         let wake_flag_bg = wake_flag.clone();
+        let panicked = Arc::new(AtomicBool::new(false));
+        let panicked_bg = panicked.clone();
         let pool_for_wake = reader.pool().clone();
+        let pool_for_close = reader.pool().clone();
         let wake_pool_fn = Box::new(move || {
             pool_for_wake.wake_reader_if_parked();
         });
+        let close_pool_fn = Box::new(move || {
+            pool_for_close.close();
+        });
 
         let join = thread::spawn(move || {
+            let mut exit_guard = ExitGuard {
+                rx,
+                active_flush: None,
+                panicked: panicked_bg,
+            };
             let mut empty_streak = 0u32;
             let mut shutdown = false;
 
             while !shutdown {
                 if wake_flag_bg.swap(false, Ordering::AcqRel) {
-                    while let Ok(msg) = rx.try_recv() {
+                    while let Ok(msg) = exit_guard.rx.try_recv() {
                         match msg {
-                            ControlMsg::Flush(reply) => {
+                            ControlMsg::Flush(pending) => {
+                                exit_guard.active_flush = Some(pending);
                                 let mut cut = reader.cut();
                                 let drained = cut.drain_all(quantum, &mut processor);
-                                reply.complete(drained);
+                                if let Some(pending) = exit_guard.active_flush.take() {
+                                    pending.complete(drained);
+                                }
                             }
                             ControlMsg::Shutdown => {
                                 shutdown = true;
+                                break;
                             }
                         }
                     }
@@ -248,7 +364,9 @@ impl<P: Send + 'static> DriverHandle<P> {
         Self {
             tx,
             wake_flag,
+            panicked,
             wake_pool_fn,
+            close_pool_fn,
             join: Some(join),
         }
     }
@@ -257,24 +375,71 @@ impl<P: Send + 'static> DriverHandle<P> {
     /// returning a [`FlushTicket`] to await completion later.
     pub fn begin_flush(&self) -> FlushTicket {
         let reply = FlushReply::new();
-        let _ = self.tx.send(ControlMsg::Flush(reply.clone()));
+        let pending = PendingFlush {
+            reply: reply.clone(),
+            panicked: self.panicked.clone(),
+        };
+        if self.tx.send(ControlMsg::Flush(pending)).is_err() {
+            let err = if self.panicked.load(Ordering::Acquire) {
+                DriverError::Panicked
+            } else {
+                DriverError::Stopped
+            };
+            reply.fail(err);
+            return FlushTicket { reply };
+        }
         self.wake_flag.store(true, Ordering::Release);
         (self.wake_pool_fn)();
         FlushTicket { reply }
     }
 
     /// Snapshot and drain a finite [`trace_lease::Cut`] flush barrier, then
-    /// flush the processor and return the number of rows drained in the cut.
-    pub fn flush(&self) -> usize {
-        self.begin_flush().wait()
+    /// flush the processor and return the number of rows drained in the cut
+    /// or [`DriverError`] if the driver stopped or panicked.
+    pub fn try_flush(&self) -> Result<usize, DriverError> {
+        self.begin_flush().try_wait()
     }
 
-    /// Seal admission, drain all committed rows, flush the processor, join, and return `P`.
-    pub fn shutdown(mut self) -> P {
+    /// Snapshot and drain a finite [`trace_lease::Cut`] flush barrier, then
+    /// flush the processor and return the number of rows drained in the cut.
+    ///
+    /// Panics if the driver thread stopped or panicked instead of hanging.
+    pub fn flush(&self) -> usize {
+        self.try_flush()
+            .unwrap_or_else(|err| panic!("driver flush failed: {err}"))
+    }
+
+    /// Initiate graceful shutdown without joining: closes the underlying pool's
+    /// admission gates (waking any blocked emitters and parked reader) and
+    /// signals the consumer thread to seal, drain, flush, and exit.
+    pub fn begin_shutdown(&self) {
+        (self.close_pool_fn)();
         let _ = self.tx.send(ControlMsg::Shutdown);
         self.wake_flag.store(true, Ordering::Release);
         (self.wake_pool_fn)();
-        self.join.take().unwrap().join().unwrap()
+    }
+
+    fn join_only(&mut self) -> Result<P, DriverError> {
+        let Some(join) = self.join.take() else {
+            return Err(DriverError::Stopped);
+        };
+        join.join().map_err(|_| DriverError::Panicked)
+    }
+
+    /// Seal admission, drain all committed rows, flush the processor, join, and
+    /// return `P`, or [`DriverError`] if the driver thread panicked or was
+    /// already joined.
+    pub fn try_shutdown(mut self) -> Result<P, DriverError> {
+        self.begin_shutdown();
+        self.join_only()
+    }
+
+    /// Seal admission, drain all committed rows, flush the processor, join, and return `P`.
+    ///
+    /// Panics if the driver thread panicked instead of silently swallowing the failure.
+    pub fn shutdown(self) -> P {
+        self.try_shutdown()
+            .unwrap_or_else(|err| panic!("driver shutdown failed: {err}"))
     }
 }
 
@@ -312,18 +477,68 @@ impl<P: Send + 'static> ShardedDriver<P> {
     }
 
     /// Execute a finite `cut()` flush concurrently across every shard and
-    /// return total rows drained.
-    pub fn flush_all(&self) -> usize {
+    /// return total rows drained, or the first [`DriverError`] if any shard
+    /// stopped or panicked.
+    pub fn try_flush_all(&self) -> Result<usize, DriverError> {
         let tickets: Vec<FlushTicket> = self.drivers.iter().map(DriverHandle::begin_flush).collect();
-        tickets.into_iter().map(FlushTicket::wait).sum()
+        let mut total = 0usize;
+        let mut first_err: Option<DriverError> = None;
+        for ticket in tickets {
+            match ticket.try_wait() {
+                Ok(n) => total += n,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(total),
+        }
+    }
+
+    /// Execute a finite `cut()` flush concurrently across every shard and
+    /// return total rows drained.
+    ///
+    /// Panics if any shard driver stopped or panicked instead of hanging.
+    pub fn flush_all(&self) -> usize {
+        self.try_flush_all()
+            .unwrap_or_else(|err| panic!("sharded driver flush_all failed: {err}"))
+    }
+
+    /// Gracefully close admission and signal shutdown on **every** shard before
+    /// joining any shard thread, returning every shard's processor `P` or the
+    /// first [`DriverError`] if any shard panicked.
+    pub fn try_shutdown_all(mut self) -> Result<Vec<P>, DriverError> {
+        for driver in &self.drivers {
+            driver.begin_shutdown();
+        }
+        let mut processors = Vec::with_capacity(self.drivers.len());
+        let mut first_err: Option<DriverError> = None;
+        for driver in &mut self.drivers {
+            match driver.join_only() {
+                Ok(proc) => processors.push(proc),
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(processors),
+        }
     }
 
     /// Gracefully seal, drain, and join all shards, returning every shard's processor `P`.
+    ///
+    /// Closes every shard's pool before joining the first shard thread.
     pub fn shutdown_all(self) -> Vec<P> {
-        self.drivers
-            .into_iter()
-            .map(DriverHandle::shutdown)
-            .collect()
+        self.try_shutdown_all()
+            .unwrap_or_else(|err| panic!("sharded driver shutdown_all failed: {err}"))
     }
 }
 
@@ -460,5 +675,138 @@ mod tests {
         let procs = drv.shutdown_all();
         let total_rows: usize = procs.iter().map(|p| p.rows).sum();
         assert_eq!(total_rows, 2);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct TriggerRow {
+        panic_now: bool,
+    }
+    impl SpillSized for TriggerRow {}
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct PanickingProcessor {
+        panic_on_flush: bool,
+    }
+
+    impl Processor<TriggerRow> for PanickingProcessor {
+        fn on_batch(&mut self, items: &[TriggerRow], _spill_bytes: &[u8]) {
+            if items.iter().any(|r| r.panic_now) {
+                panic!("intentional processor batch panic");
+            }
+        }
+
+        fn on_flush(&mut self) {
+            if self.panic_on_flush {
+                panic!("intentional processor flush panic");
+            }
+        }
+    }
+
+    #[test]
+    fn panicking_processor_fails_pending_and_subsequent_flushes_without_hanging() {
+        // 1. Panic triggered during on_batch on a trigger row fails pending and
+        //    subsequent try_flush() calls as well as try_shutdown().
+        {
+            let (p, r) = pool::<TriggerRow>(Config::fixed(4, 16, 0));
+            let drv = DriverHandle::spawn(
+                r,
+                PanickingProcessor {
+                    panic_on_flush: false,
+                },
+                ParkedWake::default(),
+                16,
+            );
+
+            let mut cur = Cursor::default();
+            p.emit_blocking(&mut cur, TriggerRow { panic_now: true }, &[])
+                .unwrap();
+
+            let first = drv.try_flush();
+            assert!(
+                matches!(first, Err(DriverError::Panicked | DriverError::Stopped)),
+                "expected pending/concurrent try_flush to fail cleanly, got {first:?}"
+            );
+
+            let second = drv.try_flush();
+            assert!(
+                matches!(second, Err(DriverError::Panicked | DriverError::Stopped)),
+                "expected subsequent try_flush after panic to fail cleanly, got {second:?}"
+            );
+
+            assert_eq!(drv.try_shutdown(), Err(DriverError::Panicked));
+            assert!(p.is_aborted());
+            assert!(!p.is_sealed());
+        }
+
+        // 2. Panic inside Processor::on_flush during an active Flush fails the
+        //    in-flight ticket with DriverError::Panicked directly.
+        {
+            let (p, r) = pool::<TriggerRow>(Config::fixed(4, 16, 0));
+            let drv = DriverHandle::spawn(
+                r,
+                PanickingProcessor {
+                    panic_on_flush: true,
+                },
+                ParkedWake::default(),
+                16,
+            );
+
+            let mut cur = Cursor::default();
+            p.emit_blocking(&mut cur, TriggerRow { panic_now: false }, &[])
+                .unwrap();
+
+            assert_eq!(drv.try_flush(), Err(DriverError::Panicked));
+            assert!(matches!(
+                drv.try_flush(),
+                Err(DriverError::Panicked | DriverError::Stopped)
+            ));
+            assert_eq!(drv.try_shutdown(), Err(DriverError::Panicked));
+        }
+    }
+
+    struct WaitForPeerCloseProcessor {
+        peer_pool: Option<Arc<trace_lease::Pool<Row>>>,
+        observed_peer_closed: Arc<AtomicBool>,
+    }
+
+    impl Processor<Row> for WaitForPeerCloseProcessor {
+        fn on_batch(&mut self, _items: &[Row], _spill_bytes: &[u8]) {}
+
+        fn on_flush(&mut self) {
+            if let Some(peer) = &self.peer_pool {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !peer.is_closed() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                self.observed_peer_closed
+                    .store(peer.is_closed(), Ordering::Release);
+            }
+        }
+    }
+
+    #[test]
+    fn sharded_shutdown_closes_all_pools_before_joining_first_shard() {
+        let (sharded, readers) = ShardedPool::<Row>::new(2, Config::fixed(4, 16, 0));
+        let shard1_pool = sharded.shard(1).clone();
+        let observed_peer_closed = Arc::new(AtomicBool::new(false));
+
+        let drv = ShardedDriver::spawn(
+            readers,
+            |shard_idx| WaitForPeerCloseProcessor {
+                peer_pool: (shard_idx == 0).then(|| shard1_pool.clone()),
+                observed_peer_closed: observed_peer_closed.clone(),
+            },
+            ParkedWake::default(),
+            16,
+        );
+
+        let procs = drv.try_shutdown_all().expect("sharded shutdown succeeds");
+        assert_eq!(procs.len(), 2);
+        assert!(
+            observed_peer_closed.load(Ordering::Acquire),
+            "shard 0 must observe shard 1's pool closed during shutdown before shard 0 is joined"
+        );
+        assert!(sharded.shard(0).is_sealed());
+        assert!(sharded.shard(1).is_sealed());
     }
 }

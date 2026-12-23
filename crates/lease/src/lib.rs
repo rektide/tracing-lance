@@ -11,7 +11,7 @@
 //!   1,024-block bitmap segments on demand, reusing free blocks across existing
 //!   segments before growing.
 //! - **Cache-line isolation:** `WriterLine` (`TryLock<WriteEnd<T>>`) and
-//!   `MetaLine` (`previous: AtomicU64`) sit on distinct 128-byte aligned lines so
+//!   `MetaLine` (`previous`, `finalized_gen`) sit on distinct 128-byte aligned lines so
 //!   reader sweeps never invalidate an active emitter's L1-Modified lock line.
 //! - **Per-cursor ordering:** Each non-cloneable [`Cursor`] links every new grant
 //!   to its preceding `(generation, block_id)`, preserving strict per-stream FIFO
@@ -239,6 +239,7 @@ struct WriterLine<T> {
 #[repr(align(128))]
 struct MetaLine {
     previous: AtomicU64,
+    finalized_gen: AtomicU64,
 }
 
 struct Block<T> {
@@ -402,6 +403,8 @@ pub struct Pool<T> {
     pending_heads: Mutex<Vec<(usize, Head<T>)>>,
     pressure: AtomicBool,
     closed: AtomicBool,
+    sealed: AtomicBool,
+    aborted: AtomicBool,
     gates: [GateStripe; GATE_STRIPES],
 
     reader_parked: AtomicBool,
@@ -464,6 +467,7 @@ pub fn pool<T: SpillSized>(config: Config) -> (Arc<Pool<T>>, Reader<T>) {
             },
             meta: MetaLine {
                 previous: AtomicU64::new(FREE),
+                finalized_gen: AtomicU64::new(FREE),
             },
         });
         free.mark_allocated_and_free(id);
@@ -488,6 +492,8 @@ pub fn pool<T: SpillSized>(config: Config) -> (Arc<Pool<T>>, Reader<T>) {
         pending_heads: Mutex::new(Vec::new()),
         pressure: AtomicBool::new(false),
         closed: AtomicBool::new(false),
+        sealed: AtomicBool::new(false),
+        aborted: AtomicBool::new(false),
         gates: std::array::from_fn(|_| GateStripe(AtomicUsize::new(0))),
         reader_parked: AtomicBool::new(false),
         reader_wake_mu: Mutex::new(()),
@@ -539,8 +545,31 @@ impl<T> Pool<T> {
         self.free.segment_count()
     }
 
+    /// Returns `true` once admission has been closed (via [`Pool::close`],
+    /// [`Reader::try_seal`], or dropping the [`Reader`]).
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` once [`Reader::try_seal`] has succeeded: admission is
+    /// closed, all in-flight offers have settled, and the reader has committed
+    /// to draining every acknowledged row before exit.
+    ///
+    /// Distinct from [`Pool::is_aborted`], which marks a bare [`Reader`] drop
+    /// without a completed graceful seal.
+    pub fn is_sealed(&self) -> bool {
+        self.sealed.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if the sole [`Reader`] was dropped without first
+    /// completing a graceful [`Reader::try_seal`].
+    ///
+    /// An abort immediately closes admission without waiting for in-flight
+    /// offers to settle or draining buffered rows, so any previously
+    /// acknowledged rows (and any in-flight offer that raced the drop) are
+    /// unconfirmed and will not be delivered.
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
     }
 
     /// Close admission across all 32 stripes and wake any blocked credit waiters
@@ -561,11 +590,16 @@ impl<T> Pool<T> {
     fn enter_offer_gate(&self) -> Option<OfferGateGuard<'_>> {
         let idx = THREAD_SHARD_SEED.with(|s| *s) & (GATE_STRIPES - 1);
         let stripe = &self.gates[idx];
-        let prev = stripe.0.fetch_add(1, Ordering::AcqRel);
-        if (prev & CLOSED_BIT) != 0 {
-            stripe.0.fetch_sub(1, Ordering::Release);
-            return None;
-        }
+        stripe
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if (cur & CLOSED_BIT) != 0 {
+                    None
+                } else {
+                    Some(cur + 1)
+                }
+            })
+            .ok()?;
         Some(OfferGateGuard { stripe })
     }
 
@@ -607,11 +641,17 @@ impl<T> Pool<T> {
 impl<T: SpillSized> Pool<T> {
     #[cold]
     fn try_grow_one(&self) -> Option<usize> {
+        if self.is_aborted() {
+            return None;
+        }
         let max_blocks = self.effective_max_blocks();
         if self.allocated_count.load(Ordering::Acquire) >= max_blocks {
             return None;
         }
         let _guard = self.grow_lock.lock().ok()?;
+        if self.is_aborted() {
+            return None;
+        }
         let current = self.allocated_count.load(Ordering::Relaxed);
         let active_words = current.div_ceil(64).max(1);
         if let Some((id, _)) = self.free.try_claim(0, active_words) {
@@ -637,6 +677,7 @@ impl<T: SpillSized> Pool<T> {
             },
             meta: MetaLine {
                 previous: AtomicU64::new(FREE),
+                finalized_gen: AtomicU64::new(FREE),
             },
         });
         debug_assert_eq!(id, current);
@@ -661,6 +702,9 @@ impl<T: SpillSized> Pool<T> {
     }
 
     fn claim_or_grow(&self, hint_word: usize) -> Option<usize> {
+        if self.is_aborted() {
+            return None;
+        }
         let active_words = self
             .allocated_count
             .load(Ordering::Acquire)
@@ -681,6 +725,11 @@ impl<T: SpillSized> Pool<T> {
     }
 
     /// Core fallible API returning `(Refusal, row)` intact on failure.
+    ///
+    /// Refuses with [`Refusal::Closed`] once admission is closed via
+    /// [`Pool::close`], [`Reader::try_seal`], or an aborted [`Reader`] drop.
+    /// Callers can inspect [`Pool::is_sealed`] vs. [`Pool::is_aborted`] to
+    /// distinguish graceful shutdown from an unsealed reader abort.
     #[inline]
     pub fn offer(
         &self,
@@ -702,6 +751,9 @@ impl<T: SpillSized> Pool<T> {
         let Some(_gate_guard) = self.enter_offer_gate() else {
             return Err((Refusal::Closed, row));
         };
+        if self.is_aborted() {
+            return Err((Refusal::Closed, row));
+        }
         if cursor.run != 0 && cursor.run != self.run {
             return Err((Refusal::WrongRun, row));
         }
@@ -716,6 +768,10 @@ impl<T: SpillSized> Pool<T> {
             let Some(mut end) = block.writer.loan.try_lock() else {
                 return Err((Refusal::Busy, row));
             };
+            if self.is_aborted() {
+                drop(end);
+                return Err((Refusal::Closed, row));
+            }
             if end.generation == cursor.last >> BLOCK_BITS
                 && block.meta.previous.load(Ordering::Acquire) != FREE
                 && write_spill_bytes(&mut end.spill_tx, spill_bytes)
@@ -727,7 +783,9 @@ impl<T: SpillSized> Pool<T> {
                 self.wake_reader_if_parked();
                 return Ok(Admission::Continued(id));
             }
-            // Either recalled or paired spill ring exhausted -> request a fresh grant.
+            // Either recalled or paired spill ring exhausted -> release the
+            // writer loan and request a fresh grant (which finalizes the old grant).
+            drop(end);
             cursor.left = 0;
         }
 
@@ -742,9 +800,28 @@ impl<T: SpillSized> Pool<T> {
         spill_bytes: &[u8],
         pre_claim_hook: impl FnOnce(),
     ) -> Result<Admission, (Refusal, T)> {
+        // Signal grant finalization for the predecessor block after releasing
+        // its WriterLine::loan so the reader can retire partial blocks on
+        // rollover (whether slot-full or spill-full) even when recall policies
+        // are disabled. Use fetch_max so a stale cursor can never regress a
+        // later generation's finalization mark.
+        if cursor.last != 0 {
+            let old_id = (cursor.last & BLOCK_MASK) as usize;
+            let old_gen = cursor.last >> BLOCK_BITS;
+            self.blocks[old_id]
+                .meta
+                .finalized_gen
+                .fetch_max(old_gen, Ordering::Release);
+        }
         pre_claim_hook();
+        if self.is_aborted() {
+            return Err((Refusal::Closed, row));
+        }
         let hint_word = ((cursor.last & BLOCK_MASK) as usize) >> 6;
         let Some(id) = self.claim_or_grow(hint_word) else {
+            if self.is_aborted() {
+                return Err((Refusal::Closed, row));
+            }
             self.wake_reader_if_parked();
             return Err((Refusal::NoGrant, row));
         };
@@ -753,6 +830,11 @@ impl<T: SpillSized> Pool<T> {
             self.free.release(id);
             return Err((Refusal::Busy, row));
         };
+        if self.is_aborted() {
+            drop(end);
+            self.free.release(id);
+            return Err((Refusal::Closed, row));
+        }
         debug_assert_eq!(block.meta.previous.load(Ordering::Relaxed), FREE);
         end.generation += 1;
         let ticket = (end.generation << BLOCK_BITS) | id as u64;
@@ -923,6 +1005,45 @@ impl<T: SpillSized> Reader<T> {
         chunk.commit_all();
     }
 
+    /// Attempt to retire block `id` if its `rx` ring is empty and its writer
+    /// loan is unlocked. Returns `Some((completed_generation, released_to_free))`.
+    #[inline]
+    fn try_retire_head(&mut self, id: usize, is_full: bool) -> Option<(u64, bool)> {
+        if !self.heads[id].rx.is_empty() {
+            return None;
+        }
+        let end = self.pool.blocks[id].writer.loan.try_lock()?;
+        if !self.heads[id].rx.is_empty() {
+            return None;
+        }
+        let head = &mut self.heads[id];
+        if let Some(ref srx) = head.spill_rx {
+            debug_assert!(srx.is_empty(), "spill bytes must stay in lock-step");
+        }
+        let completed = end.generation;
+        head.completed = completed;
+        head.extracted = 0;
+        head.cached_prev = FREE;
+        head.idle_sweeps = 0;
+        self.pool.blocks[id]
+            .meta
+            .previous
+            .store(FREE, Ordering::Release);
+        drop(end);
+        if is_full {
+            self.stats.full_retires += 1;
+        } else {
+            self.stats.partial_recalls += 1;
+        }
+        let released = if completed < MAX_GENERATION {
+            self.pool.free.release(id);
+            true
+        } else {
+            false
+        };
+        Some((completed, released))
+    }
+
     /// Sweep all leased blocks zero-copy.
     pub fn sweep_active<P: Processor<T>>(
         &mut self,
@@ -988,36 +1109,21 @@ impl<T: SpillSized> Reader<T> {
                 }
 
                 let is_full = head.extracted == depth;
+                let current_gen = head.completed + 1;
+                let is_finalized = head.rx.slots() == 0
+                    && self.pool.blocks[id]
+                        .meta
+                        .finalized_gen
+                        .load(Ordering::Acquire)
+                        == current_gen;
                 let want_recall = force_recall
                     || (pressure && head.idle_sweeps >= 1)
                     || (idle_limit > 0 && head.idle_sweeps >= idle_limit);
 
-                if (is_full || want_recall)
-                    && head.rx.is_empty()
-                    && let Some(end) = self.pool.blocks[id].writer.loan.try_lock()
-                    && head.rx.is_empty()
+                if (is_full || is_finalized || want_recall)
+                    && let Some((_, released)) = self.try_retire_head(id, is_full)
                 {
-                    if let Some(ref srx) = head.spill_rx {
-                        debug_assert!(srx.is_empty(), "spill bytes must stay in lock-step");
-                    }
-                    head.completed = end.generation;
-                    head.extracted = 0;
-                    head.cached_prev = FREE;
-                    head.idle_sweeps = 0;
-                    self.pool.blocks[id]
-                        .meta
-                        .previous
-                        .store(FREE, Ordering::Release);
-                    drop(end);
-                    if is_full {
-                        self.stats.full_retires += 1;
-                    } else {
-                        self.stats.partial_recalls += 1;
-                    }
-                    if head.completed < MAX_GENERATION {
-                        self.pool.free.release(id);
-                        retired_any = true;
-                    }
+                    retired_any |= released;
                 }
             }
         }
@@ -1125,8 +1231,10 @@ impl<T: SpillSized> Reader<T> {
     /// Close admission across all stripes and verify all in-flight offers have
     /// settled, all grown blocks are adopted, and no writer loan is held.
     ///
-    /// Once `try_seal()` returns `true`, no in-flight offer can later return
-    /// `Ok(Admission)` without its row being visible to the final drain.
+    /// Once `try_seal()` returns `true`, [`Pool::is_sealed`] becomes `true` and
+    /// no in-flight offer can later return `Ok(Admission)` without its row
+    /// being visible to the final drain. Dropping a [`Reader`] *without*
+    /// completing `try_seal()` instead marks [`Pool::is_aborted`].
     pub fn try_seal(&mut self) -> bool {
         self.pool.close();
         for stripe in &self.pool.gates {
@@ -1147,6 +1255,7 @@ impl<T: SpillSized> Reader<T> {
                 }
             }
         }
+        self.pool.sealed.store(true, Ordering::Release);
         true
     }
 }
@@ -1199,39 +1308,13 @@ impl<T: SpillSized> Cut<'_, T> {
                         let through = earlier.completed + u64::from(earlier.extracted == depth);
                         if through < prior_gen {
                             let mut unblocked = false;
-                            if earlier.rx.is_empty()
-                                && let Some(end) =
-                                    self.reader.pool.blocks[prior_id].writer.loan.try_lock()
-                                && self.reader.heads[prior_id].rx.is_empty()
+                            let is_full = earlier.extracted == depth;
+                            if let Some((completed, released)) =
+                                self.reader.try_retire_head(prior_id, is_full)
                             {
-                                let eh = &mut self.reader.heads[prior_id];
-                                if let Some(ref srx) = eh.spill_rx {
-                                    debug_assert!(
-                                        srx.is_empty(),
-                                        "spill bytes must stay in lock-step"
-                                    );
-                                }
-                                let is_full = eh.extracted == depth;
-                                eh.completed = end.generation;
-                                eh.extracted = 0;
-                                eh.cached_prev = FREE;
-                                eh.idle_sweeps = 0;
-                                self.reader.pool.blocks[prior_id]
-                                    .meta
-                                    .previous
-                                    .store(FREE, Ordering::Release);
-                                drop(end);
-                                if is_full {
-                                    self.reader.stats.full_retires += 1;
-                                } else {
-                                    self.reader.stats.partial_recalls += 1;
-                                }
-                                if eh.completed < MAX_GENERATION {
-                                    self.reader.pool.free.release(prior_id);
-                                    retired_any = true;
-                                }
+                                retired_any |= released;
                                 progressed = true;
-                                unblocked = eh.completed >= prior_gen;
+                                unblocked = completed >= prior_gen;
                             }
                             if !unblocked {
                                 continue;
@@ -1249,6 +1332,19 @@ impl<T: SpillSized> Cut<'_, T> {
                     drained += take;
                     progressed = true;
                 }
+                let is_full = self.reader.heads[id].extracted == depth;
+                let current_gen = self.reader.heads[id].completed + 1;
+                let is_finalized = self.reader.heads[id].rx.slots() == 0
+                    && self.reader.pool.blocks[id]
+                        .meta
+                        .finalized_gen
+                        .load(Ordering::Acquire)
+                        == current_gen;
+                if (is_full || is_finalized)
+                    && let Some((_, released)) = self.reader.try_retire_head(id, is_full)
+                {
+                    retired_any |= released;
+                }
             }
             if retired_any {
                 self.reader.pool.notify_credit_waiters();
@@ -1262,8 +1358,14 @@ impl<T: SpillSized> Cut<'_, T> {
     }
 }
 
+/// Dropping a [`Reader`] without first completing [`Reader::try_seal`] aborts
+/// the pool: [`Pool::is_aborted`] is set before closing admission so emitters
+/// can distinguish an unconfirmed abort from a graceful seal.
 impl<T> Drop for Reader<T> {
     fn drop(&mut self) {
+        if !self.pool.sealed.load(Ordering::Acquire) {
+            self.pool.aborted.store(true, Ordering::Release);
+        }
         self.pool.close();
     }
 }
@@ -1930,5 +2032,202 @@ mod tests {
         }
         assert_eq!(seen2, TOTAL);
         assert_eq!(p.free_blocks(), peak_blocks);
+    }
+
+    #[test]
+    fn spill_rollover_retires_partial_predecessor_even_with_recall_disabled() {
+        // Sol's exact reproduction: 2 blocks, depth = 4, spill_bytes_per_block = 1,
+        // pressure_watermark = 0, idle_recall_sweeps = 0. Two 1-byte offers must
+        // both be delivered in order by normal sweep_active without cut().
+        let cfg = Config {
+            initial_blocks: 2,
+            max_blocks: 2,
+            depth: 4,
+            spill_bytes_per_block: 1,
+            pressure_watermark: 0,
+            idle_recall_sweeps: 0,
+        };
+        let (p, mut r) = pool::<SpilledItem>(cfg);
+        let mut cur = Cursor::default();
+
+        assert_eq!(
+            p.try_emit(&mut cur, SpilledItem { seq: 0, spill_len: 1 }, b"a"),
+            Ok(Admission::Granted(0))
+        );
+        assert_eq!(
+            p.try_emit(&mut cur, SpilledItem { seq: 1, spill_len: 1 }, b"b"),
+            Ok(Admission::Granted(1))
+        );
+
+        let mut delivered = Vec::new();
+        let got = r.sweep_active(16, false, &mut |items: &[SpilledItem], spill: &[u8]| {
+            let mut off = 0;
+            for it in items {
+                delivered.push((it.seq, spill[off..off + it.spill_len].to_vec()));
+                off += it.spill_len;
+            }
+            assert_eq!(off, spill.len());
+        });
+
+        assert_eq!(got, 2);
+        assert_eq!(delivered, vec![(0, b"a".to_vec()), (1, b"b".to_vec())]);
+        assert_eq!(p.free_blocks(), 1);
+
+        // Also verify reversed block order (predecessor at block 1 -> successor at block 0):
+        // block 1's spill ring was emptied by the sweep above, so one more 1-byte emit
+        // continues block 1, and the next 1-byte emit rolls over from block 1 to block 0.
+        assert_eq!(
+            p.try_emit(&mut cur, SpilledItem { seq: 2, spill_len: 1 }, b"c"),
+            Ok(Admission::Continued(1))
+        );
+        assert_eq!(
+            p.try_emit(&mut cur, SpilledItem { seq: 3, spill_len: 1 }, b"d"),
+            Ok(Admission::Granted(0))
+        );
+        delivered.clear();
+        for _ in 0..2 {
+            r.sweep_active(16, false, &mut |items: &[SpilledItem], spill: &[u8]| {
+                let mut off = 0;
+                for it in items {
+                    delivered.push((it.seq, spill[off..off + it.spill_len].to_vec()));
+                    off += it.spill_len;
+                }
+                assert_eq!(off, spill.len());
+            });
+        }
+        assert_eq!(delivered, vec![(2, b"c".to_vec()), (3, b"d".to_vec())]);
+        assert_eq!(p.free_blocks(), 1);
+    }
+
+    #[test]
+    fn closed_stripe_refuses_entry_without_bumping_active_count() {
+        let (p, mut r) = pool::<Item>(Config::fixed(2, 4, 0));
+        p.close();
+
+        for stripe in &p.gates {
+            let v = stripe.0.load(Ordering::Acquire);
+            assert_ne!(v & CLOSED_BIT, 0);
+            assert_eq!(v & ACTIVE_MASK, 0);
+        }
+
+        let mut c = Cursor::default();
+        assert_eq!(p.offer(&mut c, Item(0, 1), &[]), Err((Refusal::Closed, Item(0, 1))));
+        for stripe in &p.gates {
+            assert_eq!(stripe.0.load(Ordering::Acquire) & ACTIVE_MASK, 0);
+        }
+
+        // Hammer closed stripes from multiple threads while concurrently checking
+        // that active counts stay strictly 0 and try_seal() succeeds immediately.
+        let stop = Arc::new(AtomicBool::new(false));
+        let bumped = Arc::new(AtomicBool::new(false));
+        thread::scope(|s| {
+            for tid in 0..4 {
+                let p = p.clone();
+                let stop = stop.clone();
+                s.spawn(move || {
+                    let mut cur = Cursor::default();
+                    let mut seq = 0usize;
+                    while !stop.load(Ordering::Relaxed) {
+                        assert_eq!(
+                            p.offer(&mut cur, Item(tid, seq), &[]),
+                            Err((Refusal::Closed, Item(tid, seq)))
+                        );
+                        seq += 1;
+                    }
+                });
+            }
+
+            for _ in 0..20_000 {
+                for stripe in &p.gates {
+                    if (stripe.0.load(Ordering::Acquire) & ACTIVE_MASK) != 0 {
+                        bumped.store(true, Ordering::Release);
+                    }
+                }
+                assert!(
+                    r.try_seal(),
+                    "doomed post-close offers must never delay try_seal()"
+                );
+            }
+            stop.store(true, Ordering::Release);
+        });
+
+        assert!(
+            !bumped.load(Ordering::Acquire),
+            "closed gate stripe active count must never rise above 0"
+        );
+    }
+
+    #[test]
+    fn bare_reader_drop_marks_aborted_while_try_seal_marks_sealed() {
+        // 1. Graceful seal marks sealed=true, aborted=false (even after Reader drops).
+        {
+            let (p, mut r) = pool::<Item>(Config::fixed(2, 4, 0));
+            let mut c = Cursor::default();
+            assert!(!p.is_closed() && !p.is_sealed() && !p.is_aborted());
+            assert_eq!(p.try_emit(&mut c, Item(0, 1), &[]), Ok(Admission::Granted(0)));
+
+            assert!(r.try_seal());
+            assert!(p.is_closed());
+            assert!(p.is_sealed());
+            assert!(!p.is_aborted());
+
+            let mut drained = Vec::new();
+            r.sweep_active(16, true, &mut |items: &[Item], _: &[u8]| {
+                drained.extend_from_slice(items);
+            });
+            assert_eq!(drained, vec![Item(0, 1)]);
+
+            drop(r);
+            assert!(p.is_closed());
+            assert!(p.is_sealed());
+            assert!(!p.is_aborted());
+        }
+
+        // 2. Bare Reader drop without try_seal marks aborted=true, sealed=false, closed=true.
+        {
+            let (p, r) = pool::<Item>(Config::fixed(2, 4, 0));
+            let mut c = Cursor::default();
+            assert_eq!(p.try_emit(&mut c, Item(0, 1), &[]), Ok(Admission::Granted(0)));
+
+            drop(r);
+            assert!(p.is_closed());
+            assert!(!p.is_sealed());
+            assert!(p.is_aborted());
+            assert_eq!(
+                p.offer(&mut c, Item(0, 2), &[]),
+                Err((Refusal::Closed, Item(0, 2)))
+            );
+        }
+
+        // 3. Offer paused after gate entry and before claim_or_grow observes Reader
+        //    abort and fails with Refusal::Closed instead of returning Ok(Granted).
+        {
+            let (p, r) = pool::<Item>(Config::fixed(1, 4, 0));
+            let entered = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+
+            let p2 = p.clone();
+            let e2 = entered.clone();
+            let r2 = release.clone();
+            let emitter = thread::spawn(move || {
+                let mut c = Cursor::default();
+                p2.offer_inner(&mut c, Item(0, 42), &[], || {
+                    e2.wait();
+                    r2.wait();
+                })
+            });
+
+            entered.wait();
+            drop(r);
+            assert!(p.is_closed());
+            assert!(p.is_aborted());
+            assert!(!p.is_sealed());
+
+            release.wait();
+            assert_eq!(
+                emitter.join().unwrap(),
+                Err((Refusal::Closed, Item(0, 42)))
+            );
+        }
     }
 }
