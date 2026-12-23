@@ -1,0 +1,30 @@
+[workspace]
+
+[package]
+name = "durable-wal-replay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+arrow-array = "=58.4.2"
+arrow-buffer = "=58.4.2"
+arrow-ipc = "=58.4.2"
+arrow-schema = "=58.4.2"
+lance = { version = "=14.0.3", default-features = false }
+lance-io = { version = "=14.0.3", default-features = false }
+tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "time", "sync"] }
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+uuid = { version = "=1.29.3", features = ["v4"] }
+
+trace-arrow = { path = "../../crates/arrow" }
+trace-capture = { path = "../../crates/capture" }
+trace-clock-rdtsc = { path = "../../crates/clock-rdtsc" }
+trace-cpu-hint = { path = "../../crates/cpu-hint" }
+trace-driver = { path = "../../crates/driver" }
+trace-event = { path = "../../crates/event" }
+trace-lease = { path = "../../crates/lease" }
+
+[dev-dependencies]
+libc = "=0.2.191"
+per-cpu-soa-pipeline = { path = "../per-cpu-soa-pipeline" }
