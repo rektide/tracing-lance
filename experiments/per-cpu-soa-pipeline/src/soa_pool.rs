@@ -54,7 +54,22 @@ const EXTRA_ROTATE_MARK: usize = EXTRA_STR_CAP - 2048;
 
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Delivery policy when all `max_tiles` are in flight.
+/// Pool tile-allocation capacity mode.
+///
+/// [`CapacityMode::Capped`] (the default via [`SoaTilePool::new`]) enforces an
+/// exact maximum tile count (`>= 1`) without silently inflating above the
+/// caller's budget. [`CapacityMode::Uncapped`] starts with `initial_tiles` and
+/// grows on demand whenever the free recycler is empty, always reusing recycled
+/// tiles before allocating new ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapacityMode {
+    /// Strict maximum number of allocated tiles (`>= 1`).
+    Capped(usize),
+    /// Grow dynamically on demand without an upfront tile ceiling.
+    Uncapped,
+}
+
+/// Delivery policy when all `max_tiles` are in flight (in [`CapacityMode::Capped`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeliveryPolicy {
     /// Non-blocking observability: drop events on saturation and count drops.
@@ -828,7 +843,7 @@ struct FreePoolBox {
 struct FreePoolState {
     tiles: Vec<Box<SoaTileData>>,
     allocated: usize,
-    max_tiles: usize,
+    capacity: CapacityMode,
     closed: bool,
 }
 
@@ -859,33 +874,43 @@ pub struct SoaTilePool {
 }
 
 impl SoaTilePool {
-    /// Create a new per-CPU SoA tile pool sized for `num_cpus` logical CPUs.
-    pub fn new(
+    /// Create a new per-CPU SoA tile pool sized for `num_cpus` logical CPUs
+    /// with an explicit [`CapacityMode`].
+    ///
+    /// All `num_cpus` per-CPU active slots start lazily empty (`None`) so idle
+    /// CPUs strand `0` tiles; `initial_tiles` are placed directly into the
+    /// shared free recycler and claimed on demand by active CPUs.
+    pub fn with_capacity_mode(
         num_cpus: usize,
         initial_tiles: usize,
-        max_tiles: usize,
+        capacity: CapacityMode,
         policy: DeliveryPolicy,
     ) -> Arc<Self> {
         let p = num_cpus.max(1);
-        let max = max_tiles.max(p + 2);
-        let initial = initial_tiles.max(p).min(max);
+        let (capacity, initial, reserve) = match capacity {
+            CapacityMode::Capped(max_tiles) => {
+                let max = max_tiles.max(1);
+                let initial = initial_tiles.min(max);
+                let reserve = initial.max(max.min(64));
+                (CapacityMode::Capped(max), initial, reserve)
+            }
+            CapacityMode::Uncapped => {
+                let reserve = initial_tiles.max(16);
+                (CapacityMode::Uncapped, initial_tiles, reserve)
+            }
+        };
 
-        let mut free_tiles = Vec::with_capacity(max);
+        let mut free_tiles = Vec::with_capacity(reserve);
         for id in 0..initial {
             free_tiles.push(SoaTileData::new_boxed(id));
         }
 
-        // Pre-populate each CPU slot with an active tile so even the first burst
-        // starts in L1-Modified with 0 free-pool mutex traffic.
+        // Leave all P CPU slots lazily empty (`None`): idle CPUs strand 0 tiles,
+        // and any hot CPU claims from `free_tiles` on demand (and releases back
+        // to `None` when a tile fills and rotates).
         let mut slots = Vec::with_capacity(p);
         for _ in 0..p {
-            let slot = PerCpuSlot::new();
-            if let Some(tile) = free_tiles.pop()
-                && let Some(mut g) = slot.tile.try_lock()
-            {
-                *g = Some(tile);
-            }
-            slots.push(slot);
+            slots.push(PerCpuSlot::new());
         }
 
         Arc::new(Self {
@@ -895,14 +920,14 @@ impl SoaTilePool {
                 mu: Mutex::new(FreePoolState {
                     tiles: free_tiles,
                     allocated: initial,
-                    max_tiles: max,
+                    capacity,
                     closed: false,
                 }),
                 cv: Condvar::new(),
             },
             ready: ReadyQueueBox {
                 mu: Mutex::new(ReadyQueueState {
-                    queue: VecDeque::with_capacity(max),
+                    queue: VecDeque::with_capacity(reserve),
                     closed: false,
                 }),
                 cv: Condvar::new(),
@@ -917,9 +942,56 @@ impl SoaTilePool {
         })
     }
 
-    /// Create a pool automatically sized for the host's online logical CPU count.
+    /// Create a new bounded per-CPU SoA tile pool sized for `num_cpus` logical
+    /// CPUs with exact maximum tile ceiling `max_tiles.max(1)`.
+    pub fn new(
+        num_cpus: usize,
+        initial_tiles: usize,
+        max_tiles: usize,
+        policy: DeliveryPolicy,
+    ) -> Arc<Self> {
+        Self::with_capacity_mode(
+            num_cpus,
+            initial_tiles,
+            CapacityMode::Capped(max_tiles),
+            policy,
+        )
+    }
+
+    /// Create an explicitly uncapped per-CPU SoA tile pool that reserves
+    /// `initial_tiles` up front and allocates additional tiles on demand when
+    /// the free recycler is empty (always reusing freed tiles first).
+    pub fn new_uncapped(
+        num_cpus: usize,
+        initial_tiles: usize,
+        policy: DeliveryPolicy,
+    ) -> Arc<Self> {
+        Self::with_capacity_mode(num_cpus, initial_tiles, CapacityMode::Uncapped, policy)
+    }
+
+    /// Create a bounded pool automatically sized for the host's logical CPU count.
     pub fn for_host(initial_tiles: usize, max_tiles: usize, policy: DeliveryPolicy) -> Arc<Self> {
         Self::new(cpu_probe::num_logical_cpus(), initial_tiles, max_tiles, policy)
+    }
+
+    /// Create an uncapped pool automatically sized for the host's logical CPU count.
+    pub fn for_host_uncapped(initial_tiles: usize, policy: DeliveryPolicy) -> Arc<Self> {
+        Self::new_uncapped(cpu_probe::num_logical_cpus(), initial_tiles, policy)
+    }
+
+    pub fn capacity_mode(&self) -> CapacityMode {
+        self.free
+            .mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capacity
+    }
+
+    pub fn max_tiles(&self) -> Option<usize> {
+        match self.capacity_mode() {
+            CapacityMode::Capped(max) => Some(max),
+            CapacityMode::Uncapped => None,
+        }
     }
 
     #[inline]
@@ -1008,20 +1080,28 @@ impl SoaTilePool {
         self.callsites.snapshot_labels()
     }
 
-    /// Acquire a fresh tile according to [`DeliveryPolicy`] (never called while holding `TryLock`).
+    /// Acquire a fresh tile according to [`CapacityMode`] and [`DeliveryPolicy`]
+    /// (never called while holding `TryLock`).
     fn acquire_tile(&self) -> Option<Box<SoaTileData>> {
         let mut guard = self.free.mu.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(tile) = guard.tiles.pop() {
                 return Some(tile);
             }
-            if guard.allocated < guard.max_tiles {
+            if guard.closed {
+                return None;
+            }
+            let can_grow = match guard.capacity {
+                CapacityMode::Capped(max_tiles) => guard.allocated < max_tiles,
+                CapacityMode::Uncapped => true,
+            };
+            if can_grow {
                 let id = guard.allocated;
                 guard.allocated += 1;
                 drop(guard);
                 return Some(SoaTileData::new_boxed(id));
             }
-            if guard.closed || self.policy == DeliveryPolicy::Observability {
+            if self.policy == DeliveryPolicy::Observability {
                 return None;
             }
             guard = self.free.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
@@ -1147,7 +1227,7 @@ impl SoaTilePool {
         F: FnOnce(&mut RowWriter<'_>),
     {
         let n = self.slots.len();
-        let cpu = (cpu_probe::current_cpu_id() as usize) % n;
+        let cpu = cpu_probe::current_cpu_id() % n;
 
         if let Some(mut guard) = self.slots[cpu].tile.try_lock() {
             if let Some(tile) = guard.as_mut()
@@ -1338,7 +1418,7 @@ impl SoaTilePool {
         }
 
         if tile.len == 0 {
-            self.install_or_return_empty(preferred_slot, tile);
+            self.return_unused_tile(tile);
             return;
         }
         if tile.needs_rotate() {
@@ -1346,16 +1426,6 @@ impl SoaTilePool {
             return;
         }
         self.install_or_publish(preferred_slot, tile);
-    }
-
-    fn install_or_return_empty(&self, preferred_slot: usize, tile: Box<SoaTileData>) {
-        if let Some(mut g) = self.slots[preferred_slot].tile.try_lock()
-            && g.is_none()
-        {
-            *g = Some(tile);
-            return;
-        }
-        self.return_unused_tile(tile);
     }
 
     fn install_or_publish(&self, preferred_slot: usize, tile: Box<SoaTileData>) {

@@ -6,11 +6,11 @@ use arrow_array::{
     types::{UInt8Type, UInt16Type, UInt64Type},
 };
 use per_cpu_soa_pipeline::{
-    DeliveryPolicy, LEVEL_ERROR, LEVEL_INFO, LEVEL_TRACE, SoaDirectSink, SoaFlightRecorder,
-    SoaFlightRecorderConfig, SoaTileArrowConverter, SoaTilePool, SoaTracingLayer,
-    SoaTracingSubscriber, SoaWeaveSpan, emit_direct_mixed, num_logical_cpus, probe_rseq,
-    reset_thread_state, spawn_arrow_consumer, spawn_flight_recorder_consumer,
-    with_local_soa_direct,
+    CapacityMode, DeliveryPolicy, LEVEL_ERROR, LEVEL_INFO, LEVEL_TRACE, SoaDirectSink,
+    SoaFlightRecorder, SoaFlightRecorderConfig, SoaTileArrowConverter, SoaTilePool,
+    SoaTracingLayer, SoaTracingSubscriber, SoaWeaveSpan, TILE_ROWS, cpu_probe, emit_direct_mixed,
+    num_logical_cpus, probe_rseq, reset_thread_state, spawn_arrow_consumer,
+    spawn_flight_recorder_consumer, with_local_soa_direct,
 };
 use std::{
     sync::{
@@ -666,4 +666,191 @@ fn soa_weave_span_and_flight_recorder_background_consumer() {
     );
     assert_eq!(rows[2].kind, Kind::Close as u8);
     assert_eq!(rows[2].related, rows[0].stamp);
+}
+
+#[test]
+fn single_pinned_cpu_burst_4080_into_4096_slots_zero_drops() {
+    const BURST_ROWS: usize = 4_080;
+    const MAX_TILES: usize = 4;
+
+    let clock = RdtscClock::new();
+    let pool = SoaTilePool::new(4, MAX_TILES, MAX_TILES, DeliveryPolicy::Observability);
+
+    // Lazy CPU-slot claiming: before any emit, all 4 tiles sit in `free_tiles`
+    // and 0 tiles are stranded in idle CPU slots; `max_tiles` is NOT inflated.
+    assert_eq!(pool.num_cpu_slots(), 4);
+    assert_eq!(pool.capacity_mode(), CapacityMode::Capped(MAX_TILES));
+    assert_eq!(pool.max_tiles(), Some(MAX_TILES));
+    assert_eq!(pool.allocated_tiles(), MAX_TILES);
+    assert_eq!(pool.free_tiles(), MAX_TILES);
+    assert_eq!(pool.active_slot_count(), 0);
+
+    let pool_tx = Arc::clone(&pool);
+    let emitter = thread::spawn(move || {
+        #[cfg(target_os = "linux")]
+        cpu_probe::pin_current_thread(&[0]).expect("pin emitter thread to CPU 0");
+
+        let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool_tx), clock, false);
+        let dispatch = dispatcher::Dispatch::new(subscriber);
+        dispatcher::with_default(&dispatch, || {
+            for i in 0..BURST_ROWS {
+                tracing::info!(
+                    status = 200_u64,
+                    latency_us = i as u64,
+                    ok = true,
+                    route = "/burst",
+                );
+            }
+        });
+    });
+    emitter.join().expect("emitter thread panicked");
+
+    // Reader has been stopped the entire time: all 4,080 rows fit in 4 tiles
+    // (3 full published tiles = 3,072 rows + 1 active partial tile = 1,008 rows).
+    assert_eq!(pool.dropped_events(), 0, "expected 0 drops for 4,080 rows into 4,096 slots");
+    assert_eq!(pool.allocated_tiles(), MAX_TILES, "max_tiles must remain strictly 4");
+    assert_eq!(
+        pool.active_slot_count(),
+        1,
+        "only the 1 active CPU holds a partial tile; 3 idle CPUs must strand 0 tiles"
+    );
+    assert_eq!(pool.published_tiles(), 3);
+    assert_eq!(pool.free_tiles(), 0);
+
+    // Flush the partial tile: idle `None` slots are skipped cleanly.
+    pool.flush_all();
+    assert_eq!(pool.active_slot_count(), 0);
+    assert_eq!(pool.published_tiles(), MAX_TILES);
+
+    let mut converter = SoaTileArrowConverter::new(Arc::clone(&pool), clock.calibration());
+    let mut batches = Vec::new();
+    while let Some(tile) = pool.try_recv_tile() {
+        batches.push(converter.seal_to_record_batch(tile));
+    }
+    assert_eq!(batches.len(), MAX_TILES);
+    assert_eq!(collect_all_rows(&batches), BURST_ROWS);
+    drop(batches);
+    assert_eq!(pool.in_flight_batches(), 0);
+    assert_eq!(pool.free_tiles(), MAX_TILES);
+
+    // Verify the cap is genuinely 4 tiles (4,096 slots), not silently bumped to P + 2:
+    // emitting 4,097 rows with reader stopped admits 4,096 and drops exactly 1.
+    let pool_cap = Arc::clone(&pool);
+    let emitter2 = thread::spawn(move || {
+        #[cfg(target_os = "linux")]
+        cpu_probe::pin_current_thread(&[0]).expect("pin emitter thread to CPU 0");
+
+        let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool_cap), clock, false);
+        let dispatch = dispatcher::Dispatch::new(subscriber);
+        dispatcher::with_default(&dispatch, || {
+            for i in 0..(MAX_TILES * TILE_ROWS + 1) {
+                tracing::info!(status = 200_u64, latency_us = i as u64, ok = true);
+            }
+        });
+    });
+    emitter2.join().expect("second emitter thread panicked");
+
+    assert_eq!(pool.allocated_tiles(), MAX_TILES);
+    assert_eq!(pool.dropped_events(), 1, "4,097th row must drop at exact 4,096-slot cap");
+    pool.flush_all();
+    let mut admitted = 0usize;
+    while let Some(tile) = pool.try_recv_tile() {
+        admitted += tile.len();
+        pool.return_healthy_tile(tile);
+    }
+    assert_eq!(admitted, MAX_TILES * TILE_ROWS);
+}
+
+#[test]
+fn uncapped_mode_grows_without_upfront_cap_and_reuses_tiles() {
+    const WAVE_ROWS: usize = 10_000;
+    const INITIAL_TILES: usize = 2;
+    let expected_wave_tiles = WAVE_ROWS.div_ceil(TILE_ROWS);
+
+    let clock = RdtscClock::new();
+    let pool = SoaTilePool::new_uncapped(4, INITIAL_TILES, DeliveryPolicy::Observability);
+
+    assert_eq!(pool.capacity_mode(), CapacityMode::Uncapped);
+    assert_eq!(pool.max_tiles(), None);
+    assert_eq!(pool.allocated_tiles(), INITIAL_TILES);
+    assert_eq!(pool.free_tiles(), INITIAL_TILES);
+    assert_eq!(pool.active_slot_count(), 0);
+
+    // Wave 1: emit 10,000 rows on 1 pinned CPU with reader stopped.
+    // Must dynamically grow past `initial_tiles = 2` with 0 drops.
+    let pool_w1 = Arc::clone(&pool);
+    let h1 = thread::spawn(move || {
+        #[cfg(target_os = "linux")]
+        cpu_probe::pin_current_thread(&[0]).expect("pin wave 1 thread to CPU 0");
+
+        let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool_w1), clock, false);
+        let dispatch = dispatcher::Dispatch::new(subscriber);
+        dispatcher::with_default(&dispatch, || {
+            for i in 0..WAVE_ROWS {
+                tracing::info!(status = 200_u64, latency_us = i as u64, ok = true);
+            }
+        });
+    });
+    h1.join().expect("wave 1 thread panicked");
+
+    pool.flush_all();
+    assert_eq!(pool.dropped_events(), 0, "uncapped mode must not drop");
+    let peak_after_wave1 = pool.allocated_tiles();
+    assert!(
+        peak_after_wave1 >= expected_wave_tiles,
+        "expected dynamic growth to at least {expected_wave_tiles} tiles, got {peak_after_wave1}"
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(peak_after_wave1, expected_wave_tiles);
+
+    // Drain & materialize zero-copy batches, then drop them so every tile recycles.
+    let mut converter = SoaTileArrowConverter::new(Arc::clone(&pool), clock.calibration());
+    let mut wave1_batches = Vec::new();
+    while let Some(tile) = pool.try_recv_tile() {
+        wave1_batches.push(converter.seal_to_record_batch(tile));
+    }
+    assert_eq!(collect_all_rows(&wave1_batches), WAVE_ROWS);
+    assert_eq!(pool.in_flight_batches(), wave1_batches.len());
+    drop(wave1_batches);
+
+    assert_eq!(pool.in_flight_batches(), 0);
+    assert_eq!(pool.free_tiles(), peak_after_wave1);
+    let recycled_after_wave1 = pool.recycled_tiles();
+    assert_eq!(recycled_after_wave1, peak_after_wave1);
+
+    // Wave 2: emit another 10,000 rows with reader stopped.
+    // Must reuse all freed tiles without allocating any additional tiles!
+    let pool_w2 = Arc::clone(&pool);
+    let h2 = thread::spawn(move || {
+        #[cfg(target_os = "linux")]
+        cpu_probe::pin_current_thread(&[0]).expect("pin wave 2 thread to CPU 0");
+
+        let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool_w2), clock, false);
+        let dispatch = dispatcher::Dispatch::new(subscriber);
+        dispatcher::with_default(&dispatch, || {
+            for i in 0..WAVE_ROWS {
+                tracing::info!(status = 200_u64, latency_us = i as u64, ok = true);
+            }
+        });
+    });
+    h2.join().expect("wave 2 thread panicked");
+
+    pool.flush_all();
+    assert_eq!(pool.dropped_events(), 0);
+    assert_eq!(
+        pool.allocated_tiles(),
+        peak_after_wave1,
+        "wave 2 must reuse recycled tiles without allocating new ones"
+    );
+
+    let mut wave2_batches = Vec::new();
+    while let Some(tile) = pool.try_recv_tile() {
+        wave2_batches.push(converter.seal_to_record_batch(tile));
+    }
+    assert_eq!(collect_all_rows(&wave2_batches), WAVE_ROWS);
+    drop(wave2_batches);
+
+    assert_eq!(pool.in_flight_batches(), 0);
+    assert_eq!(pool.free_tiles(), peak_after_wave1);
+    assert_eq!(pool.recycled_tiles(), recycled_after_wave1 * 2);
 }

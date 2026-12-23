@@ -23,23 +23,27 @@
 //!    0 Arrow batches in steady state and Tier-2 zero-copy pre-error window pinning.
 //!
 //! # Unsafe Isolation
-//! `#![deny(unsafe_code)]` is enforced across the entire crate except for two
-//! tiny, audited modules:
-//! - `cpu_probe`: glibc `%fs:0 + __rseq_offset` volatile read of `cpu_id` (~25 LOC)
-//! - `zero_copy`: `arrow_buffer::Buffer::from_custom_allocation` over `Arc<TileGuard>` (~20 LOC)
+//! `#![deny(unsafe_code)]` is enforced across the entire crate except for one
+//! tiny, audited module:
+//! - `zero_copy`: `arrow_buffer::Buffer::from_custom_allocation` over `Arc<TileGuard>` (~15 LOC)
+//!
+//! Low-level CPU-hint probing (`rseq` / `sched_getcpu` / affinity) is delegated
+//! to the shared workspace leaf crate `trace-cpu-hint` via `cpu_probe`.
 
 #![deny(unsafe_code)]
 
 #[allow(unsafe_code)]
-pub mod cpu_probe;
-#[allow(unsafe_code)]
 mod zero_copy;
 
+pub mod cpu_probe;
 pub mod flight_recorder;
 pub mod frontends;
 pub mod soa_pool;
 
-pub use cpu_probe::{RseqProbeInfo, current_cpu_id, num_logical_cpus, probe_rseq};
+pub use cpu_probe::{
+    CpuProbe, HintBackend, RseqProbeInfo, current_cpu_and_node, current_cpu_id, num_logical_cpus,
+    pin_current_thread, possible_cpus, probe, probe_rseq,
+};
 pub use flight_recorder::{
     LEVEL_DEBUG, LEVEL_ERROR, LEVEL_INFO, LEVEL_TRACE, LEVEL_WARN, SoaFlightRecorder,
     SoaFlightRecorderConfig, SoaFlightRecorderStats, Tier1Metrics,
@@ -51,6 +55,6 @@ pub use frontends::{
     set_global_soa_direct, with_local_soa_direct,
 };
 pub use soa_pool::{
-    CallsitePlan, DeliveryPolicy, FieldTarget, SoaConsumerStats, SoaTileArrowConverter,
-    SoaTileData, SoaTilePool, TILE_ROWS, soa_schema, spawn_arrow_consumer,
+    CallsitePlan, CapacityMode, DeliveryPolicy, FieldTarget, SoaConsumerStats,
+    SoaTileArrowConverter, SoaTileData, SoaTilePool, TILE_ROWS, soa_schema, spawn_arrow_consumer,
 };

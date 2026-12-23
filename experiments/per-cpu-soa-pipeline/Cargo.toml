@@ -10,7 +10,6 @@ publish = false
 arrow-array = "=58.4.2"
 arrow-buffer = "=58.4.2"
 arrow-schema = "=58.4.2"
-libc = "=0.2.191"
 tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
 tracing-core = "=0.1.36"
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry"] }
@@ -18,6 +17,7 @@ try-lock = "=0.2.5"
 
 trace-capture = { path = "../../crates/capture" }
 trace-clock-rdtsc = { path = "../../crates/clock-rdtsc" }
+trace-cpu-hint = { path = "../../crates/cpu-hint" }
 trace-event = { path = "../../crates/event" }
 
 [dev-dependencies]
