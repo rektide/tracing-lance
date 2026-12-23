@@ -7,14 +7,16 @@ use arrow_array::{
 };
 use per_cpu_soa_pipeline::{
     BatchTapLease, CapacityMode, DeliveryPolicy, LEVEL_ERROR, LEVEL_INFO, LEVEL_TRACE,
-    SoaDirectSink, SoaFlightRecorder, SoaFlightRecorderConfig, SoaTileArrowConverter, SoaTilePool,
-    SoaTracingLayer, SoaTracingSubscriber, SoaWeaveSpan, TILE_ROWS, batch_tap, cpu_probe,
-    emit_direct_mixed, headroom_batch_tap, headroom_owned_batch_tap, num_logical_cpus, probe_rseq,
-    reset_thread_state, spawn_arrow_consumer, spawn_flight_recorder_consumer,
-    with_local_soa_direct,
+    RecvTileResult, Refusal, SoaDirectSink, SoaFlightRecorder, SoaFlightRecorderConfig,
+    SoaTileArrowConverter, SoaTilePool, SoaTracingLayer, SoaTracingSubscriber, SoaWeaveSpan,
+    TILE_ROWS, batch_tap, cpu_probe, emit_direct_mixed, headroom_batch_tap,
+    headroom_owned_batch_tap, num_logical_cpus, probe_rseq, reset_thread_state,
+    spawn_arrow_consumer, spawn_flight_recorder_consumer, with_local_soa_direct,
 };
 use std::{
     collections::HashSet,
+    fmt,
+    panic::{self, AssertUnwindSafe},
     sync::{
         Arc, Barrier, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -230,7 +232,8 @@ fn tracing_subscriber_known_and_unknown_fields_end_to_end() {
     assert_eq!(stats.total_rows, 10);
 
     let batches = collected.lock().unwrap();
-    let rows = decode_batches(&batches);
+    let mut rows = decode_batches(&batches);
+    rows.sort_by_key(|r| r.stamp);
     verify_sample_workload_rows(&rows);
     drop(batches);
     collected.lock().unwrap().clear();
@@ -292,7 +295,8 @@ fn tracing_layer_with_registry_composition() {
     assert_eq!(stats.total_rows, 10);
 
     let batches = collected.lock().unwrap();
-    let rows = decode_batches(&batches);
+    let mut rows = decode_batches(&batches);
+    rows.sort_by_key(|r| r.stamp);
     verify_sample_workload_rows(&rows);
 }
 
@@ -1450,4 +1454,714 @@ fn capped_soa_pool_headroom_batch_tap_isolates_required_from_50ms_stalled_option
     run_case(DeliveryPolicy::Authoritative, false);
     run_case(DeliveryPolicy::Observability, true);
     run_case(DeliveryPolicy::Authoritative, true);
+}
+
+#[test]
+fn close_fences_in_flight_debug_formatter_and_rejects_post_close_writes() {
+    struct PausedDebug {
+        entered: Arc<(Mutex<bool>, Condvar)>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl fmt::Debug for PausedDebug {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            {
+                let (mu, cv) = &*self.entered;
+                *mu.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            {
+                let (mu, cv) = &*self.release;
+                let mut released = mu.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+            }
+            f.write_str("in-flight-ok")
+        }
+    }
+
+    let pool = SoaTilePool::new(2, 4, 4, DeliveryPolicy::Authoritative);
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+    // Thread 1: first `tracing::info!` pauses inside its `Debug` formatter on
+    // the cold path (holding a privately checked-out tile + offer gate).
+    let pool_writer = Arc::clone(&pool);
+    let entered_w = Arc::clone(&entered);
+    let release_w = Arc::clone(&release);
+    let writer_handle = thread::spawn(move || {
+        reset_thread_state();
+        let subscriber = SoaTracingSubscriber::new(pool_writer, NoClock, true);
+        let dispatch = dispatcher::Dispatch::new(subscriber);
+        let paused = PausedDebug {
+            entered: entered_w,
+            release: release_w,
+        };
+        dispatcher::with_default(&dispatch, || {
+            tracing::info!(status = 200_u64, detail = ?paused);
+        });
+    });
+
+    // Wait until Thread 1 is parked inside `PausedDebug::fmt`.
+    {
+        let (mu, cv) = &*entered;
+        let mut inside = mu.lock().unwrap();
+        while !*inside {
+            inside = cv.wait(inside).unwrap();
+        }
+    }
+
+    // Thread 2: initiate `flush_and_close()` while Thread 1 is mid-format.
+    let pool_closer = Arc::clone(&pool);
+    let close_handle = thread::spawn(move || {
+        pool_closer.flush_and_close();
+    });
+
+    // Wait until admission is visibly closed across the striped gate.
+    while !pool.is_closed() {
+        thread::yield_now();
+    }
+
+    // Consumer MUST NOT observe EOF while Thread 1's in-flight write is still running.
+    assert!(
+        matches!(
+            pool.recv_tile_timeout(Duration::from_millis(10)),
+            RecvTileResult::Timeout
+        ),
+        "EOF must not be signaled while an in-flight Debug formatter is still active"
+    );
+
+    // A post-close write (both direct `emit_row` and `tracing::info!`) must be
+    // refused immediately with `Refusal::Closed` and counted as dropped.
+    let direct_site = pool.register_direct_site("test::close", "late", LEVEL_INFO);
+    let direct_res = pool.emit_row(0, 1, 0, Kind::Event, LEVEL_INFO, direct_site, false, |w| {
+        w.set_status(409);
+    });
+    assert_eq!(direct_res, Err(Refusal::Closed));
+    assert_eq!(pool.dropped_events(), 1);
+
+    {
+        reset_thread_state();
+        let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool), NoClock, true);
+        let dispatch = dispatcher::Dispatch::new(subscriber);
+        dispatcher::with_default(&dispatch, || {
+            tracing::info!(status = 409_u64, detail = "post-close-during-drain");
+        });
+    }
+    assert_eq!(pool.dropped_events(), 2);
+
+    // Release Thread 1's paused `Debug` formatter so it finishes and settles.
+    {
+        let (mu, cv) = &*release;
+        *mu.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    writer_handle.join().expect("writer thread panicked");
+    close_handle.join().expect("closer thread panicked");
+
+    // Another post-close `tracing::info!` AFTER `flush_and_close()` returned.
+    {
+        reset_thread_state();
+        let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool), NoClock, true);
+        let dispatch = dispatcher::Dispatch::new(subscriber);
+        dispatcher::with_default(&dispatch, || {
+            tracing::info!(status = 410_u64, detail = "post-close-after-eof");
+        });
+    }
+    assert_eq!(pool.dropped_events(), 3);
+
+    // Drain consumer: the in-flight first row MUST arrive BEFORE EOF, followed
+    // strictly by `None`.
+    let mut converter = SoaTileArrowConverter::new(Arc::clone(&pool), ClockCalibration::identity(0));
+    let mut batches = Vec::new();
+    while let Some(tile) = pool.recv_tile() {
+        batches.push(converter.convert(tile));
+    }
+
+    let rows = decode_batches(&batches);
+    assert_eq!(
+        rows.len(),
+        1,
+        "expected exactly the 1 in-flight row before EOF, got {rows:#?}"
+    );
+    assert_eq!(rows[0].status, Some(200));
+    assert_eq!(
+        rows[0].extra.as_deref(),
+        Some(r#"{"detail":"in-flight-ok"}"#)
+    );
+
+    // Calling `flush_all()` after EOF must yield ZERO rows.
+    pool.flush_all();
+    assert!(pool.try_recv_tile().is_none(), "no rows may appear after EOF");
+    assert!(pool.recv_tile().is_none(), "consumer must remain at EOF");
+
+    drop(batches);
+    assert_eq!(pool.in_flight_batches(), 0);
+    assert_eq!(pool.free_tiles(), 4);
+}
+
+#[test]
+fn one_tile_two_cpus_authoritative_never_deadlocks() {
+    let pool = SoaTilePool::new(2, 1, 1, DeliveryPolicy::Authoritative);
+    assert_eq!(pool.num_cpu_slots(), 2);
+    assert_eq!(pool.capacity_mode(), CapacityMode::Capped(1));
+
+    let observed_statuses = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let observed_bg = Arc::clone(&observed_statuses);
+    let consumer = spawn_arrow_consumer(
+        Arc::clone(&pool),
+        ClockCalibration::identity(0),
+        move |batch| {
+            let rows = decode_batches(&[batch]);
+            let mut dst = observed_bg.lock().unwrap();
+            for r in rows {
+                if let Some(s) = r.status {
+                    dst.push(s);
+                }
+            }
+        },
+    );
+
+    let pool_tx = Arc::clone(&pool);
+    let emitter = thread::spawn(move || {
+        reset_thread_state();
+        let subscriber = SoaTracingSubscriber::new(pool_tx, NoClock, true);
+        let dispatch = dispatcher::Dispatch::new(subscriber);
+        dispatcher::with_default(&dispatch, || {
+            #[cfg(target_os = "linux")]
+            if num_logical_cpus() >= 2 {
+                cpu_probe::pin_current_thread(&[0]).expect("pin to CPU 0");
+            }
+            tracing::info!(status = 201_u64);
+
+            #[cfg(target_os = "linux")]
+            if num_logical_cpus() >= 2 {
+                cpu_probe::pin_current_thread(&[1]).expect("pin to CPU 1");
+            }
+            let started = Instant::now();
+            tracing::info!(status = 202_u64);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "second emit on CPU 1 with Capped(1) Authoritative stalled for {elapsed:?}"
+            );
+        });
+    });
+    emitter.join().expect("emitter thread panicked");
+
+    pool.flush_and_close();
+    let stats = consumer.join().expect("consumer thread panicked");
+
+    assert_eq!(pool.dropped_events(), 0);
+    assert_eq!(stats.total_rows, 2);
+    let mut statuses = observed_statuses.lock().unwrap().clone();
+    statuses.sort_unstable();
+    assert_eq!(statuses, vec![201, 202]);
+    assert_eq!(pool.in_flight_batches(), 0);
+    assert_eq!(pool.free_tiles(), 1);
+}
+
+#[test]
+fn unwinding_debug_formatter_returns_tile_credit_without_leak() {
+    struct PanickingDebug;
+    impl fmt::Debug for PanickingDebug {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("partial-before-panic")?;
+            panic!("intentional panic inside Debug formatter");
+        }
+    }
+
+    reset_thread_state();
+    let pool = SoaTilePool::new(1, 1, 1, DeliveryPolicy::Observability);
+    let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool), NoClock, true);
+    let dispatch = dispatcher::Dispatch::new(subscriber);
+
+    // 1. Cold-path unwind on the very first row of the sole tile in `Capped(1)`.
+    let res = panic::catch_unwind(AssertUnwindSafe(|| {
+        dispatcher::with_default(&dispatch, || {
+            tracing::info!(status = 500_u64, route = "/boom", err = ?PanickingDebug);
+        });
+    }));
+    assert!(res.is_err(), "expected Debug formatter to panic");
+
+    // Sole tile credit MUST be returned cleanly (0 leaks, 0 drops, 0 active tiles).
+    assert_eq!(pool.allocated_tiles(), 1);
+    assert_eq!(pool.free_tiles(), 1, "unwinding must return checked-out tile credit");
+    assert_eq!(pool.active_slot_count(), 0);
+    assert_eq!(pool.dropped_events(), 0);
+
+    // 2. Next normal `info!` MUST succeed with 0 drops.
+    dispatcher::with_default(&dispatch, || {
+        tracing::info!(status = 200_u64, route = "/recovered", tag = "first");
+    });
+    assert_eq!(pool.dropped_events(), 0);
+
+    // 3. Hot-path unwind on row 2 of the active partial tile must roll back row 2
+    //    while preserving row 1 cleanly.
+    let res2 = panic::catch_unwind(AssertUnwindSafe(|| {
+        dispatcher::with_default(&dispatch, || {
+            tracing::info!(status = 502_u64, route = "/mid-boom", err = ?PanickingDebug);
+        });
+    }));
+    assert!(res2.is_err());
+
+    dispatcher::with_default(&dispatch, || {
+        tracing::info!(status = 201_u64, route = "/after-hot-unwind", tag = "second");
+    });
+    assert_eq!(pool.dropped_events(), 0);
+
+    pool.flush_and_close();
+    let mut converter = SoaTileArrowConverter::new(Arc::clone(&pool), ClockCalibration::identity(0));
+    let mut batches = Vec::new();
+    while let Some(tile) = pool.recv_tile() {
+        batches.push(converter.convert(tile));
+    }
+
+    let rows = decode_batches(&batches);
+    assert_eq!(rows.len(), 2, "expected only the 2 committed rows, got {rows:#?}");
+    assert_eq!(rows[0].status, Some(200));
+    assert_eq!(rows[0].route.as_deref(), Some("/recovered"));
+    assert_eq!(rows[0].extra.as_deref(), Some(r#"{"tag":"first"}"#));
+    assert_eq!(rows[1].status, Some(201));
+    assert_eq!(rows[1].route.as_deref(), Some("/after-hot-unwind"));
+    assert_eq!(rows[1].extra.as_deref(), Some(r#"{"tag":"second"}"#));
+
+    drop(batches);
+    assert_eq!(pool.in_flight_batches(), 0);
+    assert_eq!(pool.free_tiles(), 1);
+}
+
+#[test]
+fn combined_recorder_and_tap_headroom_protects_last_tile_even_with_cloned_column() {
+    #[derive(Clone, Copy, Debug)]
+    enum OptionalRetention {
+        Nothing,
+        FirstLease,
+        ClonedColumnLeaseDropped,
+    }
+
+    let run_case = |mode: OptionalRetention| {
+        reset_thread_state();
+        let pool = SoaTilePool::new(1, 3, 3, DeliveryPolicy::Observability);
+        let cfg = SoaFlightRecorderConfig {
+            pre_trigger_tiles: 8,
+            post_trigger_tiles: 0,
+            error_level_threshold: LEVEL_ERROR,
+            latency_threshold: None,
+        };
+
+        let (tap_tx, tap_rx) = batch_tap(4);
+        let required_errors = Arc::new(AtomicUsize::new(0));
+        let req_err_bg = Arc::clone(&required_errors);
+
+        let mut recorder = SoaFlightRecorder::new(
+            Arc::clone(&pool),
+            ClockCalibration::identity(0),
+            cfg,
+            headroom_batch_tap(
+                Arc::clone(&pool),
+                1,
+                move |batch: Arc<RecordBatch>| {
+                    let rows = decode_batches(&[(*batch).clone()]);
+                    let errs = rows.iter().filter(|r| r.level == LEVEL_ERROR).count();
+                    req_err_bg.fetch_add(errs, Ordering::Relaxed);
+                    // Required callback immediately releases `batch`.
+                },
+                tap_tx,
+            ),
+        )
+        .with_pool_write_headroom(1);
+
+        let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool), NoClock, true);
+        let dispatch = dispatcher::Dispatch::new(subscriber);
+
+        // 1. Flush first error into the tap.
+        dispatcher::with_default(&dispatch, || {
+            tracing::error!(status = 500_u64, route = "/err1");
+        });
+        pool.flush_all();
+        while let Some(tile) = pool.try_recv_tile() {
+            recorder.on_tile(tile);
+        }
+
+        let first_lease = tap_rx
+            .try_recv()
+            .expect("first error batch must be tapped while 2 writable tiles remain");
+
+        let mut held_lease: Option<BatchTapLease> = None;
+        let mut held_col: Option<ArrayRef> = None;
+        match mode {
+            OptionalRetention::Nothing => {
+                drop(first_lease);
+                assert_eq!(pool.in_flight_batches(), 0);
+                assert_eq!(pool.free_tiles(), 3);
+            }
+            OptionalRetention::FirstLease => {
+                held_lease = Some(first_lease);
+                assert_eq!(pool.in_flight_batches(), 1);
+                assert_eq!(pool.free_tiles(), 2);
+            }
+            OptionalRetention::ClonedColumnLeaseDropped => {
+                let col = Arc::clone(first_lease.column_by_name("stamp").unwrap());
+                drop(first_lease);
+                held_col = Some(col);
+                assert!(
+                    tap_rx.try_recv().is_err(),
+                    "no extra tap leases should be queued"
+                );
+                assert_eq!(
+                    pool.in_flight_batches(),
+                    1,
+                    "cloned ArrayRef must still keep TileGuard pinned"
+                );
+                assert_eq!(pool.free_tiles(), 2);
+            }
+        }
+
+        // 2. Emit and consume two full healthy tiles.
+        dispatcher::with_default(&dispatch, || {
+            for _tile_idx in 0..2 {
+                for _ in 0..TILE_ROWS {
+                    tracing::info!(status = 200_u64);
+                }
+                while let Some(tile) = pool.try_recv_tile() {
+                    recorder.on_tile(tile);
+                }
+            }
+
+            // Dynamic single-owner headroom MUST preserve at least 1 writable tile!
+            assert!(
+                pool.available_write_tiles() >= 1,
+                "mode={mode:?}: expected >= 1 writable tile before 2nd error, got free={}",
+                pool.free_tiles()
+            );
+
+            // 3. Emit second error.
+            tracing::error!(status = 503_u64, route = "/err2");
+        });
+
+        pool.flush_all();
+        while let Some(tile) = pool.try_recv_tile() {
+            recorder.on_tile(tile);
+        }
+        let stats = recorder.finish();
+
+        assert_eq!(
+            stats.triggers_fired, 2,
+            "mode={mode:?}: expected 2 triggers, got {stats:?}"
+        );
+        assert_eq!(
+            pool.dropped_events(),
+            0,
+            "mode={mode:?}: expected 0 drops, got {}",
+            pool.dropped_events()
+        );
+        assert_eq!(
+            required_errors.load(Ordering::Relaxed),
+            2,
+            "mode={mode:?}: required callback must receive both errors"
+        );
+
+        // Drain any remaining tapped batches and release optional handles.
+        while tap_rx.try_recv().is_ok() {}
+        drop(held_lease);
+        drop(held_col);
+        drop(tap_rx);
+
+        assert_eq!(pool.in_flight_batches(), 0, "mode={mode:?}: all tiles must unpin");
+        assert_eq!(pool.free_tiles(), 3, "mode={mode:?}: all 3 tiles must recycle");
+    };
+
+    run_case(OptionalRetention::Nothing);
+    run_case(OptionalRetention::FirstLease);
+    run_case(OptionalRetention::ClonedColumnLeaseDropped);
+}
+
+#[test]
+fn cross_pool_tile_rejected_without_corrupting_credits_or_sites() {
+    let pool_a = SoaTilePool::new(1, 1, 1, DeliveryPolicy::Observability);
+    let pool_b = SoaTilePool::new(1, 1, 1, DeliveryPolicy::Observability);
+    assert_ne!(pool_a.pool_id(), pool_b.pool_id());
+
+    // Register two distinct labels at the exact same local site index 0.
+    let charge_site = pool_a.register_direct_site("billing", "charge", LEVEL_INFO);
+    let refund_site = pool_b.register_direct_site("billing", "refund", LEVEL_INFO);
+    assert_eq!(charge_site, 0);
+    assert_eq!(refund_site, 0);
+
+    pool_a
+        .emit_row(1, 10, 0, Kind::Event, LEVEL_INFO, charge_site, false, |w| {
+            w.set_status(200);
+        })
+        .expect("pool_a emit");
+    pool_b
+        .emit_row(2, 20, 0, Kind::Event, LEVEL_INFO, refund_site, false, |w| {
+            w.set_status(201);
+        })
+        .expect("pool_b emit");
+
+    pool_a.flush_all();
+    pool_b.flush_all();
+
+    let tile_a = pool_a.try_recv_tile().expect("pool_a sealed tile");
+    let tile_b = pool_b.try_recv_tile().expect("pool_b sealed tile");
+    assert_eq!(tile_a.pool_id(), pool_a.pool_id());
+    assert_eq!(tile_b.pool_id(), pool_b.pool_id());
+    assert_eq!(pool_a.free_tiles(), 0);
+    assert_eq!(pool_a.allocated_tiles(), 1);
+    assert_eq!(pool_b.free_tiles(), 0);
+    assert_eq!(pool_b.allocated_tiles(), 1);
+
+    let mut conv_a = SoaTileArrowConverter::new(Arc::clone(&pool_a), ClockCalibration::identity(0));
+    let mut conv_b = SoaTileArrowConverter::new(Arc::clone(&pool_b), ClockCalibration::identity(0));
+
+    // Passing pool B's `refund` tile to pool A's converter MUST be rejected
+    // before interpreting sites or recycling into pool A.
+    let err = conv_a
+        .try_convert(tile_b)
+        .expect_err("cross-pool tile must be rejected by try_convert");
+    assert_eq!(err.expected_pool_id, pool_a.pool_id());
+    assert_eq!(err.actual_pool_id, pool_b.pool_id());
+    assert_eq!(conv_a.total_batches(), 0);
+    assert_eq!(pool_a.free_tiles(), 0, "pool A must remain 0 free / 1 allocated");
+    assert_eq!(pool_a.allocated_tiles(), 1);
+    assert_eq!(pool_a.in_flight_batches(), 0);
+
+    // Direct healthy-tile return into the wrong pool must also fail cleanly.
+    let err2 = pool_a
+        .try_return_healthy_tile(err.tile)
+        .expect_err("cross-pool tile must be rejected by try_return_healthy_tile");
+    assert_eq!(pool_a.free_tiles(), 0);
+    assert_eq!(pool_a.allocated_tiles(), 1);
+
+    // Returning/converting each tile with its own originating pool succeeds with
+    // exact callsite labels and credit accounting.
+    let batch_b = conv_b.try_convert(err2.tile).expect("pool B converts own tile");
+    let rows_b = decode_batches(&[batch_b]);
+    assert_eq!(rows_b.len(), 1);
+    assert_eq!(rows_b[0].callsite, "billing::refund");
+    assert_eq!(rows_b[0].status, Some(201));
+    assert_eq!(pool_b.in_flight_batches(), 0);
+    assert_eq!(pool_b.free_tiles(), 1);
+    assert_eq!(pool_b.allocated_tiles(), 1);
+
+    let batch_a = conv_a.try_convert(tile_a).expect("pool A converts own tile");
+    let rows_a = decode_batches(&[batch_a]);
+    assert_eq!(rows_a.len(), 1);
+    assert_eq!(rows_a[0].callsite, "billing::charge");
+    assert_eq!(rows_a[0].status, Some(200));
+    assert_eq!(pool_a.in_flight_batches(), 0);
+    assert_eq!(pool_a.free_tiles(), 1);
+    assert_eq!(pool_a.allocated_tiles(), 1);
+}
+
+#[test]
+fn json_escapes_control_characters_losslessly() {
+    struct RawCtrlDebug;
+    impl fmt::Debug for RawCtrlDebug {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a\u{0001}b")
+        }
+    }
+
+    reset_thread_state();
+    let pool = SoaTilePool::new(1, 4, 4, DeliveryPolicy::Authoritative);
+    let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool), NoClock, true);
+    let dispatch = dispatcher::Dispatch::new(subscriber);
+
+    let ctrl_str = "a\u{0001}b";
+    let nul_str = "nul\u{0000}end";
+    let low_ctrls = "\u{0007}\u{0008}\u{000b}\u{000c}\u{001f}";
+    let std_esc = "\n\r\t\"\\";
+
+    dispatcher::with_default(&dispatch, || {
+        tracing::info!(
+            ctrl = ctrl_str,
+            nul = nul_str,
+            low = low_ctrls,
+            std_esc = std_esc,
+            dbg_ctrl = ?RawCtrlDebug,
+        );
+    });
+
+    pool.flush_and_close();
+    let mut converter = SoaTileArrowConverter::new(Arc::clone(&pool), ClockCalibration::identity(0));
+    let tile = pool.recv_tile().expect("tile present");
+    let batch = converter.convert(tile);
+    let rows = decode_batches(&[batch]);
+    assert_eq!(rows.len(), 1);
+
+    let extra = rows[0].extra.as_deref().expect("extra JSON must be present");
+    assert!(
+        !extra.contains("a?b"),
+        "control char 0x01 must NOT be lossily replaced with '?': {extra}"
+    );
+    assert!(
+        extra.contains(r#""ctrl":"a\u0001b""#),
+        "expected \\u0001 escape in {extra}"
+    );
+    assert!(
+        extra.contains(r#""nul":"nul\u0000end""#),
+        "expected \\u0000 escape in {extra}"
+    );
+    assert!(
+        extra.contains(r#""low":"\u0007\u0008\u000b\u000c\u001f""#),
+        "expected lowercase \\u00XX escapes in {extra}"
+    );
+    assert!(
+        extra.contains(r#""std_esc":"\n\r\t\"\\""#),
+        "expected standard JSON escapes in {extra}"
+    );
+    assert!(
+        extra.contains(r#""dbg_ctrl":"a\u0001b""#),
+        "expected lossless \\u0001 debug escape in {extra}"
+    );
+}
+
+#[test]
+fn quiet_lane0_recovers_parent_across_all_three_publication_orders() {
+    #[derive(Clone, Copy, Debug)]
+    enum PubOrder {
+        ProcessBeforeClose,
+        CloseFirst,
+        RotateZeroAgeFirst,
+    }
+
+    let run_order = |order: PubOrder| {
+        let pool = SoaTilePool::new(2, 16, 16, DeliveryPolicy::Observability);
+        let batches = Arc::new(Mutex::new(Vec::<RecordBatch>::new()));
+        let batches_bg = Arc::clone(&batches);
+        let mut recorder = SoaFlightRecorder::new(
+            Arc::clone(&pool),
+            ClockCalibration::identity(0),
+            SoaFlightRecorderConfig::default(),
+            move |b| batches_bg.lock().unwrap().push(b),
+        )
+        .with_pool_trigger_sweep();
+
+        let pool_tx = Arc::clone(&pool);
+        let emitter = thread::spawn(move || {
+            reset_thread_state();
+            let subscriber = SoaTracingSubscriber::new(pool_tx, NoClock, true);
+            let dispatch = dispatcher::Dispatch::new(subscriber);
+            dispatcher::with_default(&dispatch, || {
+                #[cfg(target_os = "linux")]
+                let pin = |cpu: usize| {
+                    if num_logical_cpus() >= 2 {
+                        cpu_probe::pin_current_thread(&[cpu]).expect("pin emitter thread to CPU");
+                        assert_eq!(cpu_probe::current_cpu_id(), cpu);
+                    }
+                };
+
+                #[cfg(target_os = "linux")]
+                pin(1);
+                let request = tracing::info_span!("request", route = "/checkout");
+
+                #[cfg(target_os = "linux")]
+                pin(0);
+                tracing::error!(parent: &request, status = 503_u64);
+                for _ in 1..3 * TILE_ROWS {
+                    tracing::info!(parent: None, status = 200_u64);
+                }
+
+                #[cfg(target_os = "linux")]
+                pin(1);
+                drop(request);
+            });
+        });
+        emitter.join().expect("emitter thread panicked");
+
+        match order {
+            PubOrder::ProcessBeforeClose => {
+                while let Some(tile) = pool.try_recv_tile() {
+                    recorder.on_tile(tile);
+                }
+                pool.flush_and_close();
+                while let Some(tile) = pool.try_recv_tile() {
+                    recorder.on_tile(tile);
+                }
+            }
+            PubOrder::CloseFirst => {
+                pool.flush_and_close();
+                while let Some(tile) = pool.try_recv_tile() {
+                    recorder.on_tile(tile);
+                }
+            }
+            PubOrder::RotateZeroAgeFirst => {
+                pool.rotate_aged_tiles(Duration::ZERO);
+                while let Some(tile) = pool.try_recv_tile() {
+                    recorder.on_tile(tile);
+                }
+                pool.flush_and_close();
+                while let Some(tile) = pool.try_recv_tile() {
+                    recorder.on_tile(tile);
+                }
+            }
+        }
+
+        let stats = recorder.finish();
+
+        assert_eq!(pool.dropped_events(), 0, "order={order:?}: expected 0 drops");
+        assert_eq!(stats.triggers_fired, 1, "order={order:?}: expected 1 trigger");
+        assert_eq!(
+            stats.total_rows_ingested,
+            (3 * TILE_ROWS + 2) as u64,
+            "order={order:?}: expected all 3,074 rows ingested"
+        );
+        assert_eq!(
+            stats.unresolved_parent_links, 0,
+            "order={order:?}: expected 0 unresolved parent links"
+        );
+
+        let emitted = batches.lock().unwrap();
+        let rows = decode_batches(&emitted);
+        let open_rows: Vec<&DecodedRow> = rows
+            .iter()
+            .filter(|r| r.kind == Kind::Open as u8)
+            .collect();
+        let open_stamps: HashSet<u64> = open_rows.iter().map(|r| r.stamp).collect();
+        let error_rows: Vec<&DecodedRow> = rows.iter().filter(|r| r.level == LEVEL_ERROR).collect();
+
+        assert_eq!(error_rows.len(), 1, "order={order:?}: expected 1 exported ERROR");
+        let err = error_rows[0];
+        assert_eq!(err.status, Some(503));
+        assert_ne!(err.related, 0);
+        assert!(
+            open_stamps.contains(&err.related),
+            "order={order:?}: ERROR parent Open stamp {} missing from exported batches",
+            err.related
+        );
+        let parent_open = open_rows
+            .iter()
+            .find(|r| r.stamp == err.related)
+            .expect("parent Open row must be present");
+        assert_eq!(parent_open.route.as_deref(), Some("/checkout"));
+
+        #[cfg(target_os = "linux")]
+        if num_logical_cpus() >= 2 {
+            match order {
+                PubOrder::ProcessBeforeClose => {
+                    assert!(
+                        stats.quiet_sweep_tiles >= 1,
+                        "ProcessBeforeClose should sweep quiet CPU 1 slot"
+                    );
+                }
+                PubOrder::CloseFirst | PubOrder::RotateZeroAgeFirst => {
+                    assert!(
+                        stats.resolved_late_parent_tiles >= 1,
+                        "order={order:?}: expected late parent tile resolution from ready_queue"
+                    );
+                }
+            }
+        }
+
+        drop(emitted);
+        batches.lock().unwrap().clear();
+        assert_eq!(pool.in_flight_batches(), 0);
+    };
+
+    run_order(PubOrder::ProcessBeforeClose);
+    run_order(PubOrder::CloseFirst);
+    run_order(PubOrder::RotateZeroAgeFirst);
 }

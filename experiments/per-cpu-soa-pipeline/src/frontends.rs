@@ -495,7 +495,7 @@ fn emit_tracing_empty(
     let ts = clock.now();
     TLS_PLANS.with_borrow_mut(|cache| {
         let plan = cache.get_or_insert(pool, meta);
-        pool.emit_row(ts, stamp, related, kind, plan.level, plan.site_id, false, |_| {});
+        let _ = pool.emit_row(ts, stamp, related, kind, plan.level, plan.site_id, false, |_| {});
     });
 }
 
@@ -515,7 +515,7 @@ fn emit_tracing_fields(
     let ts = clock.now();
     TLS_PLANS.with_borrow_mut(|cache| {
         let plan = cache.get_or_insert(pool, meta);
-        pool.emit_row(
+        let _ = pool.emit_row(
             ts,
             stamp,
             related,
@@ -700,7 +700,7 @@ impl<C: Clock + 'static> Subscriber for SoaTracingSubscriber<C> {
         let follows_u64 = follows.into_u64();
         TLS_PLANS.with_borrow_mut(|cache| {
             let plan = cache.get_or_insert(&self.pool, &FOLLOWS_FROM_META);
-            self.pool.emit_row(
+            let _ = self.pool.emit_row(
                 ts,
                 stamp,
                 span.into_u64(),
@@ -942,7 +942,7 @@ where
         let stamp = next_stamp();
         TLS_PLANS.with_borrow_mut(|cache| {
             let plan = cache.get_or_insert(&self.pool, &FOLLOWS_FROM_META);
-            self.pool.emit_row(
+            let _ = self.pool.emit_row(
                 ts,
                 stamp,
                 t.key,
@@ -1148,8 +1148,16 @@ impl SoaWeaveSpan {
         let prev_parent = WEAVE_CURRENT_PARENT.with(|c| c.replace(stamp));
         with_active_direct(|sink| {
             let ts = sink.now();
-            sink.pool
-                .emit_row(ts, stamp, prev_parent, Kind::Open, level, site_id, false, |_| {});
+            let _ = sink.pool.emit_row(
+                ts,
+                stamp,
+                prev_parent,
+                Kind::Open,
+                level,
+                site_id,
+                false,
+                |_| {},
+            );
         });
         Self { stamp, prev_parent }
     }
@@ -1161,7 +1169,7 @@ impl SoaWeaveSpan {
         let prev_parent = WEAVE_CURRENT_PARENT.with(|c| c.replace(stamp));
         with_active_direct(|sink| {
             let ts = sink.now();
-            sink.pool.emit_row(
+            let _ = sink.pool.emit_row(
                 ts,
                 stamp,
                 prev_parent,
@@ -1191,7 +1199,7 @@ impl SoaWeaveSpan {
         let prev_parent = WEAVE_CURRENT_PARENT.with(|c| c.replace(stamp));
         with_active_direct(|sink| {
             let ts = sink.now();
-            sink.pool.emit_row(
+            let _ = sink.pool.emit_row(
                 ts,
                 stamp,
                 prev_parent,
@@ -1220,7 +1228,7 @@ impl Drop for SoaWeaveSpan {
         let related = self.stamp;
         with_active_direct(|sink| {
             let ts = sink.now();
-            sink.pool.emit_row(
+            let _ = sink.pool.emit_row(
                 ts,
                 next_stamp(),
                 related,
@@ -1240,8 +1248,16 @@ pub fn emit_direct_poll(site_id: u16, level: u8, kind: Kind) {
     let parent = WEAVE_CURRENT_PARENT.with(Cell::get);
     with_active_direct(|sink| {
         let ts = sink.now();
-        sink.pool
-            .emit_row(ts, next_stamp(), parent, kind, level, site_id, false, |_| {});
+        let _ = sink.pool.emit_row(
+            ts,
+            next_stamp(),
+            parent,
+            kind,
+            level,
+            site_id,
+            false,
+            |_| {},
+        );
     });
 }
 
@@ -1251,7 +1267,7 @@ pub fn emit_direct_scalar(site_id: u16, level: u8, status: u64, latency_us: u64,
     let parent = WEAVE_CURRENT_PARENT.with(Cell::get);
     with_active_direct(|sink| {
         let ts = sink.now();
-        sink.pool.emit_row(
+        let _ = sink.pool.emit_row(
             ts,
             next_stamp(),
             parent,
@@ -1282,7 +1298,7 @@ pub fn emit_direct_http(
     let parent = WEAVE_CURRENT_PARENT.with(Cell::get);
     with_active_direct(|sink| {
         let ts = sink.now();
-        sink.pool.emit_row(
+        let _ = sink.pool.emit_row(
             ts,
             next_stamp(),
             parent,
@@ -1319,7 +1335,7 @@ pub fn emit_direct_mixed(
     let parent = WEAVE_CURRENT_PARENT.with(Cell::get);
     with_active_direct(|sink| {
         let ts = sink.now();
-        sink.pool.emit_row(
+        let _ = sink.pool.emit_row(
             ts,
             next_stamp(),
             parent,

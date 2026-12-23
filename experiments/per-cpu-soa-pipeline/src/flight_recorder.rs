@@ -20,7 +20,7 @@ use crate::soa_pool::{
 };
 use arrow_array::RecordBatch;
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -28,7 +28,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use trace_event::ClockCalibration;
+use trace_event::{ClockCalibration, Kind};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -128,6 +128,8 @@ pub struct SoaFlightRecorderStats {
     pub quiet_sweep_tiles: u64,
     pub quiet_sweep_busy_slots: u64,
     pub history_headroom_evictions: u64,
+    pub resolved_late_parent_tiles: u64,
+    pub unresolved_parent_links: u64,
     pub metrics: Tier1Metrics,
 }
 
@@ -135,6 +137,7 @@ pub struct SoaFlightRecorderStats {
 pub struct SoaFlightRecorder<F: FnMut(RecordBatch)> {
     config: SoaFlightRecorderConfig,
     effective_pre_trigger_tiles: usize,
+    min_write_headroom: Option<usize>,
     pool: Arc<SoaTilePool>,
     converter: SoaTileArrowConverter,
     on_batch: F,
@@ -143,7 +146,9 @@ pub struct SoaFlightRecorder<F: FnMut(RecordBatch)> {
     manual_trigger: Option<Arc<AtomicBool>>,
     max_tile_age: Option<Duration>,
     poll_interval: Duration,
-    trigger_pool_sweep: Option<Arc<SoaTilePool>>,
+    trigger_pool_sweep: bool,
+    exported_open_stamps: HashSet<u64>,
+    unresolved_parents: HashSet<u64>,
     metrics: Tier1Metrics,
     total_rows_ingested: u64,
     tiles_ingested: u64,
@@ -154,6 +159,7 @@ pub struct SoaFlightRecorder<F: FnMut(RecordBatch)> {
     quiet_sweep_tiles: u64,
     quiet_sweep_busy_slots: u64,
     history_headroom_evictions: u64,
+    resolved_late_parent_tiles: u64,
 }
 
 impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
@@ -167,6 +173,7 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
         Self {
             config,
             effective_pre_trigger_tiles: config.pre_trigger_tiles,
+            min_write_headroom: None,
             pool,
             converter,
             on_batch,
@@ -175,7 +182,9 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
             manual_trigger: None,
             max_tile_age: None,
             poll_interval: DEFAULT_POLL_INTERVAL,
-            trigger_pool_sweep: None,
+            trigger_pool_sweep: false,
+            exported_open_stamps: HashSet::new(),
+            unresolved_parents: HashSet::new(),
             metrics: Tier1Metrics::default(),
             total_rows_ingested: 0,
             tiles_ingested: 0,
@@ -186,6 +195,7 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
             quiet_sweep_tiles: 0,
             quiet_sweep_busy_slots: 0,
             history_headroom_evictions: 0,
+            resolved_late_parent_tiles: 0,
         }
     }
 
@@ -214,31 +224,46 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
         self
     }
 
-    /// Opt in to trigger-time quiet-lane sweeping over `pool`.
+    /// Opt in to trigger-time quiet-lane sweeping over this recorder's own bound
+    /// [`SoaTilePool`].
     ///
     /// Whenever an anomaly triggers Tier-2 export, the recorder immediately
     /// calls [`SoaTilePool::take_quiet_partial_tiles`], records any contended
     /// lanes in [`SoaFlightRecorderStats::quiet_sweep_busy_slots`], and exports
     /// the swept partial tiles directly inside the triggered window before
     /// `post_trigger_tiles` from hot CPUs can crowd them out.
-    pub fn with_trigger_pool_sweep(mut self, pool: Arc<SoaTilePool>) -> Self {
-        self.trigger_pool_sweep = Some(pool);
+    pub fn with_pool_trigger_sweep(mut self) -> Self {
+        self.trigger_pool_sweep = true;
         self
     }
 
-    /// Opt in to capped-pool write-headroom protection.
+    /// Opt in to trigger-time quiet-lane sweeping over `pool`.
     ///
-    /// When `pool` uses [`CapacityMode::Capped`], caps the retained healthy
-    /// pre-trigger window to `min(pre_trigger_tiles, cap.saturating_sub(min_write_headroom))`
-    /// so retained healthy history never starves active producers of writable
-    /// tiles. Evictions forced by this ceiling increment
-    /// [`SoaFlightRecorderStats::history_headroom_evictions`].
-    pub fn with_write_headroom(
-        mut self,
-        pool: Arc<SoaTilePool>,
-        min_write_headroom: usize,
-    ) -> Self {
-        self.effective_pre_trigger_tiles = match pool.capacity_mode() {
+    /// # Panics
+    /// Panics if `pool` does not match the [`SoaTilePool`] bound to this recorder.
+    pub fn with_trigger_pool_sweep(self, pool: Arc<SoaTilePool>) -> Self {
+        assert_eq!(
+            pool.pool_id(),
+            self.pool.pool_id(),
+            "with_trigger_pool_sweep pool_id {} does not match recorder pool_id {}",
+            pool.pool_id(),
+            self.pool.pool_id(),
+        );
+        self.with_pool_trigger_sweep()
+    }
+
+    /// Opt in to dynamic capped-pool write-headroom protection derived directly
+    /// from this recorder's bound [`SoaTilePool`].
+    ///
+    /// Uses [`SoaTilePool::available_write_tiles`] as the single ground truth
+    /// across active CPU slots, ready queue, retained history, and Arrow
+    /// `Arc<TileGuard>` pins (including cloned columns whose tap lease dropped).
+    /// Whenever healthy retention would leave fewer than `min_write_headroom`
+    /// writable tiles available, oldest healthy history tiles are evicted back
+    /// to the pool and counted in [`SoaFlightRecorderStats::history_headroom_evictions`].
+    pub fn with_pool_write_headroom(mut self, min_write_headroom: usize) -> Self {
+        self.min_write_headroom = Some(min_write_headroom);
+        self.effective_pre_trigger_tiles = match self.pool.capacity_mode() {
             CapacityMode::Capped(cap) => self
                 .config
                 .pre_trigger_tiles
@@ -246,6 +271,21 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
             CapacityMode::Uncapped => self.config.pre_trigger_tiles,
         };
         self
+    }
+
+    /// Opt in to dynamic capped-pool write-headroom protection over `pool`.
+    ///
+    /// # Panics
+    /// Panics if `pool` does not match the [`SoaTilePool`] bound to this recorder.
+    pub fn with_write_headroom(self, pool: Arc<SoaTilePool>, min_write_headroom: usize) -> Self {
+        assert_eq!(
+            pool.pool_id(),
+            self.pool.pool_id(),
+            "with_write_headroom pool_id {} does not match recorder pool_id {}",
+            pool.pool_id(),
+            self.pool.pool_id(),
+        );
+        self.with_pool_write_headroom(min_write_headroom)
     }
 
     /// Effective healthy pre-trigger tile retention limit after any write-headroom clamping.
@@ -282,6 +322,8 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
             quiet_sweep_tiles: self.quiet_sweep_tiles,
             quiet_sweep_busy_slots: self.quiet_sweep_busy_slots,
             history_headroom_evictions: self.history_headroom_evictions,
+            resolved_late_parent_tiles: self.resolved_late_parent_tiles,
+            unresolved_parent_links: self.unresolved_parents.len() as u64,
             metrics: self.metrics.snapshot(),
         }
     }
@@ -344,10 +386,72 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
         anomaly
     }
 
+    #[inline]
+    fn tile_resolves_unresolved_parent(&self, tile: &SoaTileData) -> bool {
+        if self.unresolved_parents.is_empty() {
+            return false;
+        }
+        let open_kind = Kind::Open as u8;
+        let kinds = tile.kinds();
+        let stamps = tile.stamps();
+        for i in 0..tile.len() {
+            if kinds[i] == open_kind && self.unresolved_parents.contains(&stamps[i]) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cold]
+    fn track_incident_parent_links(&mut self, tile: &SoaTileData) {
+        let len = tile.len();
+        let open_kind = Kind::Open as u8;
+        let err_thresh = self.config.error_level_threshold;
+        let lat_thresh = self.config.latency_threshold;
+        let stamps = tile.stamps();
+        let related = tile.related();
+        let kinds = tile.kinds();
+        let levels = tile.levels();
+        let (lat_vals, lat_valid, lat_count) = tile.latency_us_slice();
+
+        // Pass 1: record exported Open stamps and resolve any pending parents
+        // (propagating transitively if the resolved parent itself has an unexported parent).
+        for i in 0..len {
+            if kinds[i] == open_kind {
+                let s = stamps[i];
+                self.exported_open_stamps.insert(s);
+                if self.unresolved_parents.remove(&s) {
+                    let parent_rel = related[i];
+                    if parent_rel != 0 && !self.exported_open_stamps.contains(&parent_rel) {
+                        self.unresolved_parents.insert(parent_rel);
+                    }
+                }
+            }
+        }
+
+        // Pass 2: record any anomalous row's parent `related != 0` that has not
+        // yet appeared as an exported Open stamp.
+        for i in 0..len {
+            let is_err = levels[i] >= err_thresh;
+            let is_lat = lat_thresh.is_some_and(|t| {
+                lat_count > 0
+                    && (lat_count == len || (lat_valid[i >> 3] & (1u8 << (i & 7))) != 0)
+                    && lat_vals[i] > t
+            });
+            if is_err || is_lat {
+                let rel = related[i];
+                if rel != 0 && !self.exported_open_stamps.contains(&rel) {
+                    self.unresolved_parents.insert(rel);
+                }
+            }
+        }
+    }
+
     #[cold]
     fn materialize_tile(&mut self, tile: Box<SoaTileData>) {
+        self.track_incident_parent_links(&tile);
         let rows = tile.len() as u64;
-        let batch = self.converter.seal_to_record_batch(tile);
+        let batch = self.converter.convert(tile);
         self.tiles_materialized += 1;
         self.rows_materialized += rows;
         (self.on_batch)(batch);
@@ -355,10 +459,10 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
 
     #[cold]
     fn sweep_quiet_lanes(&mut self) {
-        let Some(pool) = self.trigger_pool_sweep.as_ref() else {
+        if !self.trigger_pool_sweep {
             return;
-        };
-        let sweep = pool.take_quiet_partial_tiles();
+        }
+        let sweep = self.pool.take_quiet_partial_tiles();
         self.quiet_sweep_busy_slots += sweep.busy_slots as u64;
         for tile in sweep.tiles {
             if tile.is_empty() {
@@ -373,9 +477,30 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
         }
     }
 
+    #[inline]
+    fn enforce_dynamic_write_headroom(&mut self) {
+        let Some(min_headroom) = self.min_write_headroom else {
+            return;
+        };
+        while !self.window.is_empty() && self.pool.available_write_tiles() < min_headroom {
+            if let Some(old) = self.window.pop_front() {
+                self.pool.return_healthy_tile(old);
+                self.tiles_recycled_healthy += 1;
+                self.history_headroom_evictions += 1;
+            }
+        }
+    }
+
     /// Ingest one sealed tile from [`SoaTilePool`].
     #[inline]
     pub fn on_tile(&mut self, tile: Box<SoaTileData>) {
+        assert_eq!(
+            tile.pool_id(),
+            self.pool.pool_id(),
+            "SoaTileData originated from pool_id {}, expected recorder pool_id {}",
+            tile.pool_id(),
+            self.pool.pool_id(),
+        );
         if tile.is_empty() {
             self.pool.return_healthy_tile(tile);
             return;
@@ -406,28 +531,29 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
             return;
         }
 
-        // Steady-state healthy path: 0 Arrow RecordBatches, 0 Arc<TileGuard>!
-        let w = self.effective_pre_trigger_tiles;
-        let headroom_clamped = w < self.config.pre_trigger_tiles;
-        if w == 0 {
-            self.pool.return_healthy_tile(tile);
-            self.tiles_recycled_healthy += 1;
-            if headroom_clamped {
-                self.history_headroom_evictions += 1;
-            }
+        if self.tile_resolves_unresolved_parent(&tile) {
+            self.resolved_late_parent_tiles += 1;
+            self.materialize_tile(tile);
             return;
         }
 
+        // Steady-state healthy path: 0 Arrow RecordBatches, 0 Arc<TileGuard>!
+        let max_w = self.config.pre_trigger_tiles;
+        if max_w == 0 {
+            self.pool.return_healthy_tile(tile);
+            self.tiles_recycled_healthy += 1;
+            return;
+        }
+
+        self.enforce_dynamic_write_headroom();
         self.window.push_back(tile);
-        while self.window.len() > w {
+        while self.window.len() > max_w {
             if let Some(old) = self.window.pop_front() {
                 self.pool.return_healthy_tile(old);
                 self.tiles_recycled_healthy += 1;
-                if headroom_clamped {
-                    self.history_headroom_evictions += 1;
-                }
             }
         }
+        self.enforce_dynamic_write_headroom();
     }
 
     /// Drive this flight recorder synchronously until its backing [`SoaTilePool`]
@@ -468,13 +594,16 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
         self.finish()
     }
 
-    /// Recycle any unpinned healthy tiles remaining in the trailing window at shutdown.
+    /// Recycle any unpinned healthy tiles remaining in the trailing window at shutdown
+    /// and clear pending unresolved parent tracking after snapshotting stats.
     pub fn finish(mut self) -> SoaFlightRecorderStats {
         while let Some(tile) = self.window.pop_front() {
             self.pool.return_healthy_tile(tile);
             self.tiles_recycled_healthy += 1;
         }
-        self.stats()
+        let stats = self.stats();
+        self.unresolved_parents.clear();
+        stats
     }
 }
 

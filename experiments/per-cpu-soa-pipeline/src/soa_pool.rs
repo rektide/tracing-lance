@@ -31,7 +31,7 @@ use std::{
     panic::AssertUnwindSafe,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -55,6 +55,91 @@ const USER_ROTATE_MARK: usize = USER_STR_CAP - 1024;
 const EXTRA_ROTATE_MARK: usize = EXTRA_STR_CAP - 2048;
 
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
+
+const GATE_STRIPES: usize = 32;
+const CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
+const ACTIVE_MASK: usize = CLOSED_BIT - 1;
+
+static GATE_SHARD_SEED: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_GATE_STRIPE: usize =
+        GATE_SHARD_SEED.fetch_add(1, Ordering::Relaxed) & (GATE_STRIPES - 1);
+}
+
+#[repr(align(128))]
+struct GateStripe(AtomicUsize);
+
+struct OfferGateGuard<'a> {
+    stripe: &'a GateStripe,
+}
+
+impl Drop for OfferGateGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.stripe.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+struct CreditWaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> CreditWaiterGuard<'a> {
+    #[inline]
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for CreditWaiterGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Reason an emit into [`SoaTilePool`] was refused without writing a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Pool admission has been closed (via [`SoaTilePool::flush_and_close`]).
+    Closed,
+    /// Pool is at capacity in [`DeliveryPolicy::Observability`] mode with no writable tile.
+    Full,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => f.write_str("SoaTilePool admission is closed"),
+            Self::Full => f.write_str("SoaTilePool is full in Observability mode"),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// Error returned when a [`SoaTileData`] from one [`SoaTilePool`] is passed to
+/// a converter or recycler bound to a different pool.
+#[derive(Debug)]
+pub struct TileOriginMismatch {
+    pub expected_pool_id: u64,
+    pub actual_pool_id: u64,
+    pub tile: Box<SoaTileData>,
+}
+
+impl fmt::Display for TileOriginMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "SoaTileData (tile_id={}) originated from pool_id {}, expected pool_id {}",
+            self.tile.tile_id(),
+            self.actual_pool_id,
+            self.expected_pool_id,
+        )
+    }
+}
+
+impl std::error::Error for TileOriginMismatch {}
 
 /// Pool tile-allocation capacity mode.
 ///
@@ -343,22 +428,35 @@ fn append_json_escaped(out: &mut Vec<u8>, s: &str) {
 
 #[cold]
 fn append_json_escaped_slow(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut start = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
-        let esc: Option<&[u8]> = match b {
+        let short: Option<&[u8]> = match b {
             b'"' => Some(b"\\\""),
             b'\\' => Some(b"\\\\"),
             b'\n' => Some(b"\\n"),
             b'\r' => Some(b"\\r"),
             b'\t' => Some(b"\\t"),
-            0x00..=0x1f => Some(b"?"),
             _ => None,
         };
-        if let Some(rep) = esc {
+        if let Some(rep) = short {
             if start < i {
                 out.extend_from_slice(&bytes[start..i]);
             }
             out.extend_from_slice(rep);
+            start = i + 1;
+        } else if b < 0x20 {
+            if start < i {
+                out.extend_from_slice(&bytes[start..i]);
+            }
+            out.extend_from_slice(&[
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                HEX[(b >> 4) as usize],
+                HEX[(b & 0x0f) as usize],
+            ]);
             start = i + 1;
         }
     }
@@ -397,6 +495,7 @@ fn append_i64_decimal(out: &mut Vec<u8>, v: i64) {
 #[repr(C, align(64))]
 pub struct SoaTileData {
     tile_id: usize,
+    pool_id: u64,
 
     // Core envelope columns (64B-aligned)
     pub(crate) timestamps: Aligned<u64, TILE_ROWS>,
@@ -428,10 +527,21 @@ pub struct SoaTileData {
     scalar_bitmaps_dirty: bool,
 }
 
+impl fmt::Debug for SoaTileData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SoaTileData")
+            .field("tile_id", &self.tile_id)
+            .field("pool_id", &self.pool_id)
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
 impl SoaTileData {
-    fn new_boxed(tile_id: usize) -> Box<Self> {
+    fn new_boxed(tile_id: usize, pool_id: u64) -> Box<Self> {
         Box::new(Self {
             tile_id,
+            pool_id,
             timestamps: Aligned([0; TILE_ROWS]),
             stamps: Aligned([0; TILE_ROWS]),
             related: Aligned([0; TILE_ROWS]),
@@ -462,6 +572,11 @@ impl SoaTileData {
     }
 
     #[inline]
+    pub fn pool_id(&self) -> u64 {
+        self.pool_id
+    }
+
+    #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
@@ -476,6 +591,21 @@ impl SoaTileData {
     #[inline]
     pub fn first_row_at(&self) -> Option<Instant> {
         self.first_row_at
+    }
+
+    #[inline]
+    pub fn stamps(&self) -> &[u64] {
+        &self.stamps.0[..self.len]
+    }
+
+    #[inline]
+    pub fn related(&self) -> &[u64] {
+        &self.related.0[..self.len]
+    }
+
+    #[inline]
+    pub fn kinds(&self) -> &[u8] {
+        &self.kinds.0[..self.len]
     }
 
     #[inline]
@@ -856,6 +986,7 @@ impl PerCpuSlot {
 struct FreePoolBox {
     mu: Mutex<FreePoolState>,
     cv: Condvar,
+    credit_waiters: AtomicUsize,
 }
 
 struct FreePoolState {
@@ -898,6 +1029,8 @@ pub enum RecvTileResult {
 /// Per-CPU Direct SoA Micro-Tile Pool & Zero-Copy Arrow Recycler.
 pub struct SoaTilePool {
     pool_id: u64,
+    closed: AtomicBool,
+    gates: [GateStripe; GATE_STRIPES],
     slots: Box<[PerCpuSlot]>,
     free: FreePoolBox,
     ready: ReadyQueueBox,
@@ -937,9 +1070,10 @@ impl SoaTilePool {
             }
         };
 
+        let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
         let mut free_tiles = Vec::with_capacity(reserve);
         for id in 0..initial {
-            free_tiles.push(SoaTileData::new_boxed(id));
+            free_tiles.push(SoaTileData::new_boxed(id, pool_id));
         }
 
         // Leave all P CPU slots lazily empty (`None`): idle CPUs strand 0 tiles,
@@ -951,7 +1085,9 @@ impl SoaTilePool {
         }
 
         Arc::new(Self {
-            pool_id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
+            pool_id,
+            closed: AtomicBool::new(false),
+            gates: std::array::from_fn(|_| GateStripe(AtomicUsize::new(0))),
             slots: slots.into_boxed_slice(),
             free: FreePoolBox {
                 mu: Mutex::new(FreePoolState {
@@ -961,6 +1097,7 @@ impl SoaTilePool {
                     closed: false,
                 }),
                 cv: Condvar::new(),
+                credit_waiters: AtomicUsize::new(0),
             },
             ready: ReadyQueueBox {
                 mu: Mutex::new(ReadyQueueState {
@@ -1034,6 +1171,29 @@ impl SoaTilePool {
     #[inline]
     pub fn pool_id(&self) -> u64 {
         self.pool_id
+    }
+
+    /// Returns `true` once admission has been closed via [`Self::flush_and_close`].
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn enter_offer_gate(&self) -> Option<OfferGateGuard<'_>> {
+        let idx = THREAD_GATE_STRIPE.with(|&s| s);
+        let stripe = &self.gates[idx];
+        stripe
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if (cur & CLOSED_BIT) != 0 {
+                    None
+                } else {
+                    Some(cur + 1)
+                }
+            })
+            .ok()?;
+        Some(OfferGateGuard { stripe })
     }
 
     #[inline]
@@ -1144,14 +1304,23 @@ impl SoaTilePool {
 
     /// Acquire a fresh tile according to [`CapacityMode`] and [`DeliveryPolicy`]
     /// (never called while holding `TryLock`).
-    fn acquire_tile(&self) -> Option<Box<SoaTileData>> {
-        let mut guard = self.free.mu.lock().unwrap_or_else(|e| e.into_inner());
+    ///
+    /// Checks `closed` BEFORE popping a free tile. In [`DeliveryPolicy::Authoritative`]
+    /// mode, rotates any unlocked non-empty partial tile when both `free` and `ready`
+    /// are empty, releases the admission gate before sleeping on `free.cv`, and
+    /// re-acquires the admission gate on wakeup so `flush_and_close()` can never
+    /// deadlock or admit post-close rows.
+    fn acquire_tile<'a>(
+        &'a self,
+        mut gate: OfferGateGuard<'a>,
+    ) -> Result<(OfferGateGuard<'a>, Box<SoaTileData>), Refusal> {
         loop {
-            if let Some(tile) = guard.tiles.pop() {
-                return Some(tile);
-            }
+            let mut guard = self.free.mu.lock().unwrap_or_else(|e| e.into_inner());
             if guard.closed {
-                return None;
+                return Err(Refusal::Closed);
+            }
+            if let Some(tile) = guard.tiles.pop() {
+                return Ok((gate, tile));
             }
             let can_grow = match guard.capacity {
                 CapacityMode::Capped(max_tiles) => guard.allocated < max_tiles,
@@ -1161,17 +1330,78 @@ impl SoaTilePool {
                 let id = guard.allocated;
                 guard.allocated += 1;
                 drop(guard);
-                return Some(SoaTileData::new_boxed(id));
+                return Ok((gate, SoaTileData::new_boxed(id, self.pool_id)));
             }
             if self.policy == DeliveryPolicy::Observability {
-                return None;
+                return Err(Refusal::Full);
             }
-            guard = self.free.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            drop(guard);
+
+            // Authoritative backpressure: release our offer gate BEFORE waiting
+            // on `free.cv` so `flush_and_close()` never blocks on parked credit
+            // waiters. Also advertise a credit waiter and sweep any non-empty
+            // partial CPU slot into `ready` when `ready` is empty so a 1-tile,
+            // 2-CPU Authoritative setup never deadlocks waiting for credit only
+            // its own partial tile can release.
+            let _waiter = CreditWaiterGuard::enter(&self.free.credit_waiters);
+            drop(gate);
+
+            loop {
+                if self.is_ready_queue_empty() {
+                    self.rotate_partials_for_credit();
+                }
+                let fg = self.free.mu.lock().unwrap_or_else(|e| e.into_inner());
+                if fg.closed {
+                    return Err(Refusal::Closed);
+                }
+                if !fg.tiles.is_empty() {
+                    break;
+                }
+                let (g, _) = self
+                    .free
+                    .cv
+                    .wait_timeout(fg, Duration::from_millis(1))
+                    .unwrap_or_else(|e| e.into_inner());
+                if g.closed {
+                    return Err(Refusal::Closed);
+                }
+                if !g.tiles.is_empty() {
+                    break;
+                }
+            }
+            drop(_waiter);
+
+            gate = self.enter_offer_gate().ok_or(Refusal::Closed)?;
         }
+    }
+
+    fn is_ready_queue_empty(&self) -> bool {
+        self.ready
+            .mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue
+            .is_empty()
+    }
+
+    fn rotate_partials_for_credit(&self) -> usize {
+        let mut rotated = 0usize;
+        for slot in &self.slots {
+            if let Some(mut guard) = slot.tile.try_lock() {
+                let has_rows = guard.as_ref().is_some_and(|tile| tile.len > 0);
+                if has_rows && let Some(tile) = guard.take() {
+                    drop(guard);
+                    self.publish_tile(tile);
+                    rotated += 1;
+                }
+            }
+        }
+        rotated
     }
 
     /// Return a tile recycled from an Arrow `TileGuard::drop`.
     pub(crate) fn return_recycled_tile(&self, mut tile: Box<SoaTileData>) {
+        debug_assert_eq!(tile.pool_id(), self.pool_id);
         tile.reset();
         let mut guard = self.free.mu.lock().unwrap_or_else(|e| e.into_inner());
         guard.tiles.push(tile);
@@ -1181,18 +1411,39 @@ impl SoaTilePool {
         self.free.cv.notify_one();
     }
 
-    /// Return a healthy (unmaterialized) tile directly from `SoaFlightRecorder`
-    /// without touching `in_flight_batches` or `Arc<TileGuard>`.
-    pub fn return_healthy_tile(&self, mut tile: Box<SoaTileData>) {
+    /// Checked version of [`Self::return_healthy_tile`] verifying tile origin.
+    pub fn try_return_healthy_tile(
+        &self,
+        mut tile: Box<SoaTileData>,
+    ) -> Result<(), TileOriginMismatch> {
+        if tile.pool_id() != self.pool_id {
+            return Err(TileOriginMismatch {
+                expected_pool_id: self.pool_id,
+                actual_pool_id: tile.pool_id(),
+                tile,
+            });
+        }
         tile.reset();
         let mut guard = self.free.mu.lock().unwrap_or_else(|e| e.into_inner());
         guard.tiles.push(tile);
         drop(guard);
         self.recycled_tiles.fetch_add(1, Ordering::Release);
         self.free.cv.notify_one();
+        Ok(())
+    }
+
+    /// Return a healthy (unmaterialized) tile directly from `SoaFlightRecorder`
+    /// without touching `in_flight_batches` or `Arc<TileGuard>`.
+    ///
+    /// # Panics
+    /// Panics if `tile` originated from a different [`SoaTilePool`].
+    pub fn return_healthy_tile(&self, tile: Box<SoaTileData>) {
+        self.try_return_healthy_tile(tile)
+            .expect("SoaTileData origin mismatch in SoaTilePool::return_healthy_tile");
     }
 
     fn return_unused_tile(&self, mut tile: Box<SoaTileData>) {
+        debug_assert_eq!(tile.pool_id(), self.pool_id);
         tile.reset();
         let mut guard = self.free.mu.lock().unwrap_or_else(|e| e.into_inner());
         guard.tiles.push(tile);
@@ -1277,15 +1528,54 @@ impl SoaTilePool {
         }
     }
 
-    /// Flush all partial tiles across all `P` per-CPU slots and signal consumer EOF.
+    /// Close admission across all 32 stripes, fence all in-flight writes (such as
+    /// active `Debug` formatters), flush all partial per-CPU tiles, and ONLY THEN
+    /// signal consumer EOF.
+    ///
+    /// Once `flush_and_close()` returns, zero post-close writes can succeed (they
+    /// return `Err(Refusal::Closed)` and count drops) and zero rows can appear
+    /// after EOF.
     pub fn flush_and_close(&self) {
-        self.flush_all();
+        // 1. Refuse all new offers across all 32 stripes and wake credit waiters.
+        self.closed.store(true, Ordering::Release);
+        for stripe in &self.gates {
+            stripe.0.fetch_or(CLOSED_BIT, Ordering::SeqCst);
+        }
         {
             let mut fg = self.free.mu.lock().unwrap_or_else(|e| e.into_inner());
             fg.closed = true;
             drop(fg);
             self.free.cv.notify_all();
         }
+
+        // 2. Wait until every in-flight offer (including active Debug formatters)
+        //    has finished installing/publishing or rolling back its tile.
+        let mut spins = 0u32;
+        loop {
+            let mut any_active = false;
+            for stripe in &self.gates {
+                if (stripe.0.load(Ordering::Acquire) & ACTIVE_MASK) != 0 {
+                    any_active = true;
+                    break;
+                }
+            }
+            if !any_active {
+                break;
+            }
+            spins = spins.saturating_add(1);
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else if spins < 256 {
+                thread::yield_now();
+            } else {
+                thread::sleep(Duration::from_micros(50));
+            }
+        }
+
+        // 3. Flush all remaining partial CPU slots into `ready_queue`.
+        self.flush_all();
+
+        // 4. Signal consumer EOF ONLY after all in-flight rows are published.
         {
             let mut rg = self.ready.mu.lock().unwrap_or_else(|e| e.into_inner());
             rg.closed = true;
@@ -1354,6 +1644,11 @@ impl SoaTilePool {
     }
 
     /// Core hot-path row emission directly into the current CPU's active SoA tile.
+    ///
+    /// Returns `Err(Refusal::Closed)` once admission is closed or
+    /// `Err(Refusal::Full)` if all tiles are in use under
+    /// [`DeliveryPolicy::Observability`], incrementing [`Self::dropped_events`]
+    /// on every refusal.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn emit_row<F>(
@@ -1366,9 +1661,15 @@ impl SoaTilePool {
         site_id: u16,
         skip_if_empty: bool,
         fill: F,
-    ) where
+    ) -> Result<(), Refusal>
+    where
         F: FnOnce(&mut RowWriter<'_>),
     {
+        let Some(gate) = self.enter_offer_gate() else {
+            self.dropped_events.fetch_add(1, Ordering::Relaxed);
+            return Err(Refusal::Closed);
+        };
+
         let n = self.slots.len();
         let cpu = cpu_probe::current_cpu_id() % n;
 
@@ -1380,16 +1681,20 @@ impl SoaTilePool {
                     RowWriter::begin(tile, timestamp, stamp, related, kind, level, site_id);
                 fill(&mut writer);
                 writer.commit(skip_if_empty);
-                if tile.needs_rotate() {
+                if tile.needs_rotate()
+                    || (tile.len > 0 && self.free.credit_waiters.load(Ordering::Acquire) > 0)
+                {
                     let full = guard.take().unwrap();
                     drop(guard);
                     self.publish_tile(full);
                 }
-                return;
+                drop(gate);
+                return Ok(());
             }
             let prev = guard.take();
             drop(guard);
-            self.emit_after_rotate(
+            return self.emit_after_rotate(
+                gate,
                 cpu,
                 prev,
                 timestamp,
@@ -1401,10 +1706,10 @@ impl SoaTilePool {
                 skip_if_empty,
                 fill,
             );
-            return;
         }
 
         self.emit_contended(
+            gate,
             cpu,
             timestamp,
             stamp,
@@ -1414,14 +1719,15 @@ impl SoaTilePool {
             site_id,
             skip_if_empty,
             fill,
-        );
+        )
     }
 
     /// Cold path when a thread was preempted mid-row on CPU `cpu`: probe neighbor slots.
     #[cold]
     #[allow(clippy::too_many_arguments)]
-    fn emit_contended<F>(
-        &self,
+    fn emit_contended<'a, F>(
+        &'a self,
+        gate: OfferGateGuard<'a>,
         start_cpu: usize,
         timestamp: u64,
         stamp: u64,
@@ -1431,7 +1737,8 @@ impl SoaTilePool {
         site_id: u16,
         skip_if_empty: bool,
         fill: F,
-    ) where
+    ) -> Result<(), Refusal>
+    where
         F: FnOnce(&mut RowWriter<'_>),
     {
         self.slot_contention_fallbacks
@@ -1451,16 +1758,20 @@ impl SoaTilePool {
                         RowWriter::begin(tile, timestamp, stamp, related, kind, level, site_id);
                     fill(&mut writer);
                     writer.commit(skip_if_empty);
-                    if tile.needs_rotate() {
+                    if tile.needs_rotate()
+                        || (tile.len > 0 && self.free.credit_waiters.load(Ordering::Acquire) > 0)
+                    {
                         let full = guard.take().unwrap();
                         drop(guard);
                         self.publish_tile(full);
                     }
-                    return;
+                    drop(gate);
+                    return Ok(());
                 }
                 let prev = guard.take();
                 drop(guard);
-                self.emit_after_rotate(
+                return self.emit_after_rotate(
+                    gate,
                     start_cpu,
                     prev,
                     timestamp,
@@ -1472,7 +1783,6 @@ impl SoaTilePool {
                     skip_if_empty,
                     fill,
                 );
-                return;
             }
         }
 
@@ -1488,16 +1798,21 @@ impl SoaTilePool {
                             RowWriter::begin(tile, timestamp, stamp, related, kind, level, site_id);
                         fill(&mut writer);
                         writer.commit(skip_if_empty);
-                        if tile.needs_rotate() {
+                        if tile.needs_rotate()
+                            || (tile.len > 0
+                                && self.free.credit_waiters.load(Ordering::Acquire) > 0)
+                        {
                             let full = guard.take().unwrap();
                             drop(guard);
                             self.publish_tile(full);
                         }
-                        return;
+                        drop(gate);
+                        return Ok(());
                     }
                     let prev = guard.take();
                     drop(guard);
-                    self.emit_after_rotate(
+                    return self.emit_after_rotate(
+                        gate,
                         idx,
                         prev,
                         timestamp,
@@ -1509,7 +1824,6 @@ impl SoaTilePool {
                         skip_if_empty,
                         fill,
                     );
-                    return;
                 }
             }
             spins += 1;
@@ -1522,11 +1836,13 @@ impl SoaTilePool {
     }
 
     /// Cold path (~1 in 1,024 rows): publish sealed tile, acquire fresh tile
-    /// outside `TryLock` (zero deadlock under backpressure!), write row, install.
+    /// outside `TryLock` (zero deadlock under backpressure!), write row under an
+    /// unwind-safe RAII guard, install or publish.
     #[cold]
     #[allow(clippy::too_many_arguments)]
-    fn emit_after_rotate<F>(
-        &self,
+    fn emit_after_rotate<'a, F>(
+        &'a self,
+        gate: OfferGateGuard<'a>,
         preferred_slot: usize,
         prev: Option<Box<SoaTileData>>,
         timestamp: u64,
@@ -1537,7 +1853,8 @@ impl SoaTilePool {
         site_id: u16,
         skip_if_empty: bool,
         fill: F,
-    ) where
+    ) -> Result<(), Refusal>
+    where
         F: FnOnce(&mut RowWriter<'_>),
     {
         if let Some(t) = prev {
@@ -1548,30 +1865,50 @@ impl SoaTilePool {
             }
         }
 
-        let Some(mut tile) = self.acquire_tile() else {
-            self.dropped_events.fetch_add(1, Ordering::Relaxed);
-            return;
+        let (_gate, tile) = match self.acquire_tile(gate) {
+            Ok(pair) => pair,
+            Err(refusal) => {
+                self.dropped_events.fetch_add(1, Ordering::Relaxed);
+                return Err(refusal);
+            }
         };
 
+        let mut checked_out = CheckedOutTile::new(self, preferred_slot, tile);
         {
-            let mut writer =
-                RowWriter::begin(&mut tile, timestamp, stamp, related, kind, level, site_id);
+            let mut writer = RowWriter::begin(
+                checked_out.tile_mut(),
+                timestamp,
+                stamp,
+                related,
+                kind,
+                level,
+                site_id,
+            );
             fill(&mut writer);
             writer.commit(skip_if_empty);
         }
 
+        let tile = checked_out.into_inner();
         if tile.len == 0 {
             self.return_unused_tile(tile);
-            return;
+            return Ok(());
         }
-        if tile.needs_rotate() {
+        if tile.needs_rotate()
+            || self.is_closed()
+            || self.free.credit_waiters.load(Ordering::Acquire) > 0
+        {
             self.publish_tile(tile);
-            return;
+            return Ok(());
         }
         self.install_or_publish(preferred_slot, tile);
+        Ok(())
     }
 
     fn install_or_publish(&self, preferred_slot: usize, tile: Box<SoaTileData>) {
+        if self.is_closed() || self.free.credit_waiters.load(Ordering::Acquire) > 0 {
+            self.publish_tile(tile);
+            return;
+        }
         let n = self.slots.len();
         for step in 0..n {
             let idx = (preferred_slot + step) % n;
@@ -1585,6 +1922,49 @@ impl SoaTilePool {
         // All P CPU slots already hold active tiles; publish this tile directly
         // so active tiles stay strictly <= P and zero events are ever lost.
         self.publish_tile(tile);
+    }
+}
+
+/// Unwind-safe RAII checkout guard for a [`SoaTileData`] held outside any CPU
+/// slot lock during cold-path row formatting.
+struct CheckedOutTile<'a> {
+    pool: &'a SoaTilePool,
+    preferred_slot: usize,
+    tile: Option<Box<SoaTileData>>,
+}
+
+impl<'a> CheckedOutTile<'a> {
+    #[inline]
+    fn new(pool: &'a SoaTilePool, preferred_slot: usize, tile: Box<SoaTileData>) -> Self {
+        Self {
+            pool,
+            preferred_slot,
+            tile: Some(tile),
+        }
+    }
+
+    #[inline]
+    fn tile_mut(&mut self) -> &mut SoaTileData {
+        self.tile.as_deref_mut().expect("checked-out tile present")
+    }
+
+    #[inline]
+    fn into_inner(mut self) -> Box<SoaTileData> {
+        self.tile.take().expect("checked-out tile present")
+    }
+}
+
+impl Drop for CheckedOutTile<'_> {
+    fn drop(&mut self) {
+        if let Some(tile) = self.tile.take() {
+            if tile.len == 0 {
+                self.pool.return_unused_tile(tile);
+            } else if self.pool.is_closed() || tile.needs_rotate() {
+                self.pool.publish_tile(tile);
+            } else {
+                self.pool.install_or_publish(self.preferred_slot, tile);
+            }
+        }
     }
 }
 
@@ -1693,8 +2073,19 @@ impl SoaTileArrowConverter {
         Arc::clone(&self.cached_callsite_values)
     }
 
-    /// Convert a sealed tile into a zero-copy Arrow [`RecordBatch`].
-    pub fn seal_to_record_batch(&mut self, mut tile: Box<SoaTileData>) -> RecordBatch {
+    /// Checked zero-copy conversion verifying `tile.pool_id() == self.pool.pool_id()`
+    /// BEFORE interpreting `site_ids` or binding tile recycling to this converter's pool.
+    pub fn try_convert(
+        &mut self,
+        mut tile: Box<SoaTileData>,
+    ) -> Result<RecordBatch, TileOriginMismatch> {
+        if tile.pool_id() != self.pool.pool_id() {
+            return Err(TileOriginMismatch {
+                expected_pool_id: self.pool.pool_id(),
+                actual_pool_id: tile.pool_id(),
+                tile,
+            });
+        }
         let len = tile.len;
         assert!(len > 0 && len <= TILE_ROWS);
 
@@ -1827,7 +2218,21 @@ impl SoaTileArrowConverter {
         let batch = RecordBatch::try_new(self.schema.clone(), cols).expect("valid zero-copy batch");
         self.total_rows += len;
         self.total_batches += 1;
-        batch
+        Ok(batch)
+    }
+
+    /// Convert a sealed tile into a zero-copy Arrow [`RecordBatch`].
+    ///
+    /// # Panics
+    /// Panics if `tile` originated from a different [`SoaTilePool`].
+    pub fn convert(&mut self, tile: Box<SoaTileData>) -> RecordBatch {
+        self.try_convert(tile)
+            .expect("SoaTileData origin mismatch in SoaTileArrowConverter")
+    }
+
+    /// Alias for [`Self::convert`]: convert a sealed tile into a zero-copy Arrow [`RecordBatch`].
+    pub fn seal_to_record_batch(&mut self, tile: Box<SoaTileData>) -> RecordBatch {
+        self.convert(tile)
     }
 }
 
