@@ -7,7 +7,7 @@ status: advisory
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-22 }
 updated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-23 }
 sources:
-  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Test cross-CPU recording, capture the toolkit and delivery requirements and frame a continuation about composing several offerings' }
+  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Test cross-CPU recording, capture toolkit requirements and prepare the integration discussion from the as-is check-in' }
   - { resource: 'opencode://ses_d606535a8ffeMB7fnzR728oj3V', title: 'Sol identified the original delivery and ordering direction and mapped the research sessions' }
   - { resource: 'opencode://ses_d95fc2336ffe3r3JviH4YMLLQv', title: 'Messages 1479–1481: quiet writers, 100% acceptance goal, deterministic block grants over neighbor probing' }
   - { resource: 'opencode://ses_de8eae350ffelJDroAHGGr9FHe', title: 'Messages 237–239: persisted WAL as the restart point for the systemd journal use case' }
@@ -200,8 +200,11 @@ rules. Those differences can justify separate libraries and ready-to-use
 combinations. Users should be able to start with one and replace a part
 without having to construct every layer themselves.
 
-The [root Cargo workspace](../../Cargo.toml) and the standalone trials are
-in the same checkout. Integration already runs in one direction: the
+**Starting point after the as-is check-in:** use the seven crates in the
+[root Cargo workspace](../../Cargo.toml) and both experiment waves in this
+checkout as the comparison baseline. The check-in preserves the alternatives;
+the experiments still have independent Cargo workspaces. Integration already
+runs in one direction: the
 [zonal trial](../../experiments/zonal-compio-lanes/Cargo.toml) uses the actual
 lease and Arrow crates; the [columnar trial](../../experiments/per-cpu-soa-pipeline/Cargo.toml)
 shares event, capture and clock code but owns its tile lifecycle.
@@ -228,11 +231,11 @@ The saved Antigravity conversation is **Rseq And Allocator Experiments**.
 From `~/src/tracing-lance`, run `agy --conversation 93066a9d-27db-40c8-ba01-7b5702285c03`.
 Here is the next turn I'd give it:
 
-> Read `design/architecture/crossroads0.gpt63a.md` and the two-CPU
-> counterexample in `design/architecture/quiet-lane0.gpt63a.md`. Since our
-> last turn I've clarified that ordinary `tracing` must support complete
-> flight recording. Native emitters are welcome too. Both backpressure and
-> uncapped growth to OOM must be available.
+> Start from the as-is check-in of the seven-crate rewrite and both experiment
+> waves. Read `design/architecture/crossroads0.gpt63a.md` and the two-CPU
+> counterexample in `design/architecture/quiet-lane0.gpt63a.md`. Ordinary
+> `tracing` must support complete flight recording. Native emitters are
+> welcome too. Both backpressure and uncapped growth to OOM must be available.
 >
 > We're building a composable toolkit. I want several useful offerings while
 > we learn, with room to prune later. Sketch what someone could assemble
@@ -245,9 +248,10 @@ Here is the next turn I'd give it:
 > consumer holds an old batch. Who can see the event, who owns the memory,
 > and when is the recording complete? What changes with a sidecar?
 >
-> Recommend one small integration experiment, the evidence that would keep
-> both designs useful, and what would make one redundant. Keep this turn to
-> a short design discussion in chat.
+> Propose the first shared recording exercise against both implementations.
+> What can we check identically without forcing a common batch type? Which
+> piece would you share first, and what evidence would justify keeping both
+> offerings or retiring one? Keep this turn to a short design discussion in chat.
 
 ## What the numbers change
 
