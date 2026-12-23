@@ -1,0 +1,21 @@
+[package]
+name = "tls-lease"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+arrayvec = "=0.7.9"
+boxcar = "=0.2.14"
+libc = "=0.2.191"
+rtrb = "=0.4.1"
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry"] }
+try-lock = "=0.2.5"
+
+[dev-dependencies]
+cpu-time = "=1.0.0"
+tls-batch = { path = "../tls-batch" }
+tls-grants = { path = "../tls-grants" }
