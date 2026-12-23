@@ -1,0 +1,12 @@
+[package]
+name = "trace-metrics"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+trace-event.workspace = true
+trace-lease.workspace = true
+
+[lints]
+workspace = true
