@@ -55,13 +55,15 @@ fn main() {
         sc.ex1.col_spread.actual_slots,
     );
     println!(
-        "| **Ex1b** 4,080-row burst, 1 pinned CPU, reader stopped | {} ({}/4080, {} drops) | {} ({}/4080, {} drops; idle CPU slots strand tiles) |",
+        "| **Ex1b** 4,080-row burst, 1 pinned CPU, reader stopped | {} ({}/4080, {} drops) | {} ({}/4080, {} drops; actual {} slots, {} idle tiles stranded) |",
         pass_fail(sc.ex1.row_concentrated.stopped_reader_report.complete),
         sc.ex1.row_concentrated.first_attempt_admitted,
         sc.ex1.row_concentrated.stopped_reader_drops,
         pass_fail(sc.ex1.col_concentrated.stopped_reader_report.complete),
         sc.ex1.col_concentrated.first_attempt_admitted,
         sc.ex1.col_concentrated.stopped_reader_drops,
+        sc.ex1.col_concentrated.actual_slots,
+        sc.ex1.col_concentrated.idle_tiles_stranded,
     );
     println!(
         "| **Ex1c** Eventual delivery with active reader (`Authoritative`) | {} ({}/4080, 0 drops) | {} ({}/4080, 0 drops) |",
@@ -77,13 +79,18 @@ fn main() {
         sc.ex1.col_concentrated.eventual_admitted,
     );
     println!(
-        "| **Ex2** Slow optional export / pinned `ArrayRef` (50 ms) | FanOut **BLOCKS** required ({} rows during stall, worst emit {:.1} ms); held `ArrayRef` pins 0 blocks | 1 pinned `ArrayRef` pins {} KiB (required progresses {}); 4 pinned `ArrayRef`s exhaust pool ({:.1} ms Auth stall / {} Obs drops) |",
+        "| **Ex2** Slow optional export / pinned `ArrayRef` (50 ms) | FanOut **BLOCKS** required ({} rows during stall, worst emit {:.1} ms); held `ArrayRef` pins 0 blocks | Capped(4): 1 pinned `ArrayRef` pins {} KiB (required progresses {}); 4 pinned `ArrayRef`s exhaust pool ({:.1} ms Auth stall / {} Obs drops); Uncapped: {} ({} rows during hold, {:.1} ms worst emit, {} drops, recycled={}) |",
         sc.ex2.row_fanout.required_rows_during_stall,
         sc.ex2.row_fanout.worst_emitter_delay_ms,
         sc.ex2.col_partial_pin.pinned_tile_bytes / 1024,
         sc.ex2.col_partial_pin.required_rows_during_hold,
         sc.ex2.col_exhaust_auth.worst_emitter_delay_ms,
         sc.ex2.col_exhaust_obs.dropped_events,
+        pass_fail(sc.ex2.col_exhaust_uncapped.completeness.complete),
+        sc.ex2.col_exhaust_uncapped.required_rows_during_hold,
+        sc.ex2.col_exhaust_uncapped.worst_emitter_delay_ms,
+        sc.ex2.col_exhaust_uncapped.dropped_events,
+        sc.ex2.col_exhaust_uncapped.recycled_all_after_release,
     );
     println!(
         "| **Ex3a** Stalled required consumer (30 ms, capped `Authoritative`) | {} (blocked {:.1} ms, {}/{}, {} drops) | {} (blocked {:.1} ms, {}/{}, {} drops) |",
@@ -99,7 +106,7 @@ fn main() {
         sc.ex3.capped_col.drops,
     );
     println!(
-        "| **Ex3b** >1,024-block backlog stress (20,000 rows + spill, reader stopped) | Capped `max=1024`: {} ({}/20000, {} drops); Uncapped: {} ({}/20000, {} drops, {} blocks / {} segs, wave2 reuse={:?}) | {} ({}/20000, {} drops, {} tiles / {} KiB; requires finite `max_tiles`) |",
+        "| **Ex3b** >1,024-block backlog stress (20,000 rows + spill, reader stopped) | Capped `max=1024`: {} ({}/20000, {} drops); Uncapped: {} ({}/20000, {} drops, {} blocks / {} segs, wave2 reuse={:?}) | Capped `max=2048`: {} ({}/20000, {} drops, {} tiles); Uncapped `new_uncapped(4, 2)`: {} ({}/20000, {} drops, {} tiles / {} KiB, wave2 reuse={:?}) |",
         pass_fail(sc.ex3.capped_1024_row.completeness.complete),
         sc.ex3.capped_1024_row.admitted_before_resume,
         sc.ex3.capped_1024_row.drops,
@@ -109,14 +116,19 @@ fn main() {
         sc.ex3.uncapped_row.peak_units_allocated,
         sc.ex3.uncapped_row.directory_segments,
         sc.ex3.uncapped_row.second_wave_reused_cleanly,
+        pass_fail(sc.ex3.capped_2048_col.completeness.complete),
+        sc.ex3.capped_2048_col.admitted_before_resume,
+        sc.ex3.capped_2048_col.drops,
+        sc.ex3.capped_2048_col.peak_units_allocated,
         pass_fail(sc.ex3.uncapped_col.completeness.complete),
         sc.ex3.uncapped_col.admitted_before_resume,
         sc.ex3.uncapped_col.drops,
         sc.ex3.uncapped_col.peak_units_allocated,
         sc.ex3.uncapped_col.peak_bytes_estimate / 1024,
+        sc.ex3.uncapped_col.second_wave_reused_cleanly,
     );
     println!(
-        "| **Ex3c** Strict typed value fidelity (`status = -3_i64`, `custom_neg = -99_i64`) | {} w/ `i64` schema ({} mismatches); {} w/ `status:u64` schema ({} mismatches; decoded `status={:?}` in `extra`) | {} ({} mismatch: `status=-3_i64` coerced to `U64(0)`) |",
+        "| **Ex3c** Strict typed value fidelity (`status = -3_i64`, `custom_neg = -99_i64`) | {} w/ `i64` schema ({} mismatches); {} w/ `status:u64` schema ({} mismatches; decoded `status={:?}` in `extra`) | {} ({} mismatches; typed `status` NULL={:?}, `status={:?}` & `custom_neg={:?}` lossless in `extra`) |",
         pass_fail(sc.ex3.fidelity_row_lossless_schema.completeness.complete),
         sc.ex3.fidelity_row_lossless_schema.completeness.field_mismatches,
         pass_fail(sc.ex3.fidelity_row_matching_soa_schema.completeness.complete),
@@ -124,6 +136,9 @@ fn main() {
         sc.ex3.fidelity_row_matching_soa_schema.observed_fields.get("status"),
         pass_fail(sc.ex3.fidelity_col.completeness.complete),
         sc.ex3.fidelity_col.completeness.field_mismatches,
+        sc.ex3.fidelity_col.typed_status_col_null,
+        sc.ex3.fidelity_col.observed_fields.get("status"),
+        sc.ex3.fidelity_col.observed_fields.get("custom_neg"),
     );
     println!(
         "| **Ex4a** Two-CPU quiet-lane migration (complete recording) | {} ({}/3074, open={}, err={}, close={}, broken={}) | {} ({}/3074, open={}, err={}, close={}, broken={}) |",
@@ -149,7 +164,7 @@ fn main() {
         sc.ex4.col_complete.broken_parent_links,
     );
     println!(
-        "| **Ex4a** Two-CPU quiet-lane migration (triggered flight recorder) | {} (exported {}, error parent found={}, broken={}) | {} w/o flush (exported {}, parent found={}, broken={}); {} w/ flush-on-move |",
+        "| **Ex4a** Two-CPU quiet-lane migration (triggered flight recorder) | {} (exported {}, error parent found={}, broken={}) | Default: {} (exported {}, parent found={}, broken={}); Flush-on-move: {}; Opt-in `trigger_pool_sweep`: {} (0 manual flushes, exported {}, parent found={}, broken={}) |",
         pass_fail(
             sc.ex4.row_triggered.error_parent_found && sc.ex4.row_triggered.broken_parent_links == 0
         ),
@@ -167,9 +182,16 @@ fn main() {
             sc.ex4.col_triggered_flush_on_move.error_parent_found
                 && sc.ex4.col_triggered_flush_on_move.broken_parent_links == 0
         ),
+        pass_fail(
+            sc.ex4.col_triggered_sweep.error_parent_found
+                && sc.ex4.col_triggered_sweep.broken_parent_links == 0
+        ),
+        sc.ex4.col_triggered_sweep.exported_rows,
+        sc.ex4.col_triggered_sweep.error_parent_found,
+        sc.ex4.col_triggered_sweep.broken_parent_links,
     );
     println!(
-        "| **Ex4b** Lone `ERROR` visibility without explicit flush (50 ms window) | Default (`max_batch_age=None`): Transport {} ({:?} us), Arrow[64] {}; Opt-in (`max_batch_age=10ms`): Arrow[64] {} ({:?} us, {} row) | Transport & Arrow: {} (invisible until `flush_all()`) |",
+        "| **Ex4b** Lone `ERROR` visibility without explicit flush (50 ms window) | Default (`max_batch_age=None`): Transport {} ({:?} us), Arrow[64] {}; Opt-in (`max_batch_age=10ms`): Arrow[64] {} ({:?} us, {} row) | Default (no `max_tile_age`): {}; Opt-in (`max_tile_age=10ms`): {} ({:?} us, {} row) |",
         pass_fail(sc.ex4.lone_error_row.transport_visible_without_flush),
         sc.ex4.lone_error_row.transport_latency_us,
         pass_fail(sc.ex4.lone_error_row.arrow_batch_visible_without_flush),
@@ -177,6 +199,28 @@ fn main() {
         sc.ex4.lone_error_row_max_age.arrow_batch_latency_us,
         sc.ex4.lone_error_row_max_age.rows_before_flush,
         pass_fail(sc.ex4.lone_error_col.transport_visible_without_flush),
+        pass_fail(sc.ex4.lone_error_col_max_age.arrow_batch_visible_without_flush),
+        sc.ex4.lone_error_col_max_age.arrow_batch_latency_us,
+        sc.ex4.lone_error_col_max_age.rows_before_flush,
+    );
+    println!(
+        "| **Ex4d** `quiet-lane0` Control #3 (`Capped(3)`, `pre_window=8`) | N/A (Row `EventSlot` flight recorder copies out of pool) | Default: {} ({}/3073 ingested, {} drop, {} trigger, ERROR={}); Opt-in `with_write_headroom(pool, 1)`: {} ({}/3073 ingested, {} drops, {} trigger, ERROR={}) |",
+        pass_fail(
+            sc.ex4.col_headroom_default.dropped_events == 0
+                && sc.ex4.col_headroom_default.error_exported
+        ),
+        sc.ex4.col_headroom_default.total_ingested,
+        sc.ex4.col_headroom_default.dropped_events,
+        sc.ex4.col_headroom_default.triggers_fired,
+        sc.ex4.col_headroom_default.error_exported,
+        pass_fail(
+            sc.ex4.col_headroom_protected.dropped_events == 0
+                && sc.ex4.col_headroom_protected.error_exported
+        ),
+        sc.ex4.col_headroom_protected.total_ingested,
+        sc.ex4.col_headroom_protected.dropped_events,
+        sc.ex4.col_headroom_protected.triggers_fired,
+        sc.ex4.col_headroom_protected.error_exported,
     );
     println!(
         "| **Ex4c** Forced gap check (drop middle row & drop `Open`) | {} (mid complete={}, missing={}; open broken={}) | {} (mid complete={}, missing={}; open broken={}) |",
@@ -228,19 +272,22 @@ fn main() {
         &sc.ex2.col_partial_pin,
         &sc.ex2.col_exhaust_auth,
         &sc.ex2.col_exhaust_obs,
+        &sc.ex2.col_exhaust_uncapped,
     ] {
         println!(
-            "| {} | {} | {} B ({} opt / {} peak in-flight) | {} B | {} rows | {:.2} | {} | {} |",
+            "| {} | {} | {} B ({} opt / {} peak in-flight, {} pool tiles) | {} B | {} rows | {:.2} | {} | {} (recycled={}) |",
             c.label,
             c.policy,
             c.pinned_tile_bytes,
             c.optional_pinned_tiles,
             c.peak_in_flight_tiles,
+            c.pool_tiles,
             c.logical_array_bytes,
             c.required_rows_during_hold,
             c.worst_emitter_delay_ms,
             c.dropped_events,
             pass_fail(c.completeness.complete),
+            c.recycled_all_after_release,
         );
     }
 
@@ -295,7 +342,18 @@ fn main() {
         pass_fail(sc.ex3.uncapped_row.completeness.complete),
     );
     println!(
-        "| 3b Uncapped stress (+spill) | {} | {} tiles | {} KiB | {}/{} | {} | {} | {} |",
+        "| 3b Bounded control (+spill) | {} | {} tiles | {} KiB | {}/{} | {} | {} | {} |",
+        sc.ex3.capped_2048_col.assembly,
+        sc.ex3.capped_2048_col.peak_units_allocated,
+        sc.ex3.capped_2048_col.peak_bytes_estimate / 1024,
+        sc.ex3.capped_2048_col.admitted_before_resume,
+        sc.ex3.capped_2048_col.total_emitted,
+        sc.ex3.capped_2048_col.drops,
+        sc.ex3.capped_2048_col.recycled_all_after_drain,
+        pass_fail(sc.ex3.capped_2048_col.completeness.complete),
+    );
+    println!(
+        "| 3b Uncapped stress (+spill) | {} | {} tiles | {} KiB | {}/{} | {} | {} (wave2 reuse={:?}) | {} |",
         sc.ex3.uncapped_col.assembly,
         sc.ex3.uncapped_col.peak_units_allocated,
         sc.ex3.uncapped_col.peak_bytes_estimate / 1024,
@@ -303,6 +361,7 @@ fn main() {
         sc.ex3.uncapped_col.total_emitted,
         sc.ex3.uncapped_col.drops,
         sc.ex3.uncapped_col.recycled_all_after_drain,
+        sc.ex3.uncapped_col.second_wave_reused_cleanly,
         pass_fail(sc.ex3.uncapped_col.completeness.complete),
     );
 
@@ -336,6 +395,7 @@ fn main() {
         &sc.ex4.col_complete,
         &sc.ex4.col_triggered_no_flush,
         &sc.ex4.col_triggered_flush_on_move,
+        &sc.ex4.col_triggered_sweep,
     ] {
         println!(
             "| {} | {} | `{:?}` | {} | {} | {} / {} / {} | {} | {} |",
@@ -361,6 +421,7 @@ fn main() {
         &sc.ex4.lone_error_row,
         &sc.ex4.lone_error_row_max_age,
         &sc.ex4.lone_error_col,
+        &sc.ex4.lone_error_col_max_age,
     ] {
         println!(
             "| {} | {} ({:?}) | {} ({:?}) | {} | {} |",
@@ -371,6 +432,30 @@ fn main() {
             l.arrow_batch_latency_us,
             l.rows_before_flush,
             pass_fail(l.visible_after_explicit_flush),
+        );
+    }
+
+    println!();
+    println!("### 4d — `quiet-lane0` Control #3: Capped(3), `pre_window=8` Write Headroom");
+    println!();
+    println!("| Mode | Effective Pre-Window | Ingested / Emitted | Drops | Triggers | Evictions | Exported Rows | ERROR Exported | Recycled All |");
+    println!("|---|---:|---:|---:|---:|---:|---:|---|---|");
+    for h in [
+        &sc.ex4.col_headroom_default,
+        &sc.ex4.col_headroom_protected,
+    ] {
+        println!(
+            "| {} | {} | {}/{} | {} | {} | {} | {} | {} | {} |",
+            h.mode,
+            h.effective_pre_window,
+            h.total_ingested,
+            h.total_emitted,
+            h.dropped_events,
+            h.triggers_fired,
+            h.headroom_evictions,
+            h.exported_rows,
+            h.error_exported,
+            h.recycled_all,
         );
     }
 }

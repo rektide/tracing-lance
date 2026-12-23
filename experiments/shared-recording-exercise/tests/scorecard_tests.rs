@@ -29,22 +29,31 @@ fn exercise_1_burst_spread_vs_single_cpu() {
     assert!(r.row_concentrated.stopped_reader_report.complete);
     assert!(r.row_concentrated.eventual_report.complete);
 
-    // Column `SoaTilePool::new(4, 4, 4, ...)` clamps `max_tiles` to `P + 2 = 6` (6,144 slots).
-    assert_eq!(r.col_spread.actual_slots, 6_144);
-    // Spread across 4 distinct CPUs uses 1 tile per CPU -> 4,080/4,080 admitted.
-    if r.cpus_used.iter().map(|c| c % 4).collect::<std::collections::HashSet<_>>().len() == 4 {
+    // Column `SoaTilePool::new(4, 4, 4, ...)` enforces exact `Capped(4)` = 4,096 slots
+    // (no silent clamp to `P + 2 = 6`) with lazy per-CPU slots stranding 0 idle tiles.
+    assert_eq!(r.col_spread.actual_slots, 4_096);
+    if r.cpus_used
+        .iter()
+        .map(|c| c % 4)
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+        == 4
+    {
         assert_eq!(r.col_spread.first_attempt_admitted, 4_080);
         assert_eq!(r.col_spread.stopped_reader_drops, 0);
+        assert_eq!(r.col_spread.idle_tiles_stranded, 0);
         assert!(r.col_spread.stopped_reader_report.complete);
     }
     assert!(r.col_spread.eventual_report.complete);
 
-    // Concentrated on 1 pinned CPU: 3 idle CPU slots strand 3 empty tiles (3,072 slots),
-    // so CPU 0 only gets 3 tiles (3,072 rows) and drops 1,008 rows even with 6,144 total slots!
-    assert_eq!(r.col_concentrated.first_attempt_admitted, 3_072);
-    assert_eq!(r.col_concentrated.stopped_reader_drops, 1_008);
-    assert!(!r.col_concentrated.stopped_reader_report.complete);
-    assert_eq!(r.col_concentrated.stopped_reader_report.missing_events, 1_008);
+    // Concentrated on 1 pinned CPU: lazy CPU slots strand 0 idle tiles, so CPU 0 uses
+    // all 4 tiles (4,096 slots) and admits all 4,080/4,080 rows with 0 drops!
+    assert_eq!(r.col_concentrated.actual_slots, 4_096);
+    assert_eq!(r.col_concentrated.first_attempt_admitted, 4_080);
+    assert_eq!(r.col_concentrated.stopped_reader_drops, 0);
+    assert_eq!(r.col_concentrated.idle_tiles_stranded, 0);
+    assert!(r.col_concentrated.stopped_reader_report.complete);
+    assert_eq!(r.col_concentrated.stopped_reader_report.missing_events, 0);
     // With an active reader + Authoritative policy, eventual delivery is 100% lossless.
     assert_eq!(r.col_concentrated.eventual_admitted, 4_080);
     assert_eq!(r.col_concentrated.eventual_drops, 0);
@@ -101,6 +110,26 @@ fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
     assert_eq!(r.col_exhaust_obs.required_rows_during_hold, 0);
     assert!(r.col_exhaust_obs.dropped_events > 0);
     assert!(!r.col_exhaust_obs.completeness.complete);
+    assert!(r.col_exhaust_obs.recycled_all_after_release);
+
+    // Column assembly opt-in uncapped mode (`new_uncapped`): holding 4 cloned ArrayRefs
+    // still pins 4 whole tiles (~759 KiB, 22.9x amplification), but dynamically grows so the
+    // required recorder makes full progress with 0 drops and recycles every tile once released.
+    assert_eq!(r.col_exhaust_uncapped.optional_pinned_tiles, 4);
+    assert!(r.col_exhaust_uncapped.peak_in_flight_tiles >= 4);
+    assert!(r.col_exhaust_uncapped.pool_tiles > 4);
+    assert!(
+        r.col_exhaust_uncapped.pinned_tile_bytes > r.col_exhaust_uncapped.logical_array_bytes * 10
+    );
+    assert_eq!(r.col_exhaust_uncapped.required_rows_during_hold, 2_048);
+    assert!(
+        r.col_exhaust_uncapped.worst_emitter_delay_ms < 25.0,
+        "uncapped mode should not stall emitter during 50 ms ArrayRef hold, got {:.2} ms",
+        r.col_exhaust_uncapped.worst_emitter_delay_ms
+    );
+    assert_eq!(r.col_exhaust_uncapped.dropped_events, 0);
+    assert!(r.col_exhaust_uncapped.completeness.complete);
+    assert!(r.col_exhaust_uncapped.recycled_all_after_release);
 }
 
 #[test]
@@ -149,20 +178,32 @@ fn exercise_3_stalled_required_consumer_and_value_fidelity() {
     assert_eq!(r.uncapped_row.second_wave_reused_cleanly, Some(true));
     assert!(r.uncapped_row.completeness.complete);
 
-    // Column absorbs all 20,000 events with spill strings without reader credit (in ~20 tiles)
-    // and recycles every tile after drain.
+    // Column capped control (`max=2048`) absorbs all 20,000 events with spill strings
+    // without reader credit (in ~20 tiles) and recycles every tile after drain.
+    assert_eq!(r.capped_2048_col.admitted_before_resume, 20_000);
+    assert_eq!(r.capped_2048_col.drops, 0);
+    assert!(r.capped_2048_col.recycled_all_after_drain);
+    assert!(r.capped_2048_col.completeness.complete);
+
+    // Column opt-in uncapped mode (`new_uncapped(4, 2)`): starts from just 2 initial tiles
+    // with zero upfront `max_tiles`, absorbs all 20,000 rows + spill strings with 0 drops,
+    // recycles all tiles after drain, and reuses them cleanly on wave 2 with zero growth.
     assert_eq!(r.uncapped_col.admitted_before_resume, 20_000);
     assert_eq!(r.uncapped_col.drops, 0);
+    assert!(r.uncapped_col.peak_units_allocated >= 20);
     assert!(r.uncapped_col.recycled_all_after_drain);
+    assert_eq!(r.uncapped_col.second_wave_reused_cleanly, Some(true));
     assert!(r.uncapped_col.completeness.complete);
 
-    // 3c: Strict typed value fidelity catches exact coercion bugs!
-    // Column silently coerces `status = -3_i64` -> `U64(0)`.
-    assert!(!r.fidelity_col.completeness.complete);
-    assert_eq!(r.fidelity_col.completeness.field_mismatches, 1);
+    // 3c: Strict typed value fidelity!
+    // Column now preserves negative `status = -3_i64` losslessly in `extra` JSON
+    // while leaving the typed `UInt64` `status` column NULL (0 mismatches, zero clamping!).
+    assert!(r.fidelity_col.completeness.complete);
+    assert_eq!(r.fidelity_col.completeness.field_mismatches, 0);
+    assert_eq!(r.fidelity_col.typed_status_col_null, Some(true));
     assert_eq!(
         r.fidelity_col.observed_fields.get("status"),
-        Some(&TypedValue::U64(0))
+        Some(&TypedValue::I64(-3))
     );
     assert_eq!(
         r.fidelity_col.observed_fields.get("custom_neg"),
@@ -243,6 +284,13 @@ fn exercise_4_quiet_lane_migration_lone_error_and_forced_gap() {
         assert_eq!(r.col_triggered_flush_on_move.exported_rows, 3_073);
         assert!(r.col_triggered_flush_on_move.error_parent_found);
         assert_eq!(r.col_triggered_flush_on_move.broken_parent_links, 0);
+
+        // Opt-in `with_trigger_pool_sweep(pool)` recovers the parent join with ZERO manual flushes!
+        assert_eq!(r.col_triggered_sweep.total_ingested, 3_074);
+        assert_eq!(r.col_triggered_sweep.exported_rows, 3_074);
+        assert!(r.col_triggered_sweep.has_open && r.col_triggered_sweep.has_error);
+        assert!(r.col_triggered_sweep.error_parent_found);
+        assert_eq!(r.col_triggered_sweep.broken_parent_links, 0);
     }
 
     // 4b: Lone ERROR visibility without explicit flush.
@@ -268,11 +316,46 @@ fn exercise_4_quiet_lane_migration_lone_error_and_forced_gap() {
         "expected lone ERROR Arrow batch latency in [10ms, 50ms], got {max_age_us} us"
     );
 
-    // Column leaves the lone ERROR invisible in the unrotated partial tile until flush_all().
+    // Column default (no `max_tile_age`) leaves the lone ERROR invisible until `flush_all()`.
     assert!(!r.lone_error_col.transport_visible_without_flush);
     assert!(!r.lone_error_col.arrow_batch_visible_without_flush);
     assert_eq!(r.lone_error_col.rows_before_flush, 0);
     assert!(r.lone_error_col.visible_after_explicit_flush);
+
+    // Column opt-in (`SoaFlightRecorder::with_max_tile_age(10ms).spawn()`):
+    // materializes the lone ERROR into a 1-row Arrow RecordBatch automatically with zero flush_all().
+    assert!(r.lone_error_col_max_age.transport_visible_without_flush);
+    assert!(r.lone_error_col_max_age.arrow_batch_visible_without_flush);
+    assert_eq!(r.lone_error_col_max_age.rows_before_flush, 1);
+    assert!(r.lone_error_col_max_age.visible_after_explicit_flush);
+    let col_max_age_us = r
+        .lone_error_col_max_age
+        .arrow_batch_latency_us
+        .expect("SoaFlightRecorder + max_tile_age=10ms must emit batch without flush_all()");
+    assert!(
+        (10_000..=50_000).contains(&col_max_age_us),
+        "expected Column lone ERROR Arrow batch latency in [10ms, 50ms], got {col_max_age_us} us"
+    );
+
+    // 4d: `quiet-lane0` Control #3 — Capped(3), pre_window=8 write-headroom protection.
+    // Unmodified default starves the last tile and drops the trailing ERROR.
+    assert_eq!(r.col_headroom_default.effective_pre_window, 8);
+    assert_eq!(r.col_headroom_default.total_ingested, 3_072);
+    assert_eq!(r.col_headroom_default.dropped_events, 1);
+    assert_eq!(r.col_headroom_default.triggers_fired, 0);
+    assert!(!r.col_headroom_default.error_exported);
+    assert!(r.col_headroom_default.recycled_all);
+
+    // Opt-in `with_write_headroom(pool, 1)` reserves 1 writable tile -> 3,073 ingested, 0 drops,
+    // 1 trigger, trailing ERROR exported cleanly!
+    assert_eq!(r.col_headroom_protected.effective_pre_window, 2);
+    assert_eq!(r.col_headroom_protected.total_ingested, 3_073);
+    assert_eq!(r.col_headroom_protected.dropped_events, 0);
+    assert_eq!(r.col_headroom_protected.triggers_fired, 1);
+    assert!(r.col_headroom_protected.headroom_evictions > 0);
+    assert_eq!(r.col_headroom_protected.exported_rows, 2_049);
+    assert!(r.col_headroom_protected.error_exported);
+    assert!(r.col_headroom_protected.recycled_all);
 
     // 4c: Forced gap MUST make CompletenessReport::complete == false on BOTH assemblies.
     for gap in [&r.forced_gap_row, &r.forced_gap_col] {

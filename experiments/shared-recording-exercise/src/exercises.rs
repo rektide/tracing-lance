@@ -12,11 +12,11 @@ use crate::{
         verify_completeness,
     },
 };
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::{Array, ArrayRef, RecordBatch};
 use per_cpu_soa_pipeline::{
-    DeliveryPolicy as ColPolicy, LEVEL_ERROR, SoaFlightRecorder, SoaFlightRecorderConfig,
-    SoaTileArrowConverter, SoaTileData, SoaTilePool, SoaTracingSubscriber, TILE_ROWS,
-    current_cpu_id, reset_thread_state,
+    CapacityMode, DeliveryPolicy as ColPolicy, LEVEL_ERROR, SoaFlightRecorder,
+    SoaFlightRecorderConfig, SoaTileArrowConverter, SoaTileData, SoaTilePool,
+    SoaTracingSubscriber, TILE_ROWS, current_cpu_id, reset_thread_state,
     soa_pool::{EXTRA_STR_CAP, ROUTE_STR_CAP, USER_STR_CAP},
     spawn_arrow_consumer,
 };
@@ -110,6 +110,8 @@ pub struct BurstSubcaseResult {
     pub first_attempt_admitted: usize,
     /// Drops / refusals while the reader is stopped.
     pub stopped_reader_drops: u64,
+    /// Idle per-CPU tiles stranded before flush while reader is stopped.
+    pub idle_tiles_stranded: usize,
     /// Completeness verdict over what was admitted while the reader was stopped.
     pub stopped_reader_report: CompletenessReport,
     /// Rows delivered with a running reader + retry/backpressure (`Authoritative`).
@@ -268,6 +270,7 @@ fn run_row_burst(spread_cpus: &[usize], concentrated: bool) -> BurstSubcaseResul
         total_emitted: TOTAL,
         first_attempt_admitted,
         stopped_reader_drops: stopped_drops,
+        idle_tiles_stranded: 0,
         stopped_reader_report: stopped_report,
         eventual_admitted: obs_ev.len(),
         eventual_drops: ev_drops,
@@ -281,9 +284,9 @@ fn run_col_burst(spread_cpus: &[usize], concentrated: bool) -> BurstSubcaseResul
     const PER_THREAD: usize = TOTAL / THREADS; // 1,020
     let expected = make_seq_expected(TOTAL, &[]);
 
-    // Note: Requesting 4 CPU slots with 4 tiles (4,096 slots).
-    // `SoaTilePool::new(4, 4, 4, ...)` internally clamps `max_tiles = max(4, P + 2) = 6`
-    // (6,144 slots), which we explicitly report in `actual_slots`!
+    // Requesting 4 CPU slots with exact `Capped(4)` tiles (4,096 slots).
+    // With lazy CPU-slot claiming, idle CPU slots strand 0 tiles and `max_tiles`
+    // stays strictly 4 (4,096 slots) without silent inflation to `P + 2`.
     // --- Phase A: Reader stopped (Observability) ---
     let pool_stop = SoaTilePool::new(THREADS, 4, 4, ColPolicy::Observability);
     let sub_stop = SoaTracingSubscriber::new(Arc::clone(&pool_stop), NoClock, false);
@@ -323,7 +326,14 @@ fn run_col_burst(spread_cpus: &[usize], concentrated: bool) -> BurstSubcaseResul
     }
 
     let stopped_drops = pool_stop.dropped_events();
-    let actual_slots = pool_stop.allocated_tiles().max(THREADS + 2) * TILE_ROWS;
+    let active_slots_expected = if concentrated { 1 } else { THREADS };
+    let idle_tiles_stranded = pool_stop
+        .active_slot_count()
+        .saturating_sub(active_slots_expected);
+    let actual_slots = pool_stop
+        .max_tiles()
+        .unwrap_or_else(|| pool_stop.allocated_tiles())
+        * TILE_ROWS;
     pool_stop.flush_and_close();
     let mut conv_stop = SoaTileArrowConverter::new(Arc::clone(&pool_stop), ClockCalibration::identity(0));
     let mut batches_stop = Vec::new();
@@ -392,13 +402,14 @@ fn run_col_burst(spread_cpus: &[usize], concentrated: bool) -> BurstSubcaseResul
     let eventual_report = verify_completeness(&expected, &obs_ev, ev_drops);
 
     BurstSubcaseResult {
-        assembly: "Column (4x1024 req)",
+        assembly: "Column (4x1024)",
         placement: if concentrated { "1 CPU" } else { "4 CPUs spread" },
         requested_slots: 4_096,
         actual_slots,
         total_emitted: TOTAL,
         first_attempt_admitted,
         stopped_reader_drops: stopped_drops,
+        idle_tiles_stranded,
         stopped_reader_report: stopped_report,
         eventual_admitted: obs_ev.len(),
         eventual_drops: ev_drops,
@@ -455,6 +466,7 @@ pub struct ColPinnedArrayResult {
     pub required_rows_during_hold: usize,
     pub worst_emitter_delay_ms: f64,
     pub dropped_events: u64,
+    pub recycled_all_after_release: bool,
     pub completeness: CompletenessReport,
 }
 
@@ -464,6 +476,7 @@ pub struct Exercise2Report {
     pub col_partial_pin: ColPinnedArrayResult,
     pub col_exhaust_auth: ColPinnedArrayResult,
     pub col_exhaust_obs: ColPinnedArrayResult,
+    pub col_exhaust_uncapped: ColPinnedArrayResult,
 }
 
 struct CountingArrowProcessor<F> {
@@ -690,6 +703,8 @@ fn run_col_pinned_array(
     drop(guard);
 
     let drops = soa_pool.dropped_events();
+    let recycled_all_after_release =
+        soa_pool.in_flight_batches() == 0 && soa_pool.free_tiles() == soa_pool.allocated_tiles();
     let extra_fields = [
         ("latency_us", TypedValue::U64(10)),
         ("route", TypedValue::Str("/checkout".to_owned())),
@@ -715,6 +730,148 @@ fn run_col_pinned_array(
         required_rows_during_hold: progress_during_hold.load(Ordering::Acquire),
         worst_emitter_delay_ms: worst_delay.as_secs_f64() * 1000.0,
         dropped_events: drops,
+        recycled_all_after_release,
+        completeness,
+    }
+}
+
+fn run_col_pinned_array_uncapped() -> ColPinnedArrayResult {
+    const HOLD_TILES: usize = 4;
+    const PHASE1_ROWS: usize = HOLD_TILES * TILE_ROWS; // 4,096 rows -> 4 pinned tiles
+    const PHASE2_ROWS: usize = 2 * TILE_ROWS; // 2,048 more rows emitted WHILE 4 tiles stay pinned
+    const TOTAL: usize = PHASE1_ROWS + PHASE2_ROWS; // 6,144 rows (matches capped Ex2 cases)
+    const STALL_MS: u64 = 50;
+
+    let guard = AffinityGuard::capture();
+    let cpu0 = guard.available_cpus().first().copied().unwrap_or(0);
+    guard.pin_to(cpu0);
+
+    let soa_pool = SoaTilePool::new_uncapped(1, HOLD_TILES, ColPolicy::Observability);
+    let sub = SoaTracingSubscriber::new(Arc::clone(&soa_pool), NoClock, false);
+    let dispatch = tracing::Dispatch::new(sub);
+
+    let required_rows = Arc::new(AtomicUsize::new(0));
+    let progress_during_hold = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+    let logical_bytes = Arc::new(AtomicUsize::new(0));
+
+    let (opt_tx, opt_rx) = std::sync::mpsc::channel::<ArrayRef>();
+    let (pinned_tx, pinned_rx) = std::sync::mpsc::channel::<()>();
+
+    let pool_for_opt = Arc::clone(&soa_pool);
+    let req_for_opt = required_rows.clone();
+    let prog_for_opt = progress_during_hold.clone();
+    let peak_for_opt = peak_in_flight.clone();
+    let log_for_opt = logical_bytes.clone();
+    let opt_thread = thread::spawn(move || {
+        let mut held = Vec::with_capacity(HOLD_TILES);
+        while held.len() < HOLD_TILES {
+            match opt_rx.recv() {
+                Ok(arr) => {
+                    log_for_opt.fetch_add(arr.get_array_memory_size(), Ordering::Relaxed);
+                    held.push(arr);
+                }
+                Err(_) => break,
+            }
+        }
+        let in_flight = pool_for_opt.in_flight_batches();
+        peak_for_opt.fetch_max(in_flight, Ordering::AcqRel);
+        let before = req_for_opt.load(Ordering::Acquire);
+        // Signal emitter to send Phase 2 while all 4 ArrayRefs remain actively pinned.
+        let _ = pinned_tx.send(());
+        thread::sleep(Duration::from_millis(STALL_MS));
+        let after = req_for_opt.load(Ordering::Acquire);
+        prog_for_opt.store(after.saturating_sub(before), Ordering::Release);
+        drop(held);
+    });
+
+    let decoded_all: Arc<Mutex<Vec<NormalizedObservation>>> = Arc::new(Mutex::new(Vec::new()));
+    let decoded_sink = decoded_all.clone();
+    let req_for_cons = required_rows.clone();
+    let mut sent_to_opt = 0usize;
+    let consumer = spawn_arrow_consumer(
+        Arc::clone(&soa_pool),
+        ClockCalibration::identity(0),
+        move |batch| {
+            let opt_col = if sent_to_opt < HOLD_TILES {
+                sent_to_opt += 1;
+                Some(batch.column(0).clone())
+            } else {
+                None
+            };
+            let rows = batch.num_rows();
+            let decoded = normalize_column_batches(&[batch]);
+            decoded_sink.lock().unwrap().extend(decoded);
+            req_for_cons.fetch_add(rows, Ordering::Release);
+            if let Some(col) = opt_col {
+                let _ = opt_tx.send(col);
+            }
+        },
+    );
+
+    let mut worst_delay = Duration::ZERO;
+    reset_thread_state();
+    tracing::dispatcher::with_default(&dispatch, || {
+        for i in 0..PHASE1_ROWS {
+            tracing::info!(
+                parent: None,
+                seq = i as u64,
+                latency_us = 10_u64,
+                route = "/checkout"
+            );
+        }
+        // Wait until optional consumer holds all 4 cloned ArrayRefs, then emit Phase 2
+        // during the 50 ms hold to prove uncapped mode makes full progress without stall or drops.
+        pinned_rx
+            .recv()
+            .expect("optional consumer must pin all 4 ArrayRefs");
+        for i in PHASE1_ROWS..TOTAL {
+            let t0 = Instant::now();
+            tracing::info!(
+                parent: None,
+                seq = i as u64,
+                latency_us = 10_u64,
+                route = "/checkout"
+            );
+            let dt = t0.elapsed();
+            if dt > worst_delay {
+                worst_delay = dt;
+            }
+        }
+    });
+    reset_thread_state();
+
+    opt_thread.join().unwrap();
+    soa_pool.flush_and_close();
+    let _ = consumer.join().unwrap();
+    drop(guard);
+
+    let drops = soa_pool.dropped_events();
+    let recycled_all_after_release =
+        soa_pool.in_flight_batches() == 0 && soa_pool.free_tiles() == soa_pool.allocated_tiles();
+    let extra_fields = [
+        ("latency_us", TypedValue::U64(10)),
+        ("route", TypedValue::Str("/checkout".to_owned())),
+    ];
+    let expected = make_seq_expected(TOTAL, &extra_fields);
+    let obs = decoded_all.lock().unwrap().clone();
+    let completeness = verify_completeness(&expected, &obs, drops);
+    let pinned = peak_in_flight.load(Ordering::Acquire);
+
+    ColPinnedArrayResult {
+        label: "Column (4 ArrayRefs pinned / uncapped mode)",
+        policy: "Observability (uncapped)",
+        pool_tiles: soa_pool.allocated_tiles(),
+        optional_pinned_tiles: HOLD_TILES,
+        peak_in_flight_tiles: pinned,
+        stall_ms: STALL_MS,
+        total_emitted: TOTAL,
+        logical_array_bytes: logical_bytes.load(Ordering::Relaxed),
+        pinned_tile_bytes: HOLD_TILES * soa_tile_resident_bytes(),
+        required_rows_during_hold: progress_during_hold.load(Ordering::Acquire),
+        worst_emitter_delay_ms: worst_delay.as_secs_f64() * 1000.0,
+        dropped_events: drops,
+        recycled_all_after_release,
         completeness,
     }
 }
@@ -739,12 +896,14 @@ pub fn run_exercise_2() -> Exercise2Report {
         4,
         4,
     );
+    let col_exhaust_uncapped = run_col_pinned_array_uncapped();
 
     Exercise2Report {
         row_fanout,
         col_partial_pin,
         col_exhaust_auth,
         col_exhaust_obs,
+        col_exhaust_uncapped,
     }
 }
 
@@ -784,6 +943,9 @@ pub struct UncappedGrowthResult {
 pub struct ValueFidelityResult {
     pub assembly: &'static str,
     pub observed_fields: BTreeMap<String, TypedValue>,
+    /// For Column assembly: confirms the typed `UInt64` `status` column stayed NULL
+    /// when a negative `i64` was preserved losslessly in `extra` JSON.
+    pub typed_status_col_null: Option<bool>,
     pub completeness: CompletenessReport,
 }
 
@@ -793,6 +955,7 @@ pub struct Exercise3Report {
     pub capped_col: CappedBackpressureResult,
     pub capped_1024_row: UncappedGrowthResult,
     pub uncapped_row: UncappedGrowthResult,
+    pub capped_2048_col: UncappedGrowthResult,
     pub uncapped_col: UncappedGrowthResult,
     pub fidelity_col: ValueFidelityResult,
     pub fidelity_row_matching_soa_schema: ValueFidelityResult,
@@ -1075,7 +1238,7 @@ fn run_exercise_3b_row_uncapped() -> UncappedGrowthResult {
     }
 }
 
-fn run_exercise_3b_col() -> UncappedGrowthResult {
+fn run_exercise_3b_col_capped() -> UncappedGrowthResult {
     const TOTAL: usize = 20_000;
     let route_val = "/api/v1/checkout/items";
 
@@ -1083,8 +1246,7 @@ fn run_exercise_3b_col() -> UncappedGrowthResult {
     let cpu0 = guard.available_cpus().first().copied().unwrap_or(0);
     guard.pin_to(cpu0);
 
-    // `SoaTilePool` has no 1,024-block ceiling (takes any finite `max_tiles`),
-    // though note it pre-reserves `Vec::with_capacity(max_tiles)` up front.
+    // Bounded control: finite `Capped(2_048)` tile budget.
     let soa_pool = SoaTilePool::new(1, 4, 2_048, ColPolicy::Observability);
     let sub = SoaTracingSubscriber::new(Arc::clone(&soa_pool), NoClock, false);
     let dispatch = tracing::Dispatch::new(sub);
@@ -1116,9 +1278,9 @@ fn run_exercise_3b_col() -> UncappedGrowthResult {
     let completeness = verify_completeness(&expected, &obs, drop_count);
 
     UncappedGrowthResult {
-        assembly: "Column (1024-row tiles, max=2048)",
+        assembly: "Column (capped max=2048, 1024-row tiles)",
         total_emitted: TOTAL,
-        configured_limit: "finite max_tiles (pre-sized Vec)".to_owned(),
+        configured_limit: "Capped(2048) (bounded control)".to_owned(),
         rejected_above_1024_blocks: false,
         peak_units_allocated: peak_tiles,
         directory_segments: 0,
@@ -1128,6 +1290,94 @@ fn run_exercise_3b_col() -> UncappedGrowthResult {
         recycled_all_after_drain: recycled_all,
         second_wave_reused_cleanly: None,
         completeness,
+    }
+}
+
+fn run_exercise_3b_col_uncapped() -> UncappedGrowthResult {
+    const TOTAL: usize = 20_000;
+    let route_val = "/api/v1/checkout/items";
+
+    let guard = AffinityGuard::capture();
+    let cpu0 = guard.available_cpus().first().copied().unwrap_or(0);
+    guard.pin_to(cpu0);
+
+    // Opt-in uncapped mode starting from just 2 initial tiles with zero upfront `max_tiles`.
+    let soa_pool = SoaTilePool::new_uncapped(4, 2, ColPolicy::Observability);
+    assert_eq!(soa_pool.capacity_mode(), CapacityMode::Uncapped);
+    assert_eq!(soa_pool.max_tiles(), None);
+    let sub = SoaTracingSubscriber::new(Arc::clone(&soa_pool), NoClock, false);
+    let dispatch = tracing::Dispatch::new(sub);
+
+    // Wave 1: reader stopped; emit 20,000 rows + spill strings.
+    reset_thread_state();
+    tracing::dispatcher::with_default(&dispatch, || {
+        for i in 0..TOTAL {
+            tracing::info!(parent: None, seq = i as u64, route = route_val);
+        }
+    });
+    reset_thread_state();
+
+    let peak_tiles = soa_pool.allocated_tiles();
+    let peak_bytes = soa_pool.allocated_memory_bytes();
+    let drop_count = soa_pool.dropped_events();
+
+    // Flush partial tile (without closing) and drain Wave 1 so tiles recycle for Wave 2.
+    soa_pool.flush_all();
+    let mut conv = SoaTileArrowConverter::new(Arc::clone(&soa_pool), ClockCalibration::identity(0));
+    let mut obs_w1 = Vec::with_capacity(TOTAL);
+    while let Some(tile) = soa_pool.try_recv_tile() {
+        let batch = conv.seal_to_record_batch(tile);
+        obs_w1.extend(normalize_column_batches(&[batch]));
+    }
+
+    let w1_recycled =
+        soa_pool.in_flight_batches() == 0 && soa_pool.free_tiles() == soa_pool.allocated_tiles();
+    let expected = make_seq_expected(TOTAL, &[("route", TypedValue::Str(route_val.to_owned()))]);
+    let completeness_w1 = verify_completeness(&expected, &obs_w1, drop_count);
+
+    // Wave 2: reader stopped again on the same pool; emit another 20,000 rows + spill strings
+    // and prove every recycled tile is reused with zero additional allocations.
+    reset_thread_state();
+    tracing::dispatcher::with_default(&dispatch, || {
+        for i in 0..TOTAL {
+            tracing::info!(parent: None, seq = i as u64, route = route_val);
+        }
+    });
+    reset_thread_state();
+    drop(guard);
+
+    let wave2_tiles = soa_pool.allocated_tiles();
+    let wave2_drops = soa_pool.dropped_events();
+
+    soa_pool.flush_and_close();
+    let mut obs_w2 = Vec::with_capacity(TOTAL);
+    while let Some(tile) = soa_pool.recv_tile() {
+        let batch = conv.seal_to_record_batch(tile);
+        obs_w2.extend(normalize_column_batches(&[batch]));
+    }
+
+    let recycled_all = w1_recycled
+        && soa_pool.in_flight_batches() == 0
+        && soa_pool.free_tiles() == soa_pool.allocated_tiles();
+    let completeness_w2 = verify_completeness(&expected, &obs_w2, wave2_drops);
+    let second_wave_reused_cleanly = wave2_tiles == peak_tiles
+        && wave2_drops == 0
+        && completeness_w2.complete
+        && recycled_all;
+
+    UncappedGrowthResult {
+        assembly: "Column (new_uncapped(4, 2), 1024-row tiles)",
+        total_emitted: TOTAL,
+        configured_limit: "Uncapped (initial=2, zero upfront max_tiles)".to_owned(),
+        rejected_above_1024_blocks: false,
+        peak_units_allocated: peak_tiles,
+        directory_segments: 0,
+        peak_bytes_estimate: peak_bytes,
+        admitted_before_resume: obs_w1.len(),
+        drops: drop_count,
+        recycled_all_after_drain: recycled_all,
+        second_wave_reused_cleanly: Some(second_wave_reused_cleanly),
+        completeness: completeness_w1,
     }
 }
 
@@ -1172,6 +1422,10 @@ fn run_exercise_3c_col() -> ValueFidelityResult {
     while let Some(tile) = soa_pool.recv_tile() {
         batches.push(conv.seal_to_record_batch(tile));
     }
+    let typed_status_col_null = batches
+        .first()
+        .and_then(|b| b.column_by_name("status"))
+        .map(|col| col.is_null(0));
     let obs = normalize_column_batches(&batches);
     let observed_fields = obs.first().map(|o| o.fields.clone()).unwrap_or_default();
     let completeness = verify_completeness(&fidelity_expected(), &obs, soa_pool.dropped_events());
@@ -1179,6 +1433,7 @@ fn run_exercise_3c_col() -> ValueFidelityResult {
     ValueFidelityResult {
         assembly: "Column (SoaTracingSubscriber)",
         observed_fields,
+        typed_status_col_null,
         completeness,
     }
 }
@@ -1207,6 +1462,7 @@ fn run_exercise_3c_row(label: &'static str, known: &[KnownKey]) -> ValueFidelity
     ValueFidelityResult {
         assembly: label,
         observed_fields,
+        typed_status_col_null: None,
         completeness,
     }
 }
@@ -1216,7 +1472,8 @@ pub fn run_exercise_3() -> Exercise3Report {
     let capped_col = run_exercise_3a_col();
     let capped_1024_row = run_exercise_3b_row_capped();
     let uncapped_row = run_exercise_3b_row_uncapped();
-    let uncapped_col = run_exercise_3b_col();
+    let capped_2048_col = run_exercise_3b_col_capped();
+    let uncapped_col = run_exercise_3b_col_uncapped();
 
     let fidelity_col = run_exercise_3c_col();
     let fidelity_row_matching_soa_schema = run_exercise_3c_row(
@@ -1244,6 +1501,7 @@ pub fn run_exercise_3() -> Exercise3Report {
         capped_col,
         capped_1024_row,
         uncapped_row,
+        capped_2048_col,
         uncapped_col,
         fidelity_col,
         fidelity_row_matching_soa_schema,
@@ -1291,6 +1549,22 @@ pub struct ForcedGapResult {
 }
 
 #[derive(Clone, Debug)]
+pub struct WriteHeadroomResult {
+    pub mode: &'static str,
+    pub configured_pre_window: usize,
+    pub effective_pre_window: usize,
+    pub pool_cap: usize,
+    pub total_emitted: usize,
+    pub total_ingested: usize,
+    pub dropped_events: u64,
+    pub triggers_fired: u64,
+    pub headroom_evictions: u64,
+    pub exported_rows: usize,
+    pub error_exported: bool,
+    pub recycled_all: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct Exercise4Report {
     pub cpu_a: usize,
     pub cpu_b: usize,
@@ -1299,9 +1573,13 @@ pub struct Exercise4Report {
     pub col_complete: QuietLaneMigrationResult,
     pub col_triggered_no_flush: QuietLaneMigrationResult,
     pub col_triggered_flush_on_move: QuietLaneMigrationResult,
+    pub col_triggered_sweep: QuietLaneMigrationResult,
     pub lone_error_row: LoneErrorVisibilityResult,
     pub lone_error_row_max_age: LoneErrorVisibilityResult,
     pub lone_error_col: LoneErrorVisibilityResult,
+    pub lone_error_col_max_age: LoneErrorVisibilityResult,
+    pub col_headroom_default: WriteHeadroomResult,
+    pub col_headroom_protected: WriteHeadroomResult,
     pub forced_gap_row: ForcedGapResult,
     pub forced_gap_col: ForcedGapResult,
 }
@@ -1544,6 +1822,7 @@ fn run_exercise_4a_col(
     QuietLaneMigrationResult,
     QuietLaneMigrationResult,
     QuietLaneMigrationResult,
+    QuietLaneMigrationResult,
 ) {
     // 1. Complete recording on Column assembly
     let pool_full = SoaTilePool::new(2, 16, 16, ColPolicy::Observability);
@@ -1632,10 +1911,66 @@ fn run_exercise_4a_col(
     let col_triggered_flush_on_move =
         run_col_triggered(true, "Triggered flight recorder (flush on move control)");
 
+    // 3. Opt-in `with_trigger_pool_sweep(pool)`: exact `quiet-lane0` schedule with ZERO manual
+    //    flushes; sealed tiles from CPU A are ingested while CPU B's quiet partial tile still sits
+    //    in slot B, so the anomaly trigger sweeps CPU B directly into the incident export!
+    let col_triggered_sweep = {
+        let soa_pool = SoaTilePool::new(2, 16, 16, ColPolicy::Observability);
+        let sub = SoaTracingSubscriber::new(Arc::clone(&soa_pool), NoClock, false);
+        let dispatch = tracing::Dispatch::new(sub);
+        {
+            let guard = AffinityGuard::capture();
+            reset_thread_state();
+            tracing::dispatcher::with_default(&dispatch, || {
+                emit_two_cpu_migration_workload(&guard, cpu_a, cpu_b, || {});
+            });
+            reset_thread_state();
+        }
+        let exported_batches: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
+        let exp_out = exported_batches.clone();
+        let mut recorder = SoaFlightRecorder::new(
+            Arc::clone(&soa_pool),
+            ClockCalibration::identity(0),
+            SoaFlightRecorderConfig {
+                pre_trigger_tiles: 8,
+                post_trigger_tiles: 2,
+                error_level_threshold: LEVEL_ERROR,
+                latency_threshold: None,
+            },
+            move |batch| {
+                exp_out.lock().unwrap().push(batch);
+            },
+        )
+        .with_trigger_pool_sweep(Arc::clone(&soa_pool));
+
+        // Process sealed tiles BEFORE `flush_and_close()` so CPU B's quiet partial tile
+        // is captured by the trigger-time quiet-lane sweep (zero manual flushes!).
+        while let Some(tile) = soa_pool.try_recv_tile() {
+            recorder.on_tile(tile);
+        }
+        soa_pool.flush_and_close();
+        while let Some(tile) = soa_pool.try_recv_tile() {
+            recorder.on_tile(tile);
+        }
+        let stats = recorder.finish();
+        let locked = exported_batches.lock().unwrap();
+        let batch_sizes: Vec<usize> = locked.iter().map(RecordBatch::num_rows).collect();
+        let obs = normalize_column_batches(&locked);
+        summarize_migration(
+            "Column",
+            "Triggered flight recorder (trigger_pool_sweep)",
+            batch_sizes,
+            stats.total_rows_ingested as usize,
+            soa_pool.dropped_events(),
+            &obs,
+        )
+    };
+
     (
         col_complete,
         col_triggered_no_flush,
         col_triggered_flush_on_move,
+        col_triggered_sweep,
     )
 }
 
@@ -1759,6 +2094,7 @@ fn run_exercise_4b_lone_error() -> (
     LoneErrorVisibilityResult,
     LoneErrorVisibilityResult,
     LoneErrorVisibilityResult,
+    LoneErrorVisibilityResult,
 ) {
     const PROBE_MS: u64 = 50;
 
@@ -1840,7 +2176,165 @@ fn run_exercise_4b_lone_error() -> (
         visible_after_explicit_flush: col_after_flush,
     };
 
-    (lone_error_row, lone_error_row_max_age, lone_error_col)
+    // --- Column Assembly (opt-in SoaFlightRecorder::with_max_tile_age(10ms).spawn()) ---
+    let soa_pool_age = SoaTilePool::new(2, 8, 8, ColPolicy::Observability);
+    let sub_age = SoaTracingSubscriber::new(Arc::clone(&soa_pool_age), NoClock, false);
+    let dispatch_col_age = tracing::Dispatch::new(sub_age);
+
+    let col_age_seen_us: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+    let col_age_t_emit: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let col_age_rows = Arc::new(AtomicUsize::new(0));
+
+    let col_age_seen_cb = col_age_seen_us.clone();
+    let col_age_t_cb = col_age_t_emit.clone();
+    let col_age_rows_cb = col_age_rows.clone();
+    let consumer_age = SoaFlightRecorder::new(
+        Arc::clone(&soa_pool_age),
+        ClockCalibration::identity(0),
+        SoaFlightRecorderConfig::default(),
+        move |b| {
+            col_age_rows_cb.fetch_add(b.num_rows(), Ordering::Release);
+            let mut seen = col_age_seen_cb.lock().unwrap();
+            if seen.is_none()
+                && let Some(t0) = *col_age_t_cb.lock().unwrap()
+            {
+                *seen = Some(t0.elapsed().as_micros() as u64);
+            }
+        },
+    )
+    .with_max_tile_age(Duration::from_millis(10))
+    .spawn();
+
+    thread::sleep(Duration::from_millis(5));
+    reset_thread_state();
+    *col_age_t_emit.lock().unwrap() = Some(Instant::now());
+    tracing::dispatcher::with_default(&dispatch_col_age, || {
+        tracing::error!(parent: None, status = 503_u64);
+    });
+    reset_thread_state();
+
+    let deadline_age = Instant::now() + Duration::from_millis(PROBE_MS);
+    while Instant::now() < deadline_age {
+        if col_age_seen_us.lock().unwrap().is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    let col_age_before_flush = *col_age_seen_us.lock().unwrap();
+    let col_age_rows_before_flush = col_age_rows.load(Ordering::Acquire);
+
+    // Explicit flush + shutdown must not produce a duplicate row.
+    soa_pool_age.flush_and_close();
+    let _ = consumer_age.join().unwrap();
+    let col_age_after_flush = col_age_rows.load(Ordering::Acquire) == 1;
+
+    let lone_error_col_max_age = LoneErrorVisibilityResult {
+        assembly: "Column (SoaFlightRecorder + max_tile_age=10ms)",
+        probe_window_ms: PROBE_MS,
+        transport_visible_without_flush: col_age_before_flush.is_some(),
+        transport_latency_us: col_age_before_flush,
+        arrow_batch_visible_without_flush: col_age_before_flush.is_some(),
+        arrow_batch_latency_us: col_age_before_flush,
+        rows_before_flush: col_age_rows_before_flush,
+        visible_after_explicit_flush: col_age_after_flush,
+    };
+
+    (
+        lone_error_row,
+        lone_error_row_max_age,
+        lone_error_col,
+        lone_error_col_max_age,
+    )
+}
+
+fn run_exercise_4d_headroom_case(
+    mode: &'static str,
+    write_headroom: Option<usize>,
+) -> WriteHeadroomResult {
+    const POOL_CAP: usize = 3;
+    const PRE_WINDOW: usize = 8;
+    const TOTAL: usize = 3 * TILE_ROWS + 1; // 3,073 rows
+
+    let guard = AffinityGuard::capture();
+    let cpu0 = guard.available_cpus().first().copied().unwrap_or(0);
+    guard.pin_to(cpu0);
+
+    let soa_pool = SoaTilePool::new(1, POOL_CAP, POOL_CAP, ColPolicy::Observability);
+    let cfg = SoaFlightRecorderConfig {
+        pre_trigger_tiles: PRE_WINDOW,
+        post_trigger_tiles: 2,
+        error_level_threshold: LEVEL_ERROR,
+        latency_threshold: None,
+    };
+
+    let exported_batches: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
+    let exp_out = exported_batches.clone();
+    let mut recorder = SoaFlightRecorder::new(
+        Arc::clone(&soa_pool),
+        ClockCalibration::identity(0),
+        cfg,
+        move |b| exp_out.lock().unwrap().push(b),
+    );
+    if let Some(min_headroom) = write_headroom {
+        recorder = recorder.with_write_headroom(Arc::clone(&soa_pool), min_headroom);
+    }
+    let effective_pre_window = recorder.effective_pre_trigger_tiles();
+
+    let sub = SoaTracingSubscriber::new(Arc::clone(&soa_pool), NoClock, false);
+    let dispatch = tracing::Dispatch::new(sub);
+    reset_thread_state();
+    tracing::dispatcher::with_default(&dispatch, || {
+        for _group in 0..3 {
+            for _ in 0..TILE_ROWS {
+                tracing::info!(parent: None, status = 200_u64);
+            }
+            while let Some(tile) = soa_pool.try_recv_tile() {
+                recorder.on_tile(tile);
+            }
+        }
+        tracing::error!(parent: None, status = 503_u64);
+    });
+    reset_thread_state();
+    drop(guard);
+
+    soa_pool.flush_all();
+    while let Some(tile) = soa_pool.try_recv_tile() {
+        recorder.on_tile(tile);
+    }
+    let stats = recorder.finish();
+
+    let obs = normalize_column_batches(&exported_batches.lock().unwrap());
+    let error_exported = obs
+        .iter()
+        .any(|o| o.kind == NormalizedKind::Event && o.level == LEVEL_ERROR_U8);
+    let exported_rows = obs.len();
+    exported_batches.lock().unwrap().clear();
+    let recycled_all =
+        soa_pool.in_flight_batches() == 0 && soa_pool.free_tiles() == soa_pool.allocated_tiles();
+
+    WriteHeadroomResult {
+        mode,
+        configured_pre_window: PRE_WINDOW,
+        effective_pre_window,
+        pool_cap: POOL_CAP,
+        total_emitted: TOTAL,
+        total_ingested: stats.total_rows_ingested as usize,
+        dropped_events: soa_pool.dropped_events(),
+        triggers_fired: stats.triggers_fired,
+        headroom_evictions: stats.history_headroom_evictions,
+        exported_rows,
+        error_exported,
+        recycled_all,
+    }
+}
+
+fn run_exercise_4d_headroom() -> (WriteHeadroomResult, WriteHeadroomResult) {
+    let col_headroom_default =
+        run_exercise_4d_headroom_case("Default (no write headroom, pre_window=8)", None);
+    let col_headroom_protected =
+        run_exercise_4d_headroom_case("Opt-in with_write_headroom(pool, 1)", Some(1));
+    (col_headroom_default, col_headroom_protected)
 }
 
 fn run_forced_gap_on_observations(
@@ -1972,9 +2466,19 @@ pub fn run_exercise_4() -> Exercise4Report {
     drop(guard);
 
     let (row_complete, row_triggered) = run_exercise_4a_row(cpu_a, cpu_b);
-    let (col_complete, col_triggered_no_flush, col_triggered_flush_on_move) =
-        run_exercise_4a_col(cpu_a, cpu_b);
-    let (lone_error_row, lone_error_row_max_age, lone_error_col) = run_exercise_4b_lone_error();
+    let (
+        col_complete,
+        col_triggered_no_flush,
+        col_triggered_flush_on_move,
+        col_triggered_sweep,
+    ) = run_exercise_4a_col(cpu_a, cpu_b);
+    let (
+        lone_error_row,
+        lone_error_row_max_age,
+        lone_error_col,
+        lone_error_col_max_age,
+    ) = run_exercise_4b_lone_error();
+    let (col_headroom_default, col_headroom_protected) = run_exercise_4d_headroom();
     let (forced_gap_row, forced_gap_col) = run_exercise_4c_forced_gap();
 
     Exercise4Report {
@@ -1985,9 +2489,13 @@ pub fn run_exercise_4() -> Exercise4Report {
         col_complete,
         col_triggered_no_flush,
         col_triggered_flush_on_move,
+        col_triggered_sweep,
         lone_error_row,
         lone_error_row_max_age,
         lone_error_col,
+        lone_error_col_max_age,
+        col_headroom_default,
+        col_headroom_protected,
         forced_gap_row,
         forced_gap_col,
     }

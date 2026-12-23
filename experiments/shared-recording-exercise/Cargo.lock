@@ -680,9 +680,9 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-schema",
- "libc",
  "trace-capture",
  "trace-clock-rdtsc",
+ "trace-cpu-hint",
  "trace-event",
  "tracing",
  "tracing-core",
@@ -989,6 +989,13 @@ name = "trace-clock-rdtsc"
 version = "0.1.0"
 dependencies = [
  "trace-event",
+]
+
+[[package]]
+name = "trace-cpu-hint"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
