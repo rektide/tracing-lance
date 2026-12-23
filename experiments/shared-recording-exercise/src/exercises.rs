@@ -3924,7 +3924,7 @@ pub fn run_exercise_5() -> Exercise5Report {
         &row_obs,
         &full_expected,
         &core_expected,
-        "Native gap: trace_capture::TracingLayer does not override Layer::on_follows_from (7/8 full, 7/7 core PASS)",
+        "Complete 8/8 including follows_from, cross-worker record updates, control-char \\u0001, and signed -3_i64",
     );
     let col = summarize_ex5_assembly(
         "Column (per-cpu-soa-pipeline)",
@@ -3935,13 +3935,13 @@ pub fn run_exercise_5() -> Exercise5Report {
         "Complete 8/8 including follows_from, cross-worker record updates, control-char \\u0001, and signed -3_i64",
     );
 
-    // Negative verifier proofs against both Row (core 7-obs baseline) and Column (full 8-obs baseline).
+    // Negative verifier proofs against both Row and Column (full 8-obs baseline).
     let (
         substituted_parent_row,
         cleared_parent_row,
         omitted_field_row,
         unexpected_field_row,
-    ) = run_negative_mutations(&row_obs, &core_expected);
+    ) = run_negative_mutations(&row_obs, &full_expected);
     let (
         substituted_parent_col,
         cleared_parent_col,

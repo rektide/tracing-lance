@@ -594,21 +594,18 @@ fn exercise_5_independent_post_producer_death_reader_and_negative_proofs() {
         Some(TypedValue::Str("a\u{0001}b".to_owned()))
     );
 
-    // Row: honestly exposes the native `TracingLayer` gap (`on_follows_from` not overridden)
-    // on the full 8-observation contract while passing the 7/7 core contract cleanly
-    // with ZERO `SymbolDict` / producer handles alive!
-    assert!(!r.row.full_contract_report.complete);
+    // Row: passes full 8/8 symbolic contract (including `follows_from` edge via
+    // `TracingLayer::on_follows_from`, both `stage` updates across workers,
+    // control char `\u{0001}`, and signed `-3_i64`) with ZERO `SymbolDict` /
+    // producer handles alive!
+    assert!(r.row.full_contract_report.complete);
     assert_eq!(r.row.full_contract_report.expected_count, 8);
-    assert_eq!(r.row.full_contract_report.observed_count, 7);
-    assert_eq!(r.row.full_contract_report.missing_events, 1);
-    assert!(!r.row.follows_from_observed);
-
-    assert!(r.row.core_contract_report.complete);
-    assert_eq!(r.row.core_contract_report.expected_count, 7);
-    assert_eq!(r.row.core_contract_report.observed_count, 7);
-    assert_eq!(r.row.core_contract_report.wrong_parent_links, 0);
-    assert_eq!(r.row.core_contract_report.missing_fields, 0);
-    assert_eq!(r.row.core_contract_report.unexpected_fields, 0);
+    assert_eq!(r.row.full_contract_report.observed_count, 8);
+    assert_eq!(r.row.full_contract_report.missing_events, 0);
+    assert_eq!(r.row.full_contract_report.wrong_parent_links, 0);
+    assert_eq!(r.row.full_contract_report.missing_fields, 0);
+    assert_eq!(r.row.full_contract_report.unexpected_fields, 0);
+    assert!(r.row.follows_from_observed);
     assert_eq!(r.row.stage_updates_observed, vec!["parsed", "routed"]);
     assert_eq!(r.row.error_status_observed, Some(TypedValue::I64(-3)));
     assert_eq!(

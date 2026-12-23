@@ -12,6 +12,8 @@ sources:
   - { resource: 'agy://c16983fa-3651-4183-bec4-68e857fbc1db', title: 'Column Step 4 verification: updated Ex1b exact 4096-slot lazy-slot check, added Ex2 & Ex3b Column uncapped controls, updated Ex3c lossless extra fidelity check, added Ex4a trigger_pool_sweep, Ex4b max_tile_age=10ms, and Ex4d write-headroom controls, and recorded Column Before vs. After scorecard' }
   - { resource: 'agy://8c333901-97fc-43ba-9e87-efb3936ba3c7', title: 'Ex2 decoupled optional consumer Step 4 verification: added Ex2-Row-Tap1 (NonBlockingTap), Ex2-Row-Tap2 (ArrowProcessor + BatchTap), and Ex2-Column-Tap2 (Capped(4) + headroom_batch_tap for Auth/Obs) controls, tests, and Before vs. After scorecard' }
   - { resource: 'agy://2daac561-947c-492b-9738-a8ab46fb426e', title: 'toolkit-review0 Step 5 verification: upgraded to producer-free Row/Column decoders with ExtraValueTag & repeated-occurrence preservation, added hardened symbolic completeness verifier, added Exercise 5 post-producer-death reader + 3 negative proofs, tightened Ex2 barrier & paced/unpaced controls and Ex4 3 publication-order + combined 3-tile headroom controls' }
+  - { resource: 'agy://bff7383b-af40-40a3-b8fb-efad607adeb8', title: 'Wired Layer::on_follows_from in trace-capture and verified Row matches Column with full 8/8 PASS on Exercise 5' }
+  - { resource: /crates/capture/src/lib.rs, title: 'Row TracingLayer zero-alloc capture with Layer::on_follows_from emitting inline ScalarTag::U64 follows_from records' }
   - { resource: /design/architecture/crossroads0.gpt63a.md, title: 'Specification of the 4 shared adversarial recording comparisons' }
   - { resource: /design/architecture/quiet-lane0.gpt63a.md, title: 'Two-CPU quiet-lane parent visibility, lone-error, and write-headroom controls' }
   - { resource: /design/architecture/toolkit-review0.gpt63a.md, title: 'Composition review driving Steps 1–5 hardening: progress/finality, single-owner headroom, self-contained dictionaries, symbolic edge verification, and Exercise 5 post-producer-death reader' }
@@ -51,7 +53,7 @@ hardened order-independent `verify_symbolic_completeness`.
 | **§2 Single-owner headroom & Ex2 pacing/barrier transparency** (Steps 4–5) | Column `with_pool_write_headroom(1)` + `headroom_batch_tap(pool, 1, ...)` share `SoaTilePool::available_write_tiles()` as single ground truth — all 3 combined 3-tile retention cases (`nothing` / `first lease` / `cloned column with lease dropped`) now achieve **`2` triggers and `0` drops** in Ex4d. Ex2 now uses explicit `Arc<Barrier>` gates proving the optional worker is actively holding its batch/lease at the sample instant, and runs **both** `paced (20ms yield)` (`5,120` rows, `0` drops) and `unpaced (tight loop)` (`3,072` rows, `2,048` drops) Observability controls transparently. |
 | **§3 Interpretation travels with the bytes** (Steps 3–5: `cf0537be`, `0a00c866`, Step 5) | Row `ArrowProcessor` embeds `Dictionary(UInt16, Utf8)` + `ExtraValueTag` directly in `extra` (`decode_extra_row`); `normalize_row_batches` takes **zero `SymbolDict`**, cross-producer symbol-0 collisions (`cost` vs `count`) decode cleanly after both producers drop, and bare `UInt16` `extra.key_sym` fails with `Err(DecodeError::MissingExtraDictionary)`. Ex3c Row `status:u64` schema now passes with **`0` mismatches** (`status = I64(-3)`, `custom_neg = I64(-99)`, typed `status` column `NULL`). Column binds tiles to `pool_id` (`TileOriginMismatch`) and derives sweep/headroom from the recorder's own pool. |
 | **§4 Hardened completeness, control-char fidelity & all 3 publication orders** (Steps 4–5) | Added `SymbolicExpected` / `ExpectedLink::{None, Span(&'static str)}` / `verify_symbolic_completeness` tracking `wrong_parent_links`, `missing_fields`, and `unexpected_fields` over ordered `Vec<(String, TypedValue)>`. Column JSON escapes & unescapes `\u00XX` control chars (`a\u{0001}b`) losslessly. Ex4a verifies `with_pool_trigger_sweep()` across all **3** publication orders (`process_before_close`, `close_first`, `rotate_zero_age_first`) — all export `3,074` rows with parent `Open` and **`0` broken links**. |
-| **Suggested Next Turn — Exercise 5 Independent Post-Producer-Death Reader** (Step 5) | Opens `req_a` + `req_b`, records `req_b.follows_from(&req_a)`, moves `req_a` to another OS worker/CPU (`Cpus_allowed_list`), updates `stage` twice (`parsed`, `routed`), emits quiet `ERROR` with `status = -3_i64` and `payload = "a\u{0001}b"`, **explicitly drops all producers/pools/drivers/subscribers/`ArrowProcessor`s BEFORE decoding**, and proves all 3 negative verifier controls fail cleanly (substituted & cleared `0` parent, omitted & unexpected field, bare-`UInt16` missing dictionary). Column passes **8/8** full contract; Row passes **7/7** core contract and honestly exposes the native `trace_capture::TracingLayer` gap (`Layer::on_follows_from` not overridden -> `7/8`, `missing_events = 1`). |
+| **Suggested Next Turn — Exercise 5 Independent Post-Producer-Death Reader** (Step 5 + `863eec60`) | Opens `req_a` + `req_b`, records `req_b.follows_from(&req_a)`, moves `req_a` to another OS worker/CPU (`Cpus_allowed_list`), updates `stage` twice (`parsed`, `routed`), emits quiet `ERROR` with `status = -3_i64` and `payload = "a\u{0001}b"`, **explicitly drops all producers/pools/drivers/subscribers/`ArrowProcessor`s BEFORE decoding**, and proves all 3 negative verifier controls fail cleanly (substituted & cleared `0` parent, omitted & unexpected field, bare-`UInt16` missing dictionary). With `trace_capture::TracingLayer::on_follows_from` wired (`863eec60`), **both Row AND Column pass the full 8/8 contract** (`follows_from = true`, `missing_events = 0`, `wrong_parent_links = 0`). |
 
 ## Current Scorecard (Release Run)
 
@@ -64,16 +66,16 @@ Observed on Linux x86-64 (Ex1 spread `[0, 1, 2, 3]`, Ex4 migration
 | **Ex1a** 4,080-row burst, 4 CPUs spread, reader stopped | PASS (`4080/4080`, `0` drops) | PASS (`4080/4080`, `0` drops; actual `4096` slots) |
 | **Ex1b** 4,080-row burst, 1 pinned CPU, reader stopped | PASS (`4080/4080`, `0` drops) | PASS (`4080/4080`, `0` drops; actual `4096` slots, `0` idle tiles stranded) |
 | **Ex1c** Eventual delivery with active reader (`Authoritative`) | PASS (`4080/4080`, `0` drops) | PASS (`4080/4080`, `0` drops) |
-| **Ex2** Slow optional export / pinned `ArrayRef` (50 ms, barrier-verified) | `FanOut` **BLOCKS** (`0` rows, `50.2 ms`); **`NonBlockingTap`**: PASS (`1984` rows, `0.15 ms`, `barrier-held=true`, `8/8` blocks free); **`BatchTap`**: PASS (`31 b / 1984 r`, `0.04 ms`, `barrier-held=true`, `8/8` blocks free) | `Capped(4)` unguarded: `1` pin=`185 KiB` (progress `5120`); `4` pins exhaust (`51.6 ms` Auth / `2048` Obs drops); Uncapped: PASS (`2048 r`, `0.01 ms`); **`Capped(4)` + `headroom_batch_tap(2)`**: Auth PASS (`5120 r`, `1.06 ms`, `0` drops) / Obs paced (20ms yield) PASS (`5120 r`, `1.05 ms`, `0` drops) / Obs unpaced (tight loop) FAIL (`3072 r`, `0.01 ms`, `2048` drops) |
-| **Ex3a** Stalled required consumer (30 ms, capped `Authoritative`) | PASS (blocked `30.3 ms`, `1024/1024`, `0` drops) | PASS (blocked `31.7 ms`, `4096/4096`, `0` drops) |
+| **Ex2** Slow optional export / pinned `ArrayRef` (50 ms, barrier-verified) | `FanOut` **BLOCKS** (`0` rows, `50.4 ms`); **`NonBlockingTap`**: PASS (`1984` rows, `0.04 ms`, `barrier-held=true`, `8/8` blocks free); **`BatchTap`**: PASS (`31 b / 1984 r`, `0.03 ms`, `barrier-held=true`, `8/8` blocks free) | `Capped(4)` unguarded: `1` pin=`185 KiB` (progress `5120`); `4` pins exhaust (`52.1 ms` Auth / `2048` Obs drops); Uncapped: PASS (`2048 r`, `0.02 ms`); **`Capped(4)` + `headroom_batch_tap(2)`**: Auth PASS (`5120 r`, `1.03 ms`, `0` drops) / Obs paced (20ms yield) PASS (`5120 r`, `1.09 ms`, `0` drops) / Obs unpaced (tight loop) FAIL (`3072 r`, `0.02 ms`, `2048` drops) |
+| **Ex3a** Stalled required consumer (30 ms, capped `Authoritative`) | PASS (blocked `30.4 ms`, `1024/1024`, `0` drops) | PASS (blocked `30.8 ms`, `4096/4096`, `0` drops) |
 | **Ex3b** >1,024-block backlog stress (20,000 rows + spill, reader stopped) | Capped `max=1024`: FAIL (`16384/20000`, `3616` drops); Uncapped: PASS (`20000/20000`, `0` drops, `1250` blocks / `2` segs, wave2 reuse=`Some(true)`) | Capped `max=2048`: PASS (`20000/20000`, `0` drops, `20` tiles); Uncapped `new_uncapped(4, 2)`: PASS (`20000/20000`, `0` drops, `20` tiles / `3708 KiB`, wave2 reuse=`Some(true)`) |
 | **Ex3c** Strict typed value fidelity (`status = -3_i64`, `custom_neg = -99_i64`, producer-free) | PASS w/ `i64` schema (`0` mismatches); PASS w/ `status:u64` schema (`0` mismatches; typed `status` NULL=`Some(true)`, `status=Some(I64(-3))` & `custom_neg=Some(I64(-99))` lossless via `ExtraValueTag`) | PASS (`0` mismatches; typed `status` NULL=`Some(true)`, `status=Some(I64(-3))` & `custom_neg=Some(I64(-99))` lossless in `extra`) |
 | **Ex4a** Two-CPU quiet-lane migration (complete recording) | PASS (`3074/3074`, `open=true`, `err=true`, `close=true`, `broken=0`) | PASS (`3074/3074`, `open=true`, `err=true`, `close=true`, `broken=0`) |
 | **Ex4a** Two-CPU quiet-lane migration (triggered, all 3 publication orders) | PASS (exported `3072`, error parent `found=true`, `broken=0`) | Default: PASS (`broken=0`, late-resolved=`1`); Flush-on-move: PASS; **`with_pool_trigger_sweep()` all 3 orders**: PASS (`process_before_close=PASS`, `close_first=PASS`, `rotate_zero_age_first=PASS`; all `0` broken links) |
-| **Ex4b** Lone `ERROR` visibility without explicit flush (50 ms window) | Default (`max_batch_age=None`): Transport PASS (`Some(9) us`), Arrow[64] FAIL; Opt-in (`max_batch_age=10ms`): Arrow[64] PASS (`Some(10322) us`, `1` row) | Default (no `max_tile_age`): FAIL; Opt-in (`max_tile_age=10ms`): PASS (`Some(10169) us`, `1` row) |
+| **Ex4b** Lone `ERROR` visibility without explicit flush (50 ms window) | Default (`max_batch_age=None`): Transport PASS (`Some(9) us`), Arrow[64] FAIL; Opt-in (`max_batch_age=10ms`): Arrow[64] PASS (`Some(10347) us`, `1` row) | Default (no `max_tile_age`): FAIL; Opt-in (`max_tile_age=10ms`): PASS (`Some(10144) us`, `1` row) |
 | **Ex4d** `Capped(3)` write headroom + combined 3-tile recorder+tap control | N/A (Row copies out of transport pool) | Single-control: Default FAIL (`1` drop) / `with_pool_write_headroom(1)` PASS (`0` drops, `1` trigger); **Combined 3-tile (nothing / lease / cloned col)**: PASS (all 3: `2` triggers, `0` drops, recycled) |
 | **Ex4c** Forced gap check (drop middle row & drop `Open`) | PASS (mid `complete=false`, `missing=1`; open `broken=2`) | PASS (mid `complete=false`, `missing=1`; open `broken=2`) |
-| **Ex5** Independent post-producer-death reader + hardened symbolic verifier | Full 8/8: FAIL (`7/8`, `missing=1` — `TracingLayer` lacks `on_follows_from`); Core 7/7: PASS (`7/7`, producer dropped before decode, `status=Some(I64(-3))`, `payload=Some(Str("a\u{1}b"))`) | Full 8/8: PASS (`8/8`, producer dropped before decode, `follows_from=true`, `status=Some(I64(-3))`, `payload=Some(Str("a\u{1}b"))`) |
+| **Ex5** Independent post-producer-death reader + hardened symbolic verifier | Full 8/8: PASS (`8/8`, producer dropped before decode, `follows_from=true`, `status=Some(I64(-3))`, `payload=Some(Str("a\u{1}b"))`) | Full 8/8: PASS (`8/8`, producer dropped before decode, `follows_from=true`, `status=Some(I64(-3))`, `payload=Some(Str("a\u{1}b"))`) |
 
 ## Detailed Measurements
 
@@ -90,21 +92,21 @@ Observed on Linux x86-64 (Ex1 spread `[0, 1, 2, 3]`, Ex4 migration
 
 | Case | Policy | Pinned Pool Bytes | Logical `ArrayRef` Bytes | Required Progress During Stall | Worst Emitter Delay (ms) | Drops | Complete |
 |---|---|---:|---:|---:|---:|---:|---|
-| Row `FanOut<Required, SlowOpt>` + barrier-held `ArrayRef` | Authoritative | `0 B` (design inference; `barrier-held=true`, `8/8` blocks free) | — | `0` rows | `50.19` | `0` | PASS |
-| Column (`1 ArrayRef` pinned / `4` tiles) | Authoritative | `189824 B` (`1` opt / `1` peak in-flight, `4` pool tiles) | `8288 B` | `5120` rows | `1.60` | `0` | PASS (`recycled=true`) |
-| Column (`4 ArrayRef`s pinned / `4` tiles) | Authoritative | `759296 B` (`4` opt / `4` peak in-flight, `4` pool tiles) | `33152 B` | `0` rows | `51.59` | `0` | PASS (`recycled=true`) |
+| Row `FanOut<Required, SlowOpt>` + barrier-held `ArrayRef` | Authoritative | `0 B` (design inference; `barrier-held=true`, `8/8` blocks free) | — | `0` rows | `50.35` | `0` | PASS |
+| Column (`1 ArrayRef` pinned / `4` tiles) | Authoritative | `189824 B` (`1` opt / `1` peak in-flight, `4` pool tiles) | `8288 B` | `5120` rows | `1.04` | `0` | PASS (`recycled=true`) |
+| Column (`4 ArrayRef`s pinned / `4` tiles) | Authoritative | `759296 B` (`4` opt / `4` peak in-flight, `4` pool tiles) | `33152 B` | `0` rows | `52.05` | `0` | PASS (`recycled=true`) |
 | Column (`4 ArrayRef`s pinned / `4` tiles) | Observability | `759296 B` (`4` opt / `4` peak in-flight, `4` pool tiles) | `33152 B` | `0` rows | `0.01` | `2048` | FAIL (`recycled=true`) |
-| Column (`4 ArrayRef`s pinned / uncapped mode) | Observability (uncapped) | `759296 B` (`4` opt / `4` peak in-flight, `6` pool tiles) | `33152 B` | `2048` rows | `0.01` | `0` | PASS (`recycled=true`) |
+| Column (`4 ArrayRef`s pinned / uncapped mode) | Observability (uncapped) | `759296 B` (`4` opt / `4` peak in-flight, `6` pool tiles) | `33152 B` | `2048` rows | `0.02` | `0` | PASS (`recycled=true`) |
 
 #### Ex2 Decoupled Optional Consumer Controls (Barrier-Synchronized Lease Sample)
 
 | Control | Policy / Pacing | Required Progress During Stall | Worst Emitter Delay (ms) | Required Drops | Live Barrier Sample (While Held) | Optional Tap Accounting | Complete |
 |---|---|---:|---:|---:|---|---|---|
-| **Ex2-Row-Tap1** (`NonBlockingTap`, `cap=2`) | Authoritative | `1984` rows | `0.15` | `0` | `held=true`, `8/8` blocks free (`0 B` inference) | `fwd=128 r (2 b)` / `drop=1920 r (30 b)`, `hi=2` | PASS |
-| **Ex2-Row-Tap2** (`ArrowProcessor` + `wrap_batch_tap`, `cap=2`) | Authoritative | `31 b / 1984 r` | `0.04` | `0` | `held=true`, `8/8` blocks free (`0 B` inference) | `fwd=2/32 b (128 r)` / `drop=30 b (1920 r)`, `hi=2` | PASS |
-| **Ex2-Column-Tap2** (`Capped(4)` + `headroom_batch_tap`, `cap=4`, `headroom=2`) | Authoritative (credit backpressure) | `5120` rows | `1.06` | `0` | `held=true`, `in_flight=2`, `avail_write=2`; after join `4/4` `recycled=true` | `fwd=2/6 b (2048 r)` / `drop=4 b (headroom=4)`, `hi=2` | PASS |
-| **Ex2-Column-Tap2** (`Capped(4)` + `headroom_batch_tap`, `cap=4`, `headroom=2`) | Observability (paced 20ms yield) | `5120` rows | `1.05` | `0` | `held=true`, `in_flight=2`, `avail_write=2`; after join `4/4` `recycled=true` | `fwd=2/6 b (2048 r)` / `drop=4 b (headroom=4)`, `hi=2` | PASS |
-| **Ex2-Column-Tap2** (`Capped(4)` + `headroom_batch_tap`, `cap=4`, `headroom=2`) | Observability (unpaced tight loop) | `3072` rows | `0.01` | `2048` | `held=true`, `in_flight=2`, `avail_write=2`; after join `4/4` `recycled=true` | `fwd=2/4 b (2048 r)` / `drop=2 b (headroom=2)`, `hi=2` | FAIL |
+| **Ex2-Row-Tap1** (`NonBlockingTap`, `cap=2`) | Authoritative | `1984` rows | `0.04` | `0` | `held=true`, `8/8` blocks free (`0 B` inference) | `fwd=87 r (2 b)` / `drop=1961 r (31 b)`, `hi=2` | PASS |
+| **Ex2-Row-Tap2** (`ArrowProcessor` + `wrap_batch_tap`, `cap=2`) | Authoritative | `31 b / 1984 r` | `0.03` | `0` | `held=true`, `8/8` blocks free (`0 B` inference) | `fwd=2/32 b (128 r)` / `drop=30 b (1920 r)`, `hi=2` | PASS |
+| **Ex2-Column-Tap2** (`Capped(4)` + `headroom_batch_tap`, `cap=4`, `headroom=2`) | Authoritative (credit backpressure) | `5120` rows | `1.03` | `0` | `held=true`, `in_flight=2`, `avail_write=2`; after join `4/4` `recycled=true` | `fwd=2/6 b (2048 r)` / `drop=4 b (headroom=4)`, `hi=2` | PASS |
+| **Ex2-Column-Tap2** (`Capped(4)` + `headroom_batch_tap`, `cap=4`, `headroom=2`) | Observability (paced 20ms yield) | `5120` rows | `1.09` | `0` | `held=true`, `in_flight=2`, `avail_write=2`; after join `4/4` `recycled=true` | `fwd=2/6 b (2048 r)` / `drop=4 b (headroom=4)`, `hi=2` | PASS |
+| **Ex2-Column-Tap2** (`Capped(4)` + `headroom_batch_tap`, `cap=4`, `headroom=2`) | Observability (unpaced tight loop) | `3072` rows | `0.02` | `2048` | `held=true`, `in_flight=2`, `avail_write=2`; after join `4/4` `recycled=true` | `fwd=2/4 b (2048 r)` / `drop=2 b (headroom=2)`, `hi=2` | FAIL |
 
 ### Exercise 3 — Stalled Required Consumer & Strict Typed Value Fidelity
 
@@ -112,8 +114,8 @@ Observed on Linux x86-64 (Ex1 spread `[0, 1, 2, 3]`, Ex4 migration
 
 | Sub-case | Assembly | Peak Units | Peak Bytes | Observed / Emitted | Drops | Recycled All | Verdict |
 |---|---|---:|---:|---:|---:|---|---|
-| 3a Capped (30 ms stall) | Row (`4x64` fixed) | `4` blocks | — | `1024/1024` (`30.3 ms`) | `0` | yes | PASS |
-| 3a Capped (30 ms stall) | Column (`3x1024` fixed) | `3` tiles | — | `4096/4096` (`31.7 ms`) | `0` | yes | PASS |
+| 3a Capped (30 ms stall) | Row (`4x64` fixed) | `4` blocks | — | `1024/1024` (`30.4 ms`) | `0` | yes | PASS |
+| 3a Capped (30 ms stall) | Column (`3x1024` fixed) | `3` tiles | — | `4096/4096` (`30.8 ms`) | `0` | yes | PASS |
 | 3b Bounded control (+spill) | Row (capped `max=1024`, `depth=16`) | `1024` blocks (`1` seg) | `2048 KiB` | `16384/20000` | `3616` | true | FAIL |
 | 3b Uncapped stress (+spill) | Row (uncapped mode, `depth=16`) | `1250` blocks (`2` segs) | `2500 KiB` | `20000/20000` | `0` | true (wave2 reuse=`Some(true)`) | PASS |
 | 3b Bounded control (+spill) | Column (capped `max=2048`, `1024`-row tiles) | `20` tiles | `3707 KiB` | `20000/20000` | `0` | true | PASS |
@@ -145,9 +147,9 @@ Observed on Linux x86-64 (Ex1 spread `[0, 1, 2, 3]`, Ex4 migration
 | Assembly | Transport Visible (us) | Arrow Batch Visible (us) | Rows Before Flush | After Explicit Flush |
 |---|---|---|---:|---|
 | Row (`DriverHandle` + `ArrowProcessor[64]`, `max_batch_age=None`) | PASS (`Some(9)`) | FAIL (`None`) | `0` | PASS |
-| Row (`ArrowProcessor[64]` + `max_batch_age=10ms`) | PASS (`Some(8)`) | PASS (`Some(10322)`) | `1` | PASS |
+| Row (`ArrowProcessor[64]` + `max_batch_age=10ms`) | PASS (`Some(17)`) | PASS (`Some(10347)`) | `1` | PASS |
 | Column (`SoaTilePool` + arrow consumer) | FAIL (`None`) | FAIL (`None`) | `0` | PASS |
-| Column (`SoaFlightRecorder` + `max_tile_age=10ms`) | PASS (`Some(10169)`) | PASS (`Some(10169)`) | `1` | PASS |
+| Column (`SoaFlightRecorder` + `max_tile_age=10ms`) | PASS (`Some(10144)`) | PASS (`Some(10144)`) | `1` | PASS |
 
 #### 4d — `Capped(3)`, `pre_window=8` Write Headroom & Combined 3-Tile Recorder+Tap Control
 
@@ -166,7 +168,7 @@ Observed on Linux x86-64 (Ex1 spread `[0, 1, 2, 3]`, Ex4 migration
 
 | Assembly | Producer Dropped Before Decode | Batches | Decoded Obs | Full 8/8 (w/ `follows_from`) | Core 7/7 | `stage` Updates | Error `status` / `payload` | Notes |
 |---|---|---:|---:|---|---|---|---|---|
-| Row (`crates/*`) | `true` | `1` | `7` | FAIL (`missing=1`) | PASS | `["parsed", "routed"]` | `Some(I64(-3))` / `Some(Str("a\u{1}b"))` | Native gap: `trace_capture::TracingLayer` does not override `Layer::on_follows_from` (`7/8` full, `7/7` core PASS) |
+| Row (`crates/*`) | `true` | `1` | `8` | PASS (`missing=0`) | N/A (full 8/8 PASS) | `["parsed", "routed"]` | `Some(I64(-3))` / `Some(Str("a\u{1}b"))` | Complete `8/8` including `follows_from`, cross-worker record updates, control-char `\u0001`, and signed `-3_i64` |
 | Column (`per-cpu-soa-pipeline`) | `true` | `2` | `8` | PASS (`missing=0`) | N/A (full 8/8 PASS) | `["parsed", "routed"]` | `Some(I64(-3))` / `Some(Str("a\u{1}b"))` | Complete `8/8` including `follows_from`, cross-worker record updates, control-char `\u0001`, and signed `-3_i64` |
 
 #### Ex5 Negative Verifier & Dictionary Proofs

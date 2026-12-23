@@ -281,11 +281,10 @@ fn main() {
         sc.ex4.forced_gap_col.missing_open_report.broken_parent_links,
     );
     println!(
-        "| **Ex5** Independent post-producer-death reader + hardened symbolic verifier | Full 8/8: {} ({}/8, missing={} — `TracingLayer` lacks `on_follows_from`); Core 7/7: {} (`7/7`, producer dropped before decode, `status={:?}`, `payload={:?}`) | Full 8/8: {} ({}/8, producer dropped before decode, `follows_from={}`, `status={:?}`, `payload={:?}`) |",
+        "| **Ex5** Independent post-producer-death reader + hardened symbolic verifier | Full 8/8: {} ({}/8, producer dropped before decode, `follows_from={}`, `status={:?}`, `payload={:?}`) | Full 8/8: {} ({}/8, producer dropped before decode, `follows_from={}`, `status={:?}`, `payload={:?}`) |",
         pass_fail(sc.ex5.row.full_contract_report.complete),
         sc.ex5.row.observations_decoded,
-        sc.ex5.row.full_contract_report.missing_events,
-        pass_fail(sc.ex5.row.core_contract_report.complete),
+        sc.ex5.row.follows_from_observed,
         sc.ex5.row.error_status_observed,
         sc.ex5.row.error_payload_observed,
         pass_fail(sc.ex5.col.full_contract_report.complete),
