@@ -1,0 +1,22 @@
+[package]
+name = "tls-capture-driver"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+arrow-array = "=58.4.2"
+arrow-schema = "=58.4.2"
+boxcar = "=0.2.14"
+rtrb = "=0.4.1"
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry"] }
+try-lock = "=0.2.5"
+
+[dev-dependencies]
+cpu-time = "=1.0.0"

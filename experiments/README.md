@@ -1,18 +1,69 @@
 ---
 type: Navigation
-title: What the MemWAL reader experiments established
-description: Native Lance options for live queries, ordered tailing and restart; consumer failure cases and the remaining case for orchestration.
+title: Experiments index — multi-core ingress, performance, and MemWAL reader findings
+description: Index of standalone experiments across low-contention multi-core collection (tls-batch, tls-stop-slot, tls-grants, tls-lease), performance lessons (PERF.md), Arrow/Lance field schemas, and native MemWAL reader/sink trials.
 resource: /experiments/README.md
 status: maintained
 generated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-29 }
-updated: { by: 'model:openai/gpt-6.2-astra', at: 2026-11-29, note: 'Join native read, restart and multi-producer findings with the consumer experiments' }
+updated: { by: 'model:google/gemini-4-neon', at: 2026-12-12, note: 'Add low-contention TLS block-leasing ingress experiments, PERF.md guide, and standalone experiment conventions' }
 sources:
   - { resource: 'opencode://ses_ddb609eb7ffexO5HCXcqryPASk', title: 'Commission the experiments and synthesize their implications for trace addressing, reader drive and downstream acceptance' }
   - { resource: 'opencode://ses_dd408374bffeEifn5vJk4RdVcR', title: Add process-crash and quiet archive checks for the native producer' }
   - { resource: /design/reader/kubeless-assessment-handoff0.gpt62s.md, title: The reader assessment that motivated the experiments }
+  - { resource: /experiments/PERF.md, title: Multi-core collection cost anatomy, Tracy comparison, and Arrow/symbol roadmap }
+  - { resource: /experiments/DRIVER.md, title: Driver strategies, lifecycle, paired rtrb<u8> spill, dual delivery contracts, and multi-shard scaling }
+  - { resource: /experiments/tls-capture-driver/README.md, title: Paired rtrb<u8> spill, pluggable clocks, direct emitters, ParkedWake driver, finite cut(), and 4-shard Arrow scaling }
+  - { resource: /experiments/tls-arrow/README.md, title: Deferred CallsitePlan Arrow RecordBatch and Metrics fan-out processors }
+  - { resource: /experiments/tls-lease/README.md, title: Cache-isolated rtrb block leasing, zero-RMW hazard leases, 64B events, and boxcar::Vec growth }
+  - { resource: /experiments/tls-grants/README.md, title: Fixed 64-bit directory block-ID grants and parked-emitter reclamation }
+  - { resource: /experiments/tls-batch/README.md, title: Pooled ring ingress, routing probes, and tracing adapter baseline }
 ---
 
-# What the MemWAL reader experiments established
+# Experiments Index
+
+This directory holds isolated, reproducible experiments excluded from the root Cargo workspace so each hypothesis can be tested, benchmarked, and preserved cleanly as a baseline.
+
+**Start with [`PERF.md`](PERF.md)** for the multi-core performance guide and Tracy architectural comparison, and **[`DRIVER.md`](DRIVER.md)** for spill space, dual delivery contracts, driver wake/flush lifecycle, and multi-shard consumer scaling.
+
+## Experiment map
+
+| Area | Directory | What it establishes |
+|---|---|---|
+| **Multi-core ingress** | [`tls-batch/`](tls-batch/README.md) | Fixed pool of `rtrb` rings with TLS `(hint, stride)` four-head probing, `tracing::Layer` adapter, allocation probe, and 168-trial instrumentation ([design](../design/tracing/tls-batch-build0.gpt63a.md), [probes](../design/tracing/tls-batch-instrumentation0.gpt63a.md)). |
+| **Multi-core ingress** | [`tls-stop-slot/`](tls-stop-slot/src/main.rs) | Exhaustive interleaving witness (12,870 schedules) for cutting a block at the first unfinished slot with a reader-placed stop marker ([design](../design/tracing/tls-batch-stop-slot0.gpt63a.md)). |
+| **Multi-core ingress** | [`tls-grants/`](tls-grants/README.md) | Replace four-head probing with an `AtomicU64` free-block directory, per-`Cursor` predecessor links for strict stream order across spills/thread moves, parked-emitter partial recall, and fallible `Err((Refusal, T))` return. |
+| **Multi-core ingress** | [`tls-lease/`](tls-lease/README.md) | Fixes `Block` false sharing (`safe_grants`, 100% safe, up to **269–679 M rows/s**), tests zero-RMW Linux `membarrier` hazard leases (`4.3–5.5 ns` direct), shrinks `Observation` **336 B → 64 B** `CompactEvent`, and adds zero-copy `boxcar::Vec` growth + emitter-pressure / reader-age recall. |
+| **Multi-core ingress + Arrow** | [`tls-arrow/`](tls-arrow/README.md) | Deferred-work prototype (`#![forbid(unsafe_code)]`): captures only `&'static Metadata` + 1-byte `field.index()`; fans out `visit_slices` into a lazy-`CallsitePlan` **Arrow `RecordBatch` processor** (**13.5 M rows/s** on 1 core) and a `Plan::Skip` **Metrics processor** (**26.9 M rows/s**). |
+| **Capture, spill & driver** | [`tls-capture-driver/`](tls-capture-driver/README.md) | **Latest Option 2 probe (`#![forbid(unsafe_code)]`).** Paired `rtrb<u8>` zero-alloc spill (`EventSlot` is 64 B `Copy`), pluggable `Clock`, direct non-`tracing` emitter (**280 M/s**), `try_emit` vs `emit_blocking`, `ParkedWake` (**3.8 µs** wake), finite `cut()` flush under load, and **4-shard Arrow (`83.3 M rows/s`)**. |
+| **Field & Arrow schemas** | [`field-features/`](field-features/README.md) | Six-build `List<Struct>` feature-width compatibility and runtime mappers on Lance 14.0.3 ([design](../design/tracing/runtime-mappers0.gpt62a.md)). |
+| **Field & Arrow schemas** | [`jsonb-field-features/`](jsonb-field-features/README.md) | Tagged JSONB field layout compatibility across 64 writer/reader numeric policies. |
+| **Native producer & WAL** | [`native-memwal-read/`](native-memwal-read/README.md) | Live writer-local `LsmScanner` vs external `WalTailer` vs base-table catch-up on Lance 14.0.3. |
+| **Native producer & WAL** | [`wal-resume/`](wal-resume/src/main.rs) | Mid-entry resume across epochs and WAL retirement handoff to base table ([notes](../design/reader/wal-resume0.gpt62a.md)). |
+| **Native producer & WAL** | [`multi-producer-wal/`](multi-producer-wal/README.md) | Multi-producer shard discovery and per-producer ordered tailing. |
+| **Native producer & WAL** | [`lsm-freshness/`](lsm-freshness/run.sh) | Embedded LanceDB SSTable discovery and split-read watermarks ([notes](../design/reader/lsm-freshness0.gpt62a.md)). |
+| **Native producer & WAL** | [`native-producer-checks/`](native-producer-checks/wal-cut-README.md) | Process-death WAL stage cleanup (`wal-cut`) and archive reopen performance (`perf`). |
+| **Native producer & WAL** | [`native-tail-checks/`](native-tail-checks/perf/README.md) | Native tailer syscall/race witnesses and recorded perf profiles. |
+| **Downstream timeline sinks** | [`timeline-acceptance/`](timeline-acceptance/README.md), [`timeline-pressure/`](timeline-pressure/README.md), [`timeline-latency/`](timeline-latency/README.md), [`timeline-lost-reply/`](timeline-lost-reply/README.md) | Historical SQLite sink fixtures verifying lost-reply receipts, stalled-reader pressure, wake latency, and crash recovery (shared build in [`common/`](common/README.md)). |
+
+---
+
+## Low-contention multi-core ingress (`tls-*`)
+
+The `tls-*` sequence converged on **a bounded, growable leasing service over `rtrb` blocks** designed to feed *any* downstream processor (Arrow/Lance, metrics, OTLP, compressed wire streams, flight recorders):
+
+1. **Leave the read heads in place, lend block IDs** ([`tls-grants`](tls-grants/README.md)): Each `Cursor` (stored in TLS or moved with an application stream) holds a lease on one `rtrb` block at a time and links each new grant to its `previous` `(generation, block_id)`. The reader drains committed prefixes lock-free even if a writer is paused, preserves per-`Cursor` FIFO order across spills and thread migration, and reclaims quiet partial blocks from parked threads without waiting for thread exit.
+2. **Cache-line isolation + zero-copy slices + 64 B slots** ([`tls-lease`](tls-lease/README.md)): Separating `TryLock<WriteEnd<T>>` from `previous` (eliminating cross-core RFO false sharing), draining zero-copy via `rtrb::ReadChunk::as_slices()`, skipping empty blocks via an active bitmask, and shrinking the inline row from **336 B → 64 B** (`CompactEvent` + out-of-line spill) moved 16-thread raw transport from **36.9 → 102–269+ M rows/s** in **100% `#![forbid(unsafe_code)]` Rust** (~10–15 ns/row).
+3. **Zero-RMW `membarrier` vs. safe `TryLock`** ([`PERF.md`](PERF.md#lesson-2-indirection-beats-synchronization-if-you-arent-careful)): Linux `membarrier(PRIVATE_EXPEDITED)` hazard leases proved a **4.3–5.5 ns** zero-RMW hot path is achievable *with* parked-thread reclamation when block/pin pointers are cached directly—while proving that once false sharing is removed, safe `TryLock` (~8–10 ns) is already fast enough to be the portable default and `tracing`'s scoped `Arc` dispatch + `Registry` dominates >85% of real callback CPU.
+4. **Zero-copy growth + pressure/age recall** ([`tls-lease`](tls-lease/README.md#4-growable-boxcarvec--pressure-vs-age-recall)): Backing the pool with `boxcar::Vec` grows `rtrb` blocks up to a cap with zero copying of existing blocks; splitting **emitter-signaled pressure recall** from **reader age-based recall** cut recall barriers ~7–8× over periodic sweeps.
+
+### How to iterate on new experiments
+
+- Create a new standalone folder `experiments/<name>/` with `[workspace]` in its `Cargo.toml` so it builds independently of the root workspace and preserves prior crates as untouched baselines (depend on earlier crates via `path = "../tls-lease"` when comparing head-to-head).
+- Keep `cargo clippy --all-targets --offline -- -D warnings`, exact row-conservation/order stress tests (`cargo test --release --offline`), and a short `README.md` with exact reproduction commands and recorded numbers.
+
+---
+
+## What the MemWAL reader experiments established
 
 **Choose the read by what the caller wants to keep.** A viewer can refresh a query. A tail that promises every event needs an ordered position. An archive consumer can catch up by whole table versions. Only a consumer performing an external action also has to prove whether that action happened. These are different jobs; none of the experiments needed Kubeless to read Lance.
 
