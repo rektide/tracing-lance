@@ -1,0 +1,20 @@
+[package]
+name = "trace-clock-rdtsc"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Emit a Tracy/Mozilla-rr-compatible 5-byte NOP sled before `rdtsc` on x86-64.
+rr-patchable = []
+
+[dependencies]
+trace-event.workspace = true
+
+[dev-dependencies]
+trace-driver.workspace = true
+trace-lease.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"

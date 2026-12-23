@@ -1,36 +1,57 @@
-# tracing-lance
+# tracing-lance — Multi-Core Cache-Respecting Collection Framework
 
-Several Rust `tracing` producers can write to one local Lance dataset. Each
-producer start gets its own native WAL shard and fresh run ID. An independent
-archive owner publishes those rows to the same base table for ordinary Lance
-queries. See the [capture guide](capture/README.md) for setup, mapping and limits.
+A modular, `#![forbid(unsafe_code)]` Rust workspace for **low-contention, cache-respecting multi-core event & `tracing` collection**, designed to feed many pluggable downstream processors (Arrow `RecordBatch`es, Lance MemWAL, Parquet, OTLP, live metrics, flight recorders) from both `tracing` and direct non-`tracing` emitters.
 
-The [native/2 schema reference](SCHEMA.md) lists every column and explains which
-Rust `tracing` callbacks and values survive capture. The [epic and ticket
-outline](ROADMAP.md) maps the qualified build to its evidence and proposes the
-next work on tracing fidelity, span queries, archive operations and long histories.
+## Architecture
 
-`(capture_id, producer_seq)` is the occurrence address in both tiers. The
-worker assigns consecutive sequences after admission; clocks and duplicate
-payloads don't affect identity. A native `WalTailer` can observe durable rows
-before any base commit. A fresh plain table query sees only archived rows.
-
-The [reader and `tracing-lance tail`](reader/README.md) replay archived and hot
-rows, resume after a caller-owned per-run bookmark, and follow new publications.
-Use `tracing-lance tail --dataset "$DATASET" --source-id "$SOURCE" --once`
-to drain a finite opening cut, or omit `--once` to follow. The workspace shares
-`tracing-lance-native` across capture and read-only consumption. Old envelope
-WAL and history crates remain excluded; open old roots with their original
-revision. No automatic format migration, SQLite, Kubeless or OTel runtime.
-
-```sh
-mkdir -p .test-agent/native-demo
-demo=$(mktemp -d "$PWD/.test-agent/native-demo/run.XXXXXXXX")
-TMPDIR="$demo" CARGO_TARGET_DIR="$PWD/target" CARGO_PROFILE_DEV_DEBUG=0 \
-  CARGO_BUILD_JOBS=3 RUSTFLAGS='-C link-arg=-fuse-ld=lld' \
-  cargo +stable run --locked -p tracing-lance --example quickstart -- "$demo/trace.lance"
+```text
+  [tracing::Layer (trace-capture)]     [DirectSite emitters (trace-event)]
+                 │                                       │
+                 └────────── 64 B Copy EventSlot ────────┘
+                             + paired rtrb<u8> spill
+                                       │
+                                       ▼
+          [trace-lease: Growable boxcar::Vec Leasing Service over rtrb]
+           - Cache-isolated TryLock (zero false sharing)
+           - Per-Cursor strict FIFO ordering across spills & thread moves
+           - Emitter-pressure + reader-age partial reclamation (parked threads)
+           - Dual delivery: try_emit (observability) & emit_blocking (event sourcing)
+                                       │
+                                       ▼
+          [trace-driver: Composable OS-Thread Driver / ShardedDriver]
+           - WaitStrategy: FixedPoll | AdaptiveBackoff | ParkedWake (~3.8 µs wake)
+           - Finite cut() flush barriers & try_seal() graceful shutdown
+                                       │  zero-copy &[EventSlot] + &[u8] slices
+                                       ▼
+           [Pluggable Processors — Lazy per-&'static CallsitePlan]
+            ├── trace-arrow    (callsite dict + known-key columns + extra symbols -> RecordBatch)
+            ├── trace-metrics  (Plan::Skip zero-alloc in-place aggregation)
+            └── your sink      (Lance MemWAL, Parquet, Arrow Flight, OTLP, ...)
 ```
 
-The [producer build design](design/tracing/producer-build0.gpt62a.md) and
-[native storage preflight](design/tracing/native-storage-preflight0.gpt62s.md)
-explain the WAL publication and reclamation choices.
+## Workspace Crates
+
+| Crate | Path | Responsibility | Key dependencies |
+|---|---|---|---|
+| **`trace-lease`** | [`crates/lease`](crates/lease/src/lib.rs) | Generic growable `boxcar::Vec` leasing service over paired `(rtrb<T>, rtrb<u8>)` blocks, `Cursor`, `Cut`, `Processor`, `FanOut`, `ShardedPool`. | `rtrb`, `try-lock`, `boxcar` |
+| **`trace-event`** | [`crates/event`](crates/event/src/lib.rs) | Exact 64 B `Copy` `EventSlot<S>`, `SiteDescriptor`, pluggable `Clock` (`NoClock`, `InstantClock`, `WallClock`) & `ClockCalibration`, paired spill codec, and zero-`Registry` `DirectSite`. | `trace-lease` |
+| **`trace-clock-rdtsc`** | [`crates/clock-rdtsc`](crates/clock-rdtsc/src/lib.rs) | Calibrated hardware-counter clocks (`RdtscClock`, `StrictRdtscClock`, `FastHwClock`, `CalibratedRdtscClock`) for x86-64 `RDTSC` / AArch64 `CNTVCT_EL0` with VM-trap guard, automatic `InstantClock` fallback, and isolated `mod arch` `unsafe` boundary. | `trace-event` |
+| **`trace-driver`** | [`crates/driver`](crates/driver/src/lib.rs) | Dedicated OS-thread `DriverHandle` & `ShardedDriver`, pluggable `WaitStrategy` (`FixedPoll`, `AdaptiveBackoff`, `ParkedWake`), finite `flush()`, `shutdown()`. | `trace-lease` |
+| **`trace-capture`** | [`crates/capture`](crates/capture/src/lib.rs) | Zero-schema, zero-alloc `tracing_subscriber::Layer` (`TracingLayer::single` / `::sharded`) with `Observability` and `Authoritative` delivery policies. | `trace-event`, `trace-lease`, `tracing` |
+| **`trace-metrics`** | [`crates/metrics`](crates/metrics/src/lib.rs) | Zero-alloc `Plan::Skip` metrics processor running directly on `&[EventSlot<S>]`. | `trace-event`, `trace-lease` |
+| **`trace-arrow`** | [`crates/arrow`](crates/arrow/src/lib.rs) | Lazy-`CallsitePlan` Arrow `RecordBatch` processor: callsite dictionary, known-key typed columns, and symbol-encoded `extra` fallback. | `arrow-array`, `arrow-schema`, `trace-event`, `trace-lease` |
+
+## Verify & Test
+
+```sh
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --release
+```
+
+## Design Evidence & Benchmarks
+
+All experimental baselines, silicon measurements, and design guides live in [`experiments/`](experiments/README.md):
+
+- **[`experiments/PERF.md`](experiments/PERF.md)** — Per-event cost anatomy, Tracy (`wolfpld/tracy`) architectural comparison, cache-line lessons, and zero-copy Arrow/symbol encoding notes.
+- **[`experiments/DRIVER.md`](experiments/DRIVER.md)** — Spill-space comparison (paired `rtrb<u8>` vs. `Box` vs. size-classed pools vs. Rust `Allocator`), dual delivery contracts, `ParkedWake` futex waking, finite `cut()` flush barriers, and multi-shard Arrow scaling (**83.3 M Arrow rows/s** across 4 shards).
+- **[`experiments/README.md`](experiments/README.md)** — Full index of every standalone experiment (`tls-batch`, `tls-stop-slot`, `tls-grants`, `tls-lease`, `tls-arrow`, `tls-capture-driver`, and historical Lance MemWAL/reader trials).
