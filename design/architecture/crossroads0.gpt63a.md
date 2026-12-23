@@ -7,7 +7,7 @@ status: advisory
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-22 }
 updated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-23 }
 sources:
-  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Test cross-CPU recording, recover the capacity and completeness requirements and frame a continuation for the three options' }
+  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Test cross-CPU recording, capture the toolkit and delivery requirements and frame a continuation about composing several offerings' }
   - { resource: 'opencode://ses_d606535a8ffeMB7fnzR728oj3V', title: 'Sol identified the original delivery and ordering direction and mapped the research sessions' }
   - { resource: 'opencode://ses_d95fc2336ffe3r3JviH4YMLLQv', title: 'Messages 1479–1481: quiet writers, 100% acceptance goal, deterministic block grants over neighbor probing' }
   - { resource: 'opencode://ses_de8eae350ffelJDroAHGGr9FHe', title: 'Messages 237–239: persisted WAL as the restart point for the systemd journal use case' }
@@ -28,6 +28,9 @@ sources:
   - { resource: /experiments/tls-grants/README.md, title: Equal-capacity burst, free-block directory and retry controls }
   - { resource: /experiments/per-cpu-soa-pipeline/src/soa_pool.rs, title: Shared tile recycler, active CPU slots, neighbor probes and publication }
   - { resource: /experiments/zonal-compio-lanes/README.md, title: Lane consolidation and cooperative execution }
+  - { resource: /Cargo.toml, title: Seven workspace members and standalone experiments }
+  - { resource: /experiments/zonal-compio-lanes/Cargo.toml, title: Zonal consumer dependencies on the workspace }
+  - { resource: /experiments/per-cpu-soa-pipeline/Cargo.toml, title: Columnar pipeline dependencies on the workspace }
   - { resource: /experiments/rseq-shm-sidecar/README.md, title: Host-death accounting with a surviving reader }
 ---
 
@@ -42,17 +45,15 @@ event and forget it. A flight recorder can keep nearby details until the next
 incident. A system rebuilding the order tomorrow needs the change intact, in
 the right stream, even if the process died just after saying “paid.”
 
-I'd start with an **embedded, general collector**. Choose where to write by
-CPU, how to grow the shared pool by policy, and what to build by consumer.
-Let the required streams decide when we may forget a row. Keep `tracing`
-first-class and let Arrow be the demanding consumer that pushes the design.
-
-**User direction after the review:** ordinary `tracing` must be capable of
+**User direction after the review:** build a toolkit with multiple offerings
+that people can assemble. Keep exploring distinct systems now and expect to
+prune some later. Composability should outlive this exploratory phase.
+Ordinary `tracing` must be capable of
 complete flight recording. Internal tools are welcome in many cases.
 Backpressure is optional. A recording must also be able to grow without a
 configured ceiling, even if that ultimately exhausts memory.
 
-[Three options](#how-the-three-options-fit) · [Resume the session](#resume-the-experiment-session) · [Conversation guide](discovery0.gpt62s.md) · [What actually ran together](index.md#which-parts-ran-together) · [New two-CPU evidence](quiet-lane0.gpt63a.md)
+[Three options](#how-the-three-options-fit) · [Integration](#what-to-integrate-now) · [Resume the session](#resume-the-experiment-session) · [Conversation guide](discovery0.gpt62s.md) · [What actually ran together](index.md#which-parts-ran-together) · [New two-CPU evidence](quiet-lane0.gpt63a.md)
 
 ## What you already answered
 
@@ -169,13 +170,13 @@ block turnover, off the common per-event path.
 
 Using [Antigravity's original numbering](discovery0.gpt62s.md#decisions-the-rfc-must-make):
 
-1. **Per-CPU columns — strongest measured challenger.** Take the locality
+1. **Per-CPU columns — a fast path to analytical batches.** Take the locality
    and direct column writes seriously. The distinction I care about is
    *whose schema*: time, kind, identity and links are useful to almost
    everyone; turning `status` into an unsigned integer is an application
    decision. A general collector can be columnar. The prototype's particular
    application schema should have to earn its place.
-2. **General collector with elastic lanes — my choice for the public design.**
+2. **General collector with elastic lanes — a starting point for custom processors.**
    Preserve typed facts, defer interpretation and let one or several workers
    drive the readers. Start with a dedicated thread; keep a bounded drain turn
    usable from `compio`. This choice doesn't commit us to a byte codec. The
@@ -189,6 +190,38 @@ Using [Antigravity's original numbering](discovery0.gpt62s.md#decisions-the-rfc-
    ends at a surviving reader's Arrow batches; durable replay needs
    [another acknowledgement](../sinks/lance-review0.gpt63a.md#what-were-buying).
 
+## What to integrate now
+
+**Keep several working assemblies. Share parts when a second assembly can
+actually use them.** Growing or waiting for space is a policy. A processor
+borrowing a readable prefix, an Arrow consumer retaining an immutable tile,
+and a sidecar reading another process's memory have different ownership
+rules. Those differences can justify separate libraries and ready-to-use
+combinations. Users should be able to start with one and replace a part
+without having to construct every layer themselves.
+
+The [root Cargo workspace](../../Cargo.toml) and the standalone trials are
+in the same checkout. Integration already runs in one direction: the
+[zonal trial](../../experiments/zonal-compio-lanes/Cargo.toml) uses the actual
+lease and Arrow crates; the [columnar trial](../../experiments/per-cpu-soa-pipeline/Cargo.toml)
+shares event, capture and clock code but owns its tile lifecycle.
+
+1. **Integrate a common recording exercise first.** Give both embedded
+   assemblies the same ordinary `tracing` workload and compare decoded
+   observations, refusals and checkpoint results. Allow different batch
+   types. Keep running the original trials as comparison points.
+2. **Extract small shared parts next.** For example, both the
+   [zonal](../../experiments/zonal-compio-lanes/src/sys.rs#L133-L158) and
+   [columnar](../../experiments/per-cpu-soa-pipeline/src/cpu_probe.rs#L60-L82)
+   paths want a CPU hint. Sharing that lookup needn't commit either to
+   restartable-sequence reservation. Keep `rseq` and allocator comparisons
+   exploratory. A useful standalone part or assembly can join `crates/`
+   without making every other crate depend on it.
+3. **Prune by use.** Keep an offering if it solves a distinct caller problem,
+   gives a materially different result under the same contract, or enables a
+   combination the others cannot. Retire redundant implementations when a
+   simpler one covers their use cases. Keep the measurements that explain why.
+
 ## Resume the experiment session
 
 The saved Antigravity conversation is **Rseq And Allocator Experiments**.
@@ -201,17 +234,20 @@ Here is the next turn I'd give it:
 > flight recording. Native emitters are welcome too. Both backpressure and
 > uncapped growth to OOM must be available.
 >
-> Give me a short architecture recommendation in chat. Challenge the idea
-> that Option 2's generality and Option 1's columnar layout are compatible.
-> Walk one request through two candidate designs: readable row prefixes, and
-> column tiles with a way for the reader to seal a partial tile. A writer
-> goes quiet after one event, the request fails on another CPU, and an Arrow
-> consumer holds an old batch. Who can see the event, who still owns the
-> memory, and when can we honestly say the recording is complete?
+> We're building a composable toolkit. I want several useful offerings while
+> we learn, with room to prune later. Sketch what someone could assemble
+> today from the three options, which parts are worth integrating into the
+> root workspace next, and which need distinct ownership or deployment models.
+> Keep `rseq` and allocator work exploratory.
 >
-> Pick one design, give the strongest reason it might lose, and propose the
-> smallest experiment that would change your mind. Say what Option 3 would
-> force us to decide now. Keep this turn to the design discussion.
+> Walk one request through the row and column assemblies. A writer goes
+> quiet after one event, the request fails on another CPU, and an Arrow
+> consumer holds an old batch. Who can see the event, who owns the memory,
+> and when is the recording complete? What changes with a sidecar?
+>
+> Recommend one small integration experiment, the evidence that would keep
+> both designs useful, and what would make one redundant. Keep this turn to
+> a short design discussion in chat.
 
 ## What the numbers change
 

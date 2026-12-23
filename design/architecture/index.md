@@ -7,7 +7,7 @@ status: draft
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-22 }
 updated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-23 }
 sources:
-  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Connect the discovery, experiment combinations and decision guides to the Antigravity continuation' }
+  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Connect the experimental assemblies and toolkit integration guidance to the Antigravity continuation' }
   - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Two waves and proposed architectures, especially messages 89–91' }
   - { resource: /design/architecture/discovery0.gpt62s.md, title: Sol's map of the primary and earlier discussions }
   - { resource: /Cargo.toml, title: Working workspace boundary }
@@ -19,7 +19,7 @@ sources:
 
 ## Where to resume
 
-- [Three options](crossroads0.gpt63a.md#how-the-three-options-fit) and [copyable next turn](crossroads0.gpt63a.md#resume-the-experiment-session) — resume **Rseq And Allocator Experiments** at the design question.
+- [Three options](crossroads0.gpt63a.md#how-the-three-options-fit), [what to integrate now](crossroads0.gpt63a.md#what-to-integrate-now) and [copyable next turn](crossroads0.gpt63a.md#resume-the-experiment-session) — resume **Rseq And Allocator Experiments** with a toolkit of composable offerings in mind.
 - [Decision brief](crossroads0.gpt63a.md) — [complete flight recording through `tracing`](crossroads0.gpt63a.md#complete-flight-recording-through-tracing) and [uncapped growth versus backpressure](crossroads0.gpt63a.md#capacity-and-backpressure-are-separate-policies).
 - [Conversation guide](discovery0.gpt62s.md) — jump back into the Antigravity sessions by question or message range.
 - [The recorder kept the error. Where was its parent?](quiet-lane0.gpt63a.md) — three small follow-up probes of visibility, retention and capacity.
