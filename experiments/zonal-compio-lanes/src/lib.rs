@@ -1,12 +1,12 @@
 //! Wave 2 Experiment 1: Zonal Affinity, Elastic Virtual Lanes, `!Send`
 //! Thread-per-Core `compio` Proactors, and Affixed `tracing` Front-Ends.
 //!
-//! Crate root enforces `#![deny(unsafe_code)]`; all OS/hardware primitives
-//! (`rseq` TLS probe + `sched_setaffinity`) are strictly isolated inside `sys`.
+//! Crate root enforces `#![forbid(unsafe_code)]`; OS/hardware CPU-hint and
+//! thread-pinning primitives are delegated to the workspace `trace-cpu-hint`
+//! leaf crate via [`sys`].
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
-#[allow(unsafe_code)]
 pub mod sys;
 
 pub mod compio_core;

@@ -9,9 +9,9 @@ publish = false
 [dependencies]
 arrow-array = "=58.4.2"
 compio = { version = "=0.19.2", default-features = false, features = ["runtime", "fs", "io", "time", "io-uring", "polling"] }
-libc = "=0.2.191"
 trace-arrow = { path = "../../crates/arrow" }
 trace-capture = { path = "../../crates/capture" }
+trace-cpu-hint = { path = "../../crates/cpu-hint" }
 trace-event = { path = "../../crates/event" }
 trace-lease = { path = "../../crates/lease" }
 tracing = { version = "=0.1.44", default-features = false, features = ["std"] }

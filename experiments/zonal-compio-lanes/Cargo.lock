@@ -951,6 +951,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "trace-cpu-hint"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "trace-driver"
 version = "0.1.0"
 dependencies = [
@@ -1255,9 +1262,9 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "compio",
- "libc",
  "trace-arrow",
  "trace-capture",
+ "trace-cpu-hint",
  "trace-driver",
  "trace-event",
  "trace-lease",
