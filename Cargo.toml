@@ -7,6 +7,7 @@ members = [
     "crates/metrics",
     "crates/arrow",
     "crates/clock-rdtsc",
+    "crates/cpu-hint",
 ]
 exclude = ["experiments"]
 resolver = "3"
@@ -26,6 +27,7 @@ tracing-subscriber = { version = "=0.3.23", default-features = false, features =
 try-lock = "=0.2.5"
 
 trace-capture = { path = "crates/capture" }
+trace-cpu-hint = { path = "crates/cpu-hint" }
 trace-driver = { path = "crates/driver" }
 trace-event = { path = "crates/event" }
 trace-lease = { path = "crates/lease" }
