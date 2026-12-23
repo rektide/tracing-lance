@@ -7,7 +7,7 @@ status: advisory
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-22 }
 updated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-23 }
 sources:
-  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Test cross-CPU recording, capture toolkit requirements and prepare the integration discussion from the as-is check-in' }
+  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Test cross-CPU recording, capture toolkit requirements and connect the original integration plan to the subsequent composition review' }
   - { resource: 'opencode://ses_d606535a8ffeMB7fnzR728oj3V', title: 'Sol identified the original delivery and ordering direction and mapped the research sessions' }
   - { resource: 'opencode://ses_d95fc2336ffe3r3JviH4YMLLQv', title: 'Messages 1479–1481: quiet writers, 100% acceptance goal, deterministic block grants over neighbor probing' }
   - { resource: 'opencode://ses_de8eae350ffelJDroAHGGr9FHe', title: 'Messages 237–239: persisted WAL as the restart point for the systemd journal use case' }
@@ -35,6 +35,11 @@ sources:
 ---
 
 # After the two waves: what do we want to be able to ask?
+
+> **Follow-up at `49fbd84b`:** The shared exercise, CPU hint, segmented Row
+> pool, quiet-lane controls and optional taps now exist. This is the earlier
+> planning snapshot. Start with the [composition review](toolkit-review0.gpt63a.md)
+> for current evidence and the next step.
 
 **The opportunity is to capture a fact once, close to the CPU doing the
 work, and let several consumers put it to different uses. When consumers
@@ -229,7 +234,8 @@ shares event, capture and clock code but owns its tile lifecycle.
 
 The saved Antigravity conversation is **Rseq And Allocator Experiments**.
 From `~/src/tracing-lance`, run `agy --conversation 93066a9d-27db-40c8-ba01-7b5702285c03`.
-Here is the next turn I'd give it:
+The original assignment is preserved below. For the work after `49fbd84b`,
+use the [updated next turn](toolkit-review0.gpt63a.md#suggested-next-turn).
 
 > Start from the as-is check-in of the seven-crate rewrite and both experiment
 > waves. Read `design/architecture/crossroads0.gpt63a.md` and the two-CPU

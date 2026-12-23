@@ -7,7 +7,9 @@ status: draft
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-22 }
 updated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-23 }
 sources:
-  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Point the post-check-in continuation at the first shared recording exercise' }
+  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Track the first shared recording exercise through the review of composition, ownership and progress at 49fbd84b' }
+  - { resource: /design/architecture/toolkit-review0.gpt63a.md, title: Composition tests and steering following the Row and Column changes }
+  - { resource: /experiments/shared-recording-exercise/README.md, title: Before and after controls for both embedded collectors }
   - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Two waves and proposed architectures, especially messages 89–91' }
   - { resource: /design/architecture/discovery0.gpt62s.md, title: Sol's map of the primary and earlier discussions }
   - { resource: /Cargo.toml, title: Working workspace boundary }
@@ -19,21 +21,22 @@ sources:
 
 ## Where to resume
 
-- [Copyable next turn](crossroads0.gpt63a.md#resume-the-experiment-session) — resume **Rseq And Allocator Experiments** after the as-is check-in. Start with a shared recording exercise for the row and column implementations.
+- **[Current review at `49fbd84b`](toolkit-review0.gpt63a.md)** — what works in combination, what failed in new schedules, and [the next integration exercise](toolkit-review0.gpt63a.md#what-i-would-do-next).
+- [Shared recording scorecard](../../experiments/shared-recording-exercise/README.md) — the first comparison is built. See the [review of completeness claims](toolkit-review0.gpt63a.md#4-tighten-what-complete-means) before generalizing the individual passes.
 - [Three options](crossroads0.gpt63a.md#how-the-three-options-fit) and [what to integrate now](crossroads0.gpt63a.md#what-to-integrate-now) — which parts could support several offerings while the experiments remain independent.
 - [Decision brief](crossroads0.gpt63a.md) — [complete flight recording through `tracing`](crossroads0.gpt63a.md#complete-flight-recording-through-tracing) and [uncapped growth versus backpressure](crossroads0.gpt63a.md#capacity-and-backpressure-are-separate-policies).
 - [Conversation guide](discovery0.gpt62s.md) — jump back into the Antigravity sessions by question or message range.
-- [The recorder kept the error. Where was its parent?](quiet-lane0.gpt63a.md) — three small follow-up probes of visibility, retention and capacity.
+- [The recorder kept the error. Where was its parent?](quiet-lane0.gpt63a.md) — original visibility and capacity failures behind Ex4. The [earlier handoff](crossroads0.gpt63a.md#resume-the-experiment-session) gives the Antigravity session ID and original assignment.
 
 ## What should a caller be able to rely on?
 
-- [Observation versus authoritative event](../tracing/tls-performance-handoff0.gpt63a.md#new-requirement-event-sourcing) — two interfaces and the earlier replay test. [Current admission](../../crates/lease/src/lib.rs#L517-L642) now returns the unaccepted value from `offer`.
+- [Observation versus authoritative event](../tracing/tls-performance-handoff0.gpt63a.md#new-requirement-event-sourcing) — two interfaces and the earlier replay test. [Current admission](../../crates/lease/src/lib.rs#L683-L712) returns the unaccepted value from `offer`.
 - [What order must survive?](../tracing/tls-batch-comparison0.gpt63a.md#first-decision-what-order-must-survive) — examples where all rows arrive and the final state is still wrong.
 - [What should survive a crash?](../sinks/lance-review0.gpt63a.md#what-were-buying) — admission, confirmed log, query visibility and consumer restart.
 
 ## Which parts ran together?
 
-The [workspace](../../Cargo.toml) contains seven collection crates. Its [end-to-end test](../../crates/arrow/tests/end_to_end.rs#L24-L93) feeds metrics and Arrow from the same `tracing` capture. The experiments below are **standalone**. Start with the combination closest to your question.
+The [workspace](../../Cargo.toml) contains eight crates including the [CPU hint](../../crates/cpu-hint/src/lib.rs) shared by the columnar and zonal experiments. Its [end-to-end test](../../crates/arrow/tests/end_to_end.rs#L24-L93) feeds metrics and Arrow from the same `tracing` capture. The experiments below are **standalone**. Start with the combination closest to your question.
 
 | Second wave | Exercised together | Limit of the comparison |
 |---|---|---|
