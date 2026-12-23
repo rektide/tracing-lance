@@ -55,6 +55,7 @@ pub use frontends::{
     set_global_soa_direct, with_local_soa_direct,
 };
 pub use soa_pool::{
-    CallsitePlan, CapacityMode, DeliveryPolicy, FieldTarget, SoaConsumerStats,
-    SoaTileArrowConverter, SoaTileData, SoaTilePool, TILE_ROWS, soa_schema, spawn_arrow_consumer,
+    CallsitePlan, CapacityMode, DeliveryPolicy, FieldTarget, QuietSweep, RecvTileResult,
+    SoaConsumerStats, SoaTileArrowConverter, SoaTileData, SoaTilePool, TILE_ROWS, soa_schema,
+    spawn_arrow_consumer,
 };

@@ -15,7 +15,9 @@
 //!   **zero-copy Arrow `RecordBatch`es**. Every materialized tile automatically
 //!   recycles back to [`SoaTilePool`] when its Arrow `Buffer`s drop.
 
-use crate::soa_pool::{SoaTileArrowConverter, SoaTileData, SoaTilePool};
+use crate::soa_pool::{
+    CapacityMode, RecvTileResult, SoaTileArrowConverter, SoaTileData, SoaTilePool,
+};
 use arrow_array::RecordBatch;
 use std::{
     collections::VecDeque,
@@ -24,8 +26,11 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 use trace_event::ClockCalibration;
+
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 pub const LEVEL_TRACE: u8 = 0;
 pub const LEVEL_DEBUG: u8 = 1;
@@ -120,18 +125,25 @@ pub struct SoaFlightRecorderStats {
     pub tiles_materialized: u64,
     pub rows_materialized: u64,
     pub arrow_batches_emitted: u64,
+    pub quiet_sweep_tiles: u64,
+    pub quiet_sweep_busy_slots: u64,
+    pub history_headroom_evictions: u64,
     pub metrics: Tier1Metrics,
 }
 
 /// Zero-copy SoA Circular Flight-Recorder consumer.
 pub struct SoaFlightRecorder<F: FnMut(RecordBatch)> {
     config: SoaFlightRecorderConfig,
+    effective_pre_trigger_tiles: usize,
     pool: Arc<SoaTilePool>,
     converter: SoaTileArrowConverter,
     on_batch: F,
     window: VecDeque<Box<SoaTileData>>,
     post_tail_remaining: usize,
     manual_trigger: Option<Arc<AtomicBool>>,
+    max_tile_age: Option<Duration>,
+    poll_interval: Duration,
+    trigger_pool_sweep: Option<Arc<SoaTilePool>>,
     metrics: Tier1Metrics,
     total_rows_ingested: u64,
     tiles_ingested: u64,
@@ -139,6 +151,9 @@ pub struct SoaFlightRecorder<F: FnMut(RecordBatch)> {
     triggers_fired: u64,
     tiles_materialized: u64,
     rows_materialized: u64,
+    quiet_sweep_tiles: u64,
+    quiet_sweep_busy_slots: u64,
+    history_headroom_evictions: u64,
 }
 
 impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
@@ -151,12 +166,16 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
         let converter = SoaTileArrowConverter::new(Arc::clone(&pool), calibration);
         Self {
             config,
+            effective_pre_trigger_tiles: config.pre_trigger_tiles,
             pool,
             converter,
             on_batch,
             window: VecDeque::with_capacity(config.pre_trigger_tiles + 1),
             post_tail_remaining: 0,
             manual_trigger: None,
+            max_tile_age: None,
+            poll_interval: DEFAULT_POLL_INTERVAL,
+            trigger_pool_sweep: None,
             metrics: Tier1Metrics::default(),
             total_rows_ingested: 0,
             tiles_ingested: 0,
@@ -164,6 +183,9 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
             triggers_fired: 0,
             tiles_materialized: 0,
             rows_materialized: 0,
+            quiet_sweep_tiles: 0,
+            quiet_sweep_busy_slots: 0,
+            history_headroom_evictions: 0,
         }
     }
 
@@ -173,12 +195,76 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
         self
     }
 
+    /// Opt in to a non-sliding maximum age for partial per-CPU tiles in the
+    /// background consumer loop ([`Self::run`] / [`Self::spawn`]).
+    ///
+    /// When set, idle ticks call [`SoaTilePool::rotate_aged_tiles`] at least
+    /// every `min(poll_interval, max_age / 2)` so quiet lanes (such as a lone
+    /// `ERROR` with no subsequent traffic) become visible automatically without
+    /// manual `flush_all()`.
+    pub fn with_max_tile_age(mut self, max_age: Duration) -> Self {
+        self.max_tile_age = Some(max_age);
+        self
+    }
+
+    /// Override the maximum idle poll interval used when [`Self::with_max_tile_age`]
+    /// is enabled (default `50ms`).
+    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval;
+        self
+    }
+
+    /// Opt in to trigger-time quiet-lane sweeping over `pool`.
+    ///
+    /// Whenever an anomaly triggers Tier-2 export, the recorder immediately
+    /// calls [`SoaTilePool::take_quiet_partial_tiles`], records any contended
+    /// lanes in [`SoaFlightRecorderStats::quiet_sweep_busy_slots`], and exports
+    /// the swept partial tiles directly inside the triggered window before
+    /// `post_trigger_tiles` from hot CPUs can crowd them out.
+    pub fn with_trigger_pool_sweep(mut self, pool: Arc<SoaTilePool>) -> Self {
+        self.trigger_pool_sweep = Some(pool);
+        self
+    }
+
+    /// Opt in to capped-pool write-headroom protection.
+    ///
+    /// When `pool` uses [`CapacityMode::Capped`], caps the retained healthy
+    /// pre-trigger window to `min(pre_trigger_tiles, cap.saturating_sub(min_write_headroom))`
+    /// so retained healthy history never starves active producers of writable
+    /// tiles. Evictions forced by this ceiling increment
+    /// [`SoaFlightRecorderStats::history_headroom_evictions`].
+    pub fn with_write_headroom(
+        mut self,
+        pool: Arc<SoaTilePool>,
+        min_write_headroom: usize,
+    ) -> Self {
+        self.effective_pre_trigger_tiles = match pool.capacity_mode() {
+            CapacityMode::Capped(cap) => self
+                .config
+                .pre_trigger_tiles
+                .min(cap.saturating_sub(min_write_headroom)),
+            CapacityMode::Uncapped => self.config.pre_trigger_tiles,
+        };
+        self
+    }
+
+    /// Effective healthy pre-trigger tile retention limit after any write-headroom clamping.
+    pub fn effective_pre_trigger_tiles(&self) -> usize {
+        self.effective_pre_trigger_tiles
+    }
+
+    /// Configured non-sliding maximum partial tile age, if any.
+    pub fn max_tile_age(&self) -> Option<Duration> {
+        self.max_tile_age
+    }
+
     /// Manually trigger immediate materialization of the currently buffered pre-error window.
     pub fn trigger_now(&mut self) {
         self.triggers_fired += 1;
         while let Some(pre) = self.window.pop_front() {
             self.materialize_tile(pre);
         }
+        self.sweep_quiet_lanes();
         self.post_tail_remaining = self
             .post_tail_remaining
             .max(self.config.post_trigger_tiles);
@@ -193,13 +279,16 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
             tiles_materialized: self.tiles_materialized,
             rows_materialized: self.rows_materialized,
             arrow_batches_emitted: self.converter.total_batches() as u64,
+            quiet_sweep_tiles: self.quiet_sweep_tiles,
+            quiet_sweep_busy_slots: self.quiet_sweep_busy_slots,
+            history_headroom_evictions: self.history_headroom_evictions,
             metrics: self.metrics.snapshot(),
         }
     }
 
     /// Contiguous in-place Tier-1 scan over `&tile.levels[..len]` and `&tile.col_latency_us[..len]`.
     #[inline]
-    fn scan_tier1(&mut self, tile: &SoaTileData) -> bool {
+    fn scan_tier1_rows(&mut self, tile: &SoaTileData) -> bool {
         let len = tile.len();
         self.metrics.total_events += len as u64;
 
@@ -241,12 +330,17 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
             }
         }
 
+        anomaly
+    }
+
+    #[inline]
+    fn scan_tier1(&mut self, tile: &SoaTileData) -> bool {
+        let mut anomaly = self.scan_tier1_rows(tile);
         if let Some(flag) = &self.manual_trigger
             && flag.swap(false, Ordering::AcqRel)
         {
             anomaly = true;
         }
-
         anomaly
     }
 
@@ -257,6 +351,26 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
         self.tiles_materialized += 1;
         self.rows_materialized += rows;
         (self.on_batch)(batch);
+    }
+
+    #[cold]
+    fn sweep_quiet_lanes(&mut self) {
+        let Some(pool) = self.trigger_pool_sweep.as_ref() else {
+            return;
+        };
+        let sweep = pool.take_quiet_partial_tiles();
+        self.quiet_sweep_busy_slots += sweep.busy_slots as u64;
+        for tile in sweep.tiles {
+            if tile.is_empty() {
+                self.pool.return_healthy_tile(tile);
+                continue;
+            }
+            self.quiet_sweep_tiles += 1;
+            self.tiles_ingested += 1;
+            self.total_rows_ingested += tile.len() as u64;
+            let _ = self.scan_tier1_rows(&tile);
+            self.materialize_tile(tile);
+        }
     }
 
     /// Ingest one sealed tile from [`SoaTilePool`].
@@ -279,6 +393,7 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
                 self.materialize_tile(pre);
             }
             self.materialize_tile(tile);
+            self.sweep_quiet_lanes();
             self.post_tail_remaining = self
                 .post_tail_remaining
                 .max(self.config.post_trigger_tiles);
@@ -292,20 +407,65 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
         }
 
         // Steady-state healthy path: 0 Arrow RecordBatches, 0 Arc<TileGuard>!
-        let w = self.config.pre_trigger_tiles;
+        let w = self.effective_pre_trigger_tiles;
+        let headroom_clamped = w < self.config.pre_trigger_tiles;
         if w == 0 {
             self.pool.return_healthy_tile(tile);
             self.tiles_recycled_healthy += 1;
+            if headroom_clamped {
+                self.history_headroom_evictions += 1;
+            }
             return;
         }
 
         self.window.push_back(tile);
-        if self.window.len() > w
-            && let Some(old) = self.window.pop_front()
-        {
-            self.pool.return_healthy_tile(old);
-            self.tiles_recycled_healthy += 1;
+        while self.window.len() > w {
+            if let Some(old) = self.window.pop_front() {
+                self.pool.return_healthy_tile(old);
+                self.tiles_recycled_healthy += 1;
+                if headroom_clamped {
+                    self.history_headroom_evictions += 1;
+                }
+            }
         }
+    }
+
+    /// Drive this flight recorder synchronously until its backing [`SoaTilePool`]
+    /// is closed and drained.
+    ///
+    /// When [`Self::with_max_tile_age`] is configured, idle ticks (and periodic
+    /// intervals under load) call [`SoaTilePool::rotate_aged_tiles`] so quiet
+    /// partial tiles become visible automatically without manual `flush_all()`.
+    pub fn run(mut self) -> SoaFlightRecorderStats {
+        if let Some(max_age) = self.max_tile_age {
+            let half_age = (max_age / 2).max(Duration::from_micros(500));
+            let wait_step = self.poll_interval.min(half_age);
+            let mut last_age_check = Instant::now();
+            loop {
+                match self.pool.recv_tile_timeout(wait_step) {
+                    RecvTileResult::Tile(tile) => {
+                        self.on_tile(tile);
+                        if last_age_check.elapsed() >= wait_step {
+                            self.pool.rotate_aged_tiles(max_age);
+                            last_age_check = Instant::now();
+                        }
+                    }
+                    RecvTileResult::Timeout => {
+                        self.pool.rotate_aged_tiles(max_age);
+                        last_age_check = Instant::now();
+                        while let Some(tile) = self.pool.try_recv_tile() {
+                            self.on_tile(tile);
+                        }
+                    }
+                    RecvTileResult::Closed => break,
+                }
+            }
+        } else {
+            while let Some(tile) = self.pool.recv_tile() {
+                self.on_tile(tile);
+            }
+        }
+        self.finish()
     }
 
     /// Recycle any unpinned healthy tiles remaining in the trailing window at shutdown.
@@ -315,6 +475,14 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
             self.tiles_recycled_healthy += 1;
         }
         self.stats()
+    }
+}
+
+impl<F: FnMut(RecordBatch) + Send + 'static> SoaFlightRecorder<F> {
+    /// Spawn a dedicated 1-core OS consumer thread driving this configured
+    /// [`SoaFlightRecorder`] over sealed tiles from its backing [`SoaTilePool`].
+    pub fn spawn(self) -> JoinHandle<SoaFlightRecorderStats> {
+        thread::spawn(move || self.run())
     }
 }
 
@@ -337,11 +505,5 @@ pub fn spawn_flight_recorder_consumer<F>(
 where
     F: FnMut(RecordBatch) + Send + 'static,
 {
-    thread::spawn(move || {
-        let mut recorder = SoaFlightRecorder::new(Arc::clone(&pool), calibration, config, on_batch);
-        while let Some(tile) = pool.recv_tile() {
-            recorder.on_tile(tile);
-        }
-        recorder.finish()
-    })
+    SoaFlightRecorder::new(pool, calibration, config, on_batch).spawn()
 }

@@ -13,14 +13,16 @@ use per_cpu_soa_pipeline::{
     spawn_flight_recorder_consumer, with_local_soa_direct,
 };
 use std::{
+    collections::HashSet,
     sync::{
         Arc, Barrier, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 use trace_clock_rdtsc::RdtscClock;
-use trace_event::Kind;
+use trace_event::{ClockCalibration, Kind, NoClock};
 use tracing::{Event, Subscriber, dispatcher};
 use tracing_subscriber::{
     Layer, layer::Context, layer::SubscriberExt, registry::LookupSpan,
@@ -432,7 +434,7 @@ fn soa_flight_recorder_zero_copy_pre_error_recovery() {
     let batches_bg = Arc::clone(&batches);
     let mut recorder = SoaFlightRecorder::new(
         Arc::clone(&pool),
-        clock.calibration(),
+        ClockCalibration::identity(0),
         cfg,
         move |b| batches_bg.lock().unwrap().push(b),
     );
@@ -996,4 +998,261 @@ fn lossless_typed_field_mismatches_preserve_exact_values_in_extra() {
         let rows = decode_batches(&batches);
         verify_typed_mismatch_and_valid_rows(&rows);
     }
+}
+
+#[test]
+fn quiet_lane0_two_cpu_migration_recovers_parent_with_trigger_sweep() {
+    let clock = NoClock;
+    let pool = SoaTilePool::new(2, 16, 16, DeliveryPolicy::Observability);
+
+    let batches = Arc::new(Mutex::new(Vec::<RecordBatch>::new()));
+    let batches_bg = Arc::clone(&batches);
+    let mut recorder = SoaFlightRecorder::new(
+        Arc::clone(&pool),
+        ClockCalibration::identity(0),
+        SoaFlightRecorderConfig::default(),
+        move |b| batches_bg.lock().unwrap().push(b),
+    )
+    .with_trigger_pool_sweep(Arc::clone(&pool));
+
+    // Run the exact `quiet-lane0` two-CPU schedule on a dedicated thread so the
+    // test runner thread's affinity mask is untouched.
+    let pool_tx = Arc::clone(&pool);
+    let emitter = thread::spawn(move || {
+        reset_thread_state();
+        let subscriber = SoaTracingSubscriber::new(pool_tx, clock, true);
+        let dispatch = dispatcher::Dispatch::new(subscriber);
+        dispatcher::with_default(&dispatch, || {
+            #[cfg(target_os = "linux")]
+            let pin = |cpu: usize| {
+                cpu_probe::pin_current_thread(&[cpu]).expect("pin emitter thread to CPU");
+                assert_eq!(
+                    cpu_probe::current_cpu_id(),
+                    cpu,
+                    "expected thread pinned to CPU {cpu}"
+                );
+            };
+
+            #[cfg(target_os = "linux")]
+            pin(1);
+            let request = tracing::info_span!("request", route = "/checkout");
+
+            #[cfg(target_os = "linux")]
+            pin(0);
+            tracing::error!(parent: &request, status = 503_u64);
+            for _ in 1..3 * TILE_ROWS {
+                tracing::info!(parent: None, status = 200_u64);
+            }
+
+            #[cfg(target_os = "linux")]
+            pin(1);
+            drop(request);
+        });
+    });
+    emitter.join().expect("emitter thread panicked");
+
+    // Process sealed tiles produced by CPU 0 while CPU 1's quiet partial tile
+    // still resides in slot 1: the trigger sweep pulls it into the incident window
+    // before post-trigger tiles from CPU 0 can crowd it out.
+    while let Some(tile) = pool.try_recv_tile() {
+        recorder.on_tile(tile);
+    }
+    pool.flush_and_close();
+    while let Some(tile) = pool.try_recv_tile() {
+        recorder.on_tile(tile);
+    }
+    let stats = recorder.finish();
+
+    assert_eq!(pool.dropped_events(), 0, "expected 0 dropped events");
+    assert_eq!(stats.triggers_fired, 1, "expected exactly 1 anomaly trigger");
+    assert!(
+        stats.quiet_sweep_tiles >= 1,
+        "expected trigger-time quiet-lane sweep to capture CPU 1's partial tile, got {}",
+        stats.quiet_sweep_tiles
+    );
+    assert_eq!(stats.quiet_sweep_busy_slots, 0);
+    assert_eq!(stats.total_rows_ingested, (3 * TILE_ROWS + 2) as u64);
+
+    let emitted = batches.lock().unwrap();
+    let rows = decode_batches(&emitted);
+
+    let open_rows: Vec<&DecodedRow> = rows
+        .iter()
+        .filter(|r| r.kind == Kind::Open as u8)
+        .collect();
+    let open_stamps: HashSet<u64> = open_rows.iter().map(|r| r.stamp).collect();
+    let error_rows: Vec<&DecodedRow> = rows.iter().filter(|r| r.level == LEVEL_ERROR).collect();
+
+    assert_eq!(error_rows.len(), 1, "expected 1 exported ERROR row");
+    let err = error_rows[0];
+    assert_eq!(err.status, Some(503));
+    assert_ne!(err.related, 0, "ERROR row must carry its parent span stamp");
+    assert!(
+        open_stamps.contains(&err.related),
+        "ERROR parent Open stamp {} missing from exported Arrow batches ({} opens present)",
+        err.related,
+        open_stamps.len()
+    );
+    let parent_open = open_rows
+        .iter()
+        .find(|r| r.stamp == err.related)
+        .expect("parent Open row must be present");
+    assert_eq!(parent_open.route.as_deref(), Some("/checkout"));
+
+    drop(emitted);
+    batches.lock().unwrap().clear();
+    assert_eq!(pool.in_flight_batches(), 0);
+}
+
+#[test]
+fn quiet_lane0_lone_error_becomes_visible_via_max_tile_age() {
+    reset_thread_state();
+    let clock = NoClock;
+    let pool = SoaTilePool::new(2, 16, 16, DeliveryPolicy::Observability);
+
+    let batches = Arc::new(Mutex::new(Vec::<RecordBatch>::new()));
+    let batches_bg = Arc::clone(&batches);
+    let arrived = Arc::new((Mutex::new(false), Condvar::new()));
+    let arrived_bg = Arc::clone(&arrived);
+
+    let consumer = SoaFlightRecorder::new(
+        Arc::clone(&pool),
+        ClockCalibration::identity(0),
+        SoaFlightRecorderConfig::default(),
+        move |b| {
+            batches_bg.lock().unwrap().push(b);
+            let (mu, cv) = &*arrived_bg;
+            *mu.lock().unwrap() = true;
+            cv.notify_all();
+        },
+    )
+    .with_max_tile_age(Duration::from_millis(10))
+    .spawn();
+
+    let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool), clock, true);
+    let dispatch = dispatcher::Dispatch::new(subscriber);
+    let emitted_at = Instant::now();
+    dispatcher::with_default(&dispatch, || {
+        tracing::error!(status = 503_u64);
+    });
+
+    // Zero subsequent traffic and ZERO manual `flush_all()`: the background
+    // consumer must rotate the aged partial tile and emit the Arrow RecordBatch
+    // automatically within 50 ms.
+    let deadline = emitted_at + Duration::from_millis(50);
+    let (mu, cv) = &*arrived;
+    let mut ready = mu.lock().unwrap();
+    while !*ready {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let (g, wait_res) = cv.wait_timeout(ready, remaining).unwrap();
+        ready = g;
+        if wait_res.timed_out() {
+            break;
+        }
+    }
+    assert!(
+        *ready,
+        "lone ERROR did not materialize via max_tile_age within 50 ms (elapsed {:?})",
+        emitted_at.elapsed()
+    );
+    drop(ready);
+
+    // Verify materialized batch BEFORE closing the pool.
+    {
+        let emitted = batches.lock().unwrap();
+        assert_eq!(emitted.len(), 1, "expected 1 materialized batch");
+        let rows = decode_batches(&emitted);
+        assert_eq!(rows.len(), 1, "expected 1 ERROR row");
+        assert_eq!(rows[0].kind, Kind::Event as u8);
+        assert_eq!(rows[0].level, LEVEL_ERROR);
+        assert_eq!(rows[0].status, Some(503));
+    }
+
+    pool.flush_and_close();
+    let stats = consumer.join().unwrap();
+    assert_eq!(pool.dropped_events(), 0);
+    assert_eq!(stats.triggers_fired, 1);
+    assert_eq!(stats.rows_materialized, 1);
+
+    batches.lock().unwrap().clear();
+    assert_eq!(pool.in_flight_batches(), 0);
+}
+
+#[test]
+fn quiet_lane0_history_headroom_prevents_last_tile_starvation() {
+    reset_thread_state();
+    let clock = NoClock;
+    // Exact `quiet-lane0` Control #3: 1 slot, 3 total tiles (Capped(3)), Observability, pre_window = 8.
+    let pool = SoaTilePool::new(1, 3, 3, DeliveryPolicy::Observability);
+    assert_eq!(pool.capacity_mode(), CapacityMode::Capped(3));
+
+    let cfg = SoaFlightRecorderConfig {
+        pre_trigger_tiles: 8,
+        post_trigger_tiles: 2,
+        error_level_threshold: LEVEL_ERROR,
+        latency_threshold: None,
+    };
+
+    let batches = Arc::new(Mutex::new(Vec::<RecordBatch>::new()));
+    let batches_bg = Arc::clone(&batches);
+    let mut recorder = SoaFlightRecorder::new(
+        Arc::clone(&pool),
+        ClockCalibration::identity(0),
+        cfg,
+        move |b| batches_bg.lock().unwrap().push(b),
+    )
+    .with_write_headroom(Arc::clone(&pool), 1);
+
+    assert_eq!(recorder.effective_pre_trigger_tiles(), 2);
+
+    let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool), clock, true);
+    let dispatch = dispatcher::Dispatch::new(subscriber);
+    dispatcher::with_default(&dispatch, || {
+        for _group in 0..3 {
+            for _ in 0..TILE_ROWS {
+                tracing::info!(status = 200_u64);
+            }
+            while let Some(tile) = pool.try_recv_tile() {
+                recorder.on_tile(tile);
+            }
+        }
+        // Trailing ERROR must still have a writable tile available (0 drops!).
+        tracing::error!(status = 503_u64);
+    });
+
+    pool.flush_all();
+    while let Some(tile) = pool.try_recv_tile() {
+        recorder.on_tile(tile);
+    }
+    let stats = recorder.finish();
+
+    assert_eq!(
+        stats.total_rows_ingested,
+        (3 * TILE_ROWS + 1) as u64,
+        "expected all 3,073 rows ingested"
+    );
+    assert_eq!(pool.dropped_events(), 0, "headroom must prevent last-tile drop");
+    assert_eq!(stats.triggers_fired, 1, "trailing ERROR must trigger export");
+    assert!(
+        stats.history_headroom_evictions > 0,
+        "expected headroom clamping to evict at least 1 healthy history tile"
+    );
+    assert_eq!(
+        stats.rows_materialized,
+        (2 * TILE_ROWS + 1) as u64,
+        "expected 2 pre-window tiles + 1 ERROR row = 2,049 rows exported"
+    );
+
+    let emitted = batches.lock().unwrap();
+    let rows = decode_batches(&emitted);
+    let error_rows: Vec<&DecodedRow> = rows.iter().filter(|r| r.level == LEVEL_ERROR).collect();
+    assert_eq!(error_rows.len(), 1, "trailing ERROR must be exported");
+    assert_eq!(error_rows[0].status, Some(503));
+
+    drop(emitted);
+    batches.lock().unwrap().clear();
+    assert_eq!(pool.in_flight_batches(), 0);
+    assert_eq!(pool.free_tiles(), 3);
 }

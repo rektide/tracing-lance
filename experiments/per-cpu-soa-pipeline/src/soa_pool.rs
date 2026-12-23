@@ -34,6 +34,7 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 use trace_event::{ClockCalibration, Kind, SiteDescriptor};
 use try_lock::TryLock;
@@ -419,6 +420,7 @@ pub struct SoaTileData {
 
     // Occupancy metadata
     pub(crate) len: usize,
+    pub(crate) first_row_at: Option<Instant>,
     pub(crate) status_count: usize,
     pub(crate) latency_count: usize,
     pub(crate) ok_count: usize,
@@ -445,6 +447,7 @@ impl SoaTileData {
             user: StringCol::new(USER_STR_CAP),
             extra: StringCol::new(EXTRA_STR_CAP),
             len: 0,
+            first_row_at: None,
             status_count: 0,
             latency_count: 0,
             ok_count: 0,
@@ -465,6 +468,13 @@ impl SoaTileData {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Non-sliding timestamp captured when the first row (`0 -> 1`) was committed
+    /// into this tile, or `None` if empty.
+    #[inline]
+    pub fn first_row_at(&self) -> Option<Instant> {
+        self.first_row_at
     }
 
     #[inline]
@@ -535,6 +545,7 @@ impl SoaTileData {
 
     fn reset(&mut self) {
         self.len = 0;
+        self.first_row_at = None;
         self.status_count = 0;
         self.latency_count = 0;
         self.ok_count = 0;
@@ -785,6 +796,9 @@ impl<'a> RowWriter<'a> {
             extra.count += 1;
             extra.dirty = true;
         }
+        if self.row == 0 {
+            self.tile.first_row_at = Some(Instant::now());
+        }
         self.tile.len = self.row + 1;
         self.committed = true;
     }
@@ -859,6 +873,25 @@ struct ReadyQueueBox {
 struct ReadyQueueState {
     queue: VecDeque<Box<SoaTileData>>,
     closed: bool,
+}
+
+/// Result of a non-blocking quiet-lane partial tile sweep across all per-CPU slots.
+pub struct QuietSweep {
+    /// Non-empty partial tiles removed from unlocked per-CPU slots (leaving those
+    /// slots lazily `None`).
+    pub tiles: Vec<Box<SoaTileData>>,
+    /// Number of per-CPU slots actively locked by a producer during the sweep.
+    pub busy_slots: usize,
+}
+
+/// Result of a timed consumer receive via [`SoaTilePool::recv_tile_timeout`].
+pub enum RecvTileResult {
+    /// A sealed tile was dequeued from the ready queue.
+    Tile(Box<SoaTileData>),
+    /// The wait timed out with no sealed tile ready while the pool remains open.
+    Timeout,
+    /// The pool has been closed and drained.
+    Closed,
 }
 
 /// Per-CPU Direct SoA Micro-Tile Pool & Zero-Copy Arrow Recycler.
@@ -1150,6 +1183,52 @@ impl SoaTilePool {
         self.ready.cv.notify_one();
     }
 
+    /// Non-blocking scan of all `P` per-CPU slots: seals and publishes any
+    /// unlocked non-empty partial tile whose non-sliding [`SoaTileData::first_row_at`]
+    /// has elapsed at least `max_age`.
+    ///
+    /// Rotated slots are left lazily `None` so idle CPUs do not retain tiles.
+    /// Returns the number of aged tiles published to the consumer queue.
+    pub fn rotate_aged_tiles(&self, max_age: Duration) -> usize {
+        let mut rotated = 0usize;
+        for slot in &self.slots {
+            if let Some(mut guard) = slot.tile.try_lock() {
+                let expired = guard.as_ref().is_some_and(|tile| {
+                    tile.len > 0 && tile.first_row_at.is_some_and(|t| t.elapsed() >= max_age)
+                });
+                if expired && let Some(tile) = guard.take() {
+                    drop(guard);
+                    self.publish_tile(tile);
+                    rotated += 1;
+                }
+            }
+        }
+        rotated
+    }
+
+    /// Non-blocking sweep of all `P` per-CPU slots, taking any unlocked
+    /// non-empty partial tiles directly for trigger-time inclusion (leaving
+    /// those slots lazily `None`).
+    ///
+    /// Slots currently held by an active producer are skipped and counted in
+    /// [`QuietSweep::busy_slots`] so busy lanes remain explicitly observable.
+    pub fn take_quiet_partial_tiles(&self) -> QuietSweep {
+        let mut tiles = Vec::new();
+        let mut busy_slots = 0usize;
+        for slot in &self.slots {
+            if let Some(mut guard) = slot.tile.try_lock() {
+                let has_rows = guard.as_ref().is_some_and(|tile| tile.len > 0);
+                if has_rows && let Some(tile) = guard.take() {
+                    drop(guard);
+                    tiles.push(tile);
+                }
+            } else {
+                busy_slots += 1;
+            }
+        }
+        QuietSweep { tiles, busy_slots }
+    }
+
     /// Flush all non-empty partial tiles across all `P` per-CPU slots to the consumer.
     ///
     /// Safe to call while arbitrary parked emitter threads remain asleep forever:
@@ -1200,6 +1279,41 @@ impl SoaTilePool {
                 return None;
             }
             guard = self.ready.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Wait up to `timeout` for the next sealed tile from the consumer queue.
+    pub fn recv_tile_timeout(&self, timeout: Duration) -> RecvTileResult {
+        let mut guard = self.ready.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tile) = guard.queue.pop_front() {
+            return RecvTileResult::Tile(tile);
+        }
+        if guard.closed {
+            return RecvTileResult::Closed;
+        }
+        if timeout.is_zero() {
+            return RecvTileResult::Timeout;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return RecvTileResult::Timeout;
+            };
+            let (g, wait_res) = self
+                .ready
+                .cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+            if let Some(tile) = guard.queue.pop_front() {
+                return RecvTileResult::Tile(tile);
+            }
+            if guard.closed {
+                return RecvTileResult::Closed;
+            }
+            if wait_res.timed_out() {
+                return RecvTileResult::Timeout;
+            }
         }
     }
 
