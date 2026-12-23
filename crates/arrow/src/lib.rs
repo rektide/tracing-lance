@@ -14,14 +14,15 @@ pub use tap::{
 };
 
 use arrow_array::{
-    ArrayRef, DictionaryArray, RecordBatch, StringArray,
+    Array, ArrayRef, DictionaryArray, ListArray, RecordBatch, StringArray, StructArray, UInt8Array,
     builder::{
-        BooleanBuilder, Float64Builder, Int64Builder, ListBuilder, StringBuilder,
-        StringDictionaryBuilder, StructBuilder, UInt8Builder, UInt16Builder, UInt64Builder,
+        ArrayBuilder, BooleanBuilder, Float64Builder, Int64Builder, NullBufferBuilder,
+        StringBuilder, StringDictionaryBuilder, UInt8Builder, UInt16Builder, UInt64Builder,
     },
     new_null_array,
     types::UInt16Type,
 };
+use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
 use std::{
     collections::HashMap,
@@ -193,22 +194,175 @@ impl KnownBuilder {
     }
 }
 
+/// Lossless value type tag recorded alongside each `extra` occurrence so an
+/// independent reader can distinguish typed scalars from strings (e.g. `-3_i64`
+/// vs `"-3"`, `true` vs `"true"`) using only the emitted `RecordBatch`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtraValueTag {
+    U64 = 1,
+    I64 = 2,
+    F64 = 3,
+    Bool = 4,
+    Utf8 = 5,
+    Bytes = 6,
+}
+
+impl ExtraValueTag {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::U64),
+            2 => Some(Self::I64),
+            3 => Some(Self::F64),
+            4 => Some(Self::Bool),
+            5 => Some(Self::Utf8),
+            6 => Some(Self::Bytes),
+            _ => None,
+        }
+    }
+}
+
+/// Decode all `(key_name, raw_val, ExtraValueTag)` occurrences for `row`
+/// directly from an `extra` column
+/// (`List<Struct<key_sym: Dictionary(UInt16, Utf8), val: Utf8, tag: UInt8>>`)
+/// without needing [`ArrowProcessor`] or [`SymbolDict`].
+///
+/// Preserves exact insertion order, including repeated occurrences of the same
+/// field name. Returns an empty `Vec` when `row` is null or out of range.
+pub fn decode_extra_row(extra_col: &ArrayRef, row: usize) -> Vec<(&str, &str, ExtraValueTag)> {
+    let list = extra_col
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .expect("extra column must be ListArray");
+    if row >= list.len() || list.is_null(row) {
+        return Vec::new();
+    }
+    let offsets = list.value_offsets();
+    let start = usize::try_from(offsets[row]).expect("non-negative list start offset");
+    let end = usize::try_from(offsets[row + 1]).expect("non-negative list end offset");
+    if start == end {
+        return Vec::new();
+    }
+    let structs = list
+        .values()
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("extra list values must be StructArray");
+    let key_dict = structs
+        .column(0)
+        .as_any()
+        .downcast_ref::<DictionaryArray<UInt16Type>>()
+        .expect("extra.key_sym must be DictionaryArray<UInt16Type>");
+    let key_names = key_dict
+        .values()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("extra.key_sym values must be StringArray");
+    let key_ids = key_dict.keys();
+    let vals = structs
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("extra.val must be StringArray");
+    let tags = structs
+        .column(2)
+        .as_any()
+        .downcast_ref::<UInt8Array>()
+        .expect("extra.tag must be UInt8Array");
+
+    let mut out = Vec::with_capacity(end - start);
+    for idx in start..end {
+        if structs.is_null(idx) {
+            continue;
+        }
+        let key_name = key_names.value(usize::from(key_ids.value(idx)));
+        let val = vals.value(idx);
+        let tag = ExtraValueTag::from_u8(tags.value(idx)).expect("valid ExtraValueTag");
+        out.push((key_name, val, tag));
+    }
+    out
+}
+
 fn extra_struct_fields() -> Fields {
     Fields::from(vec![
-        Field::new("key_sym", DataType::UInt16, false),
+        Field::new(
+            "key_sym",
+            DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8)),
+            false,
+        ),
         Field::new("val", DataType::Utf8, false),
+        Field::new("tag", DataType::UInt8, false),
     ])
 }
 
-fn new_extra_builder(cap: usize) -> ListBuilder<StructBuilder> {
-    let struct_builder = StructBuilder::new(
-        extra_struct_fields(),
-        vec![
-            Box::new(UInt16Builder::with_capacity(cap / 4)),
-            Box::new(StringBuilder::with_capacity(cap / 4, cap * 4)),
-        ],
-    );
-    ListBuilder::with_capacity(struct_builder, cap)
+struct ExtraBuilder {
+    key_ids: UInt16Builder,
+    vals: StringBuilder,
+    tags: UInt8Builder,
+    offsets: Vec<i32>,
+    nulls: NullBufferBuilder,
+}
+
+impl ExtraBuilder {
+    fn new(cap: usize, pending_nulls: usize) -> Self {
+        let mut offsets = Vec::with_capacity(cap + 1);
+        offsets.resize(pending_nulls + 1, 0);
+        let mut nulls = NullBufferBuilder::new(cap);
+        nulls.append_n_nulls(pending_nulls);
+        Self {
+            key_ids: UInt16Builder::with_capacity(cap / 4),
+            vals: StringBuilder::with_capacity(cap / 4, cap * 4),
+            tags: UInt8Builder::with_capacity(cap / 4),
+            offsets,
+            nulls,
+        }
+    }
+
+    #[inline]
+    fn append_entry(&mut self, key_sym: u16, val_str: &str, tag: ExtraValueTag) {
+        self.key_ids.append_value(key_sym);
+        self.vals.append_value(val_str);
+        self.tags.append_value(tag as u8);
+    }
+
+    #[inline]
+    fn finish_row(&mut self, has_extra: bool) {
+        let next_offset =
+            i32::try_from(self.key_ids.len()).expect("extra entry count exceeded i32::MAX");
+        self.offsets.push(next_offset);
+        self.nulls.append(has_extra);
+    }
+
+    fn finish(
+        mut self,
+        extra_keys: &SymbolDict,
+        struct_fields: Fields,
+        item_field: Arc<Field>,
+    ) -> ListArray {
+        let key_dict = DictionaryArray::<UInt16Type>::try_new(
+            self.key_ids.finish(),
+            extra_keys.as_string_array(),
+        )
+        .expect("valid extra key dictionary");
+        let struct_arr = StructArray::try_new(
+            struct_fields,
+            vec![
+                Arc::new(key_dict),
+                Arc::new(self.vals.finish()),
+                Arc::new(self.tags.finish()),
+            ],
+            None,
+        )
+        .expect("valid extra struct");
+        ListArray::try_new(
+            item_field,
+            OffsetBuffer::new(ScalarBuffer::from(self.offsets)),
+            Arc::new(struct_arr),
+            self.nulls.finish(),
+        )
+        .expect("valid extra list")
+    }
 }
 
 /// Zero-copy Arrow `RecordBatch` processor over any [`SiteDescriptor`].
@@ -234,7 +388,9 @@ pub struct ArrowProcessor<F> {
     level: UInt8Builder,
     known_builders: Vec<KnownBuilder>,
     all_known_mask: u64,
-    extra: Option<ListBuilder<StructBuilder>>,
+    extra: Option<ExtraBuilder>,
+    extra_struct_fields: Fields,
+    extra_item_field: Arc<Field>,
     extra_type: DataType,
     scratch_val: String,
 
@@ -271,8 +427,13 @@ impl<F: FnMut(RecordBatch)> ArrowProcessor<F> {
             known_builders.push(KnownBuilder::new(k.ty, batch_size));
         }
 
-        let extra_item = Field::new("item", DataType::Struct(extra_struct_fields()), true);
-        let extra_type = DataType::List(Arc::new(extra_item));
+        let extra_struct_fields = extra_struct_fields();
+        let extra_item_field = Arc::new(Field::new(
+            "item",
+            DataType::Struct(extra_struct_fields.clone()),
+            true,
+        ));
+        let extra_type = DataType::List(extra_item_field.clone());
         fields.push(Field::new("extra", extra_type.clone(), true));
 
         let all_known_mask = if known_keys.len() == 64 {
@@ -302,6 +463,8 @@ impl<F: FnMut(RecordBatch)> ArrowProcessor<F> {
             known_builders,
             all_known_mask,
             extra: None,
+            extra_struct_fields,
+            extra_item_field,
             extra_type,
             scratch_val: String::with_capacity(64),
             pending_rows: 0,
@@ -399,29 +562,17 @@ impl<F: FnMut(RecordBatch)> ArrowProcessor<F> {
     }
 
     #[cold]
-    fn ensure_extra_builder(&mut self) -> &mut ListBuilder<StructBuilder> {
+    fn ensure_extra_builder(&mut self) -> &mut ExtraBuilder {
         let cap = self.batch_size;
         let pending = self.pending_rows;
-        self.extra.get_or_insert_with(|| {
-            let mut b = new_extra_builder(cap);
-            for _ in 0..pending {
-                b.append_null();
-            }
-            b
-        })
+        self.extra
+            .get_or_insert_with(|| ExtraBuilder::new(cap, pending))
     }
 
     #[inline]
-    fn append_extra(&mut self, key_sym: u16, val_str: &str) {
-        let extra = self.ensure_extra_builder();
-        let sb = extra.values();
-        sb.field_builder::<UInt16Builder>(0)
-            .unwrap()
-            .append_value(key_sym);
-        sb.field_builder::<StringBuilder>(1)
-            .unwrap()
-            .append_value(val_str);
-        sb.append(true);
+    fn append_extra(&mut self, key_sym: u16, val_str: &str, tag: ExtraValueTag) {
+        self.ensure_extra_builder()
+            .append_entry(key_sym, val_str, tag);
     }
 
     #[inline]
@@ -433,23 +584,27 @@ impl<F: FnMut(RecordBatch)> ArrowProcessor<F> {
         row_has_extra: &mut bool,
     ) {
         self.scratch_val.clear();
-        match tag {
+        let extra_tag = match tag {
             ScalarTag::U64 => {
                 let _ = write!(&mut self.scratch_val, "{bits}");
+                ExtraValueTag::U64
             }
             ScalarTag::I64 => {
                 let _ = write!(&mut self.scratch_val, "{}", bits as i64);
+                ExtraValueTag::I64
             }
             ScalarTag::F64 => {
                 let _ = write!(&mut self.scratch_val, "{}", f64::from_bits(bits));
+                ExtraValueTag::F64
             }
             ScalarTag::Bool => {
                 let _ = write!(&mut self.scratch_val, "{}", bits != 0);
+                ExtraValueTag::Bool
             }
             ScalarTag::Empty => return,
-        }
+        };
         let val = std::mem::take(&mut self.scratch_val);
-        self.append_extra(key_sym, &val);
+        self.append_extra(key_sym, &val, extra_tag);
         self.scratch_val = val;
         *row_has_extra = true;
     }
@@ -464,41 +619,37 @@ impl<F: FnMut(RecordBatch)> ArrowProcessor<F> {
         row_has_extra: &mut bool,
     ) {
         match (route, tag) {
-            (FieldRoute::Known { col_idx, ty: KnownType::U64 }, ScalarTag::U64) => {
-                let bit = 1_u64 << col_idx;
-                if *written_mask & bit == 0 {
-                    if let KnownBuilder::U64(b) = &mut self.known_builders[usize::from(col_idx)] {
-                        b.append_value(bits);
-                    }
-                    *written_mask |= bit;
+            (FieldRoute::Known { col_idx, ty: KnownType::U64 }, ScalarTag::U64)
+                if *written_mask & (1_u64 << col_idx) == 0 =>
+            {
+                if let KnownBuilder::U64(b) = &mut self.known_builders[usize::from(col_idx)] {
+                    b.append_value(bits);
                 }
+                *written_mask |= 1_u64 << col_idx;
             }
-            (FieldRoute::Known { col_idx, ty: KnownType::I64 }, ScalarTag::I64) => {
-                let bit = 1_u64 << col_idx;
-                if *written_mask & bit == 0 {
-                    if let KnownBuilder::I64(b) = &mut self.known_builders[usize::from(col_idx)] {
-                        b.append_value(bits as i64);
-                    }
-                    *written_mask |= bit;
+            (FieldRoute::Known { col_idx, ty: KnownType::I64 }, ScalarTag::I64)
+                if *written_mask & (1_u64 << col_idx) == 0 =>
+            {
+                if let KnownBuilder::I64(b) = &mut self.known_builders[usize::from(col_idx)] {
+                    b.append_value(bits as i64);
                 }
+                *written_mask |= 1_u64 << col_idx;
             }
-            (FieldRoute::Known { col_idx, ty: KnownType::F64 }, ScalarTag::F64) => {
-                let bit = 1_u64 << col_idx;
-                if *written_mask & bit == 0 {
-                    if let KnownBuilder::F64(b) = &mut self.known_builders[usize::from(col_idx)] {
-                        b.append_value(f64::from_bits(bits));
-                    }
-                    *written_mask |= bit;
+            (FieldRoute::Known { col_idx, ty: KnownType::F64 }, ScalarTag::F64)
+                if *written_mask & (1_u64 << col_idx) == 0 =>
+            {
+                if let KnownBuilder::F64(b) = &mut self.known_builders[usize::from(col_idx)] {
+                    b.append_value(f64::from_bits(bits));
                 }
+                *written_mask |= 1_u64 << col_idx;
             }
-            (FieldRoute::Known { col_idx, ty: KnownType::Bool }, ScalarTag::Bool) => {
-                let bit = 1_u64 << col_idx;
-                if *written_mask & bit == 0 {
-                    if let KnownBuilder::Bool(b) = &mut self.known_builders[usize::from(col_idx)] {
-                        b.append_value(bits != 0);
-                    }
-                    *written_mask |= bit;
+            (FieldRoute::Known { col_idx, ty: KnownType::Bool }, ScalarTag::Bool)
+                if *written_mask & (1_u64 << col_idx) == 0 =>
+            {
+                if let KnownBuilder::Bool(b) = &mut self.known_builders[usize::from(col_idx)] {
+                    b.append_value(bits != 0);
                 }
+                *written_mask |= 1_u64 << col_idx;
             }
             (FieldRoute::Extra { key_sym }, tag) => {
                 self.append_scalar_extra(key_sym, tag, bits, row_has_extra);
@@ -539,8 +690,12 @@ impl<F: FnMut(RecordBatch)> ArrowProcessor<F> {
         for b in &mut self.known_builders {
             cols.push(b.finish());
         }
-        let extra_col = match self.extra.take() {
-            Some(mut b) => Arc::new(b.finish()),
+        let extra_col: ArrayRef = match self.extra.take() {
+            Some(b) => Arc::new(b.finish(
+                &self.extra_keys,
+                self.extra_struct_fields.clone(),
+                self.extra_item_field.clone(),
+            )),
             None => new_null_array(&self.extra_type, rows),
         };
         cols.push(extra_col);
@@ -601,17 +756,16 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                                 ty: KnownType::DictStr,
                             },
                             SpillTag::Utf8,
-                        ) if std::str::from_utf8(val_bytes).is_ok() => {
-                            let bit = 1_u64 << col_idx;
-                            if written_mask & bit == 0
-                                && let Ok(s) = std::str::from_utf8(val_bytes)
-                            {
+                        ) if written_mask & (1_u64 << col_idx) == 0
+                            && std::str::from_utf8(val_bytes).is_ok() =>
+                        {
+                            if let Ok(s) = std::str::from_utf8(val_bytes) {
                                 if let KnownBuilder::DictStr(b) =
                                     &mut self.known_builders[usize::from(col_idx)]
                                 {
                                     b.append_value(s);
                                 }
-                                written_mask |= bit;
+                                written_mask |= 1_u64 << col_idx;
                             }
                         }
                         (
@@ -620,16 +774,13 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                                 ty: KnownType::U64,
                             },
                             SpillTag::U64,
-                        ) if val_bytes.len() == 8 => {
-                            let bit = 1_u64 << col_idx;
-                            if written_mask & bit == 0 {
-                                if let KnownBuilder::U64(b) =
-                                    &mut self.known_builders[usize::from(col_idx)]
-                                {
-                                    b.append_value(u64::from_le_bytes(val_bytes.try_into().unwrap()));
-                                }
-                                written_mask |= bit;
+                        ) if written_mask & (1_u64 << col_idx) == 0 && val_bytes.len() == 8 => {
+                            if let KnownBuilder::U64(b) =
+                                &mut self.known_builders[usize::from(col_idx)]
+                            {
+                                b.append_value(u64::from_le_bytes(val_bytes.try_into().unwrap()));
                             }
+                            written_mask |= 1_u64 << col_idx;
                         }
                         (
                             FieldRoute::Known {
@@ -637,16 +788,13 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                                 ty: KnownType::I64,
                             },
                             SpillTag::I64,
-                        ) if val_bytes.len() == 8 => {
-                            let bit = 1_u64 << col_idx;
-                            if written_mask & bit == 0 {
-                                if let KnownBuilder::I64(b) =
-                                    &mut self.known_builders[usize::from(col_idx)]
-                                {
-                                    b.append_value(i64::from_le_bytes(val_bytes.try_into().unwrap()));
-                                }
-                                written_mask |= bit;
+                        ) if written_mask & (1_u64 << col_idx) == 0 && val_bytes.len() == 8 => {
+                            if let KnownBuilder::I64(b) =
+                                &mut self.known_builders[usize::from(col_idx)]
+                            {
+                                b.append_value(i64::from_le_bytes(val_bytes.try_into().unwrap()));
                             }
+                            written_mask |= 1_u64 << col_idx;
                         }
                         (
                             FieldRoute::Known {
@@ -654,16 +802,13 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                                 ty: KnownType::F64,
                             },
                             SpillTag::F64,
-                        ) if val_bytes.len() == 8 => {
-                            let bit = 1_u64 << col_idx;
-                            if written_mask & bit == 0 {
-                                if let KnownBuilder::F64(b) =
-                                    &mut self.known_builders[usize::from(col_idx)]
-                                {
-                                    b.append_value(f64::from_le_bytes(val_bytes.try_into().unwrap()));
-                                }
-                                written_mask |= bit;
+                        ) if written_mask & (1_u64 << col_idx) == 0 && val_bytes.len() == 8 => {
+                            if let KnownBuilder::F64(b) =
+                                &mut self.known_builders[usize::from(col_idx)]
+                            {
+                                b.append_value(f64::from_le_bytes(val_bytes.try_into().unwrap()));
                             }
+                            written_mask |= 1_u64 << col_idx;
                         }
                         (
                             FieldRoute::Known {
@@ -671,18 +816,15 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                                 ty: KnownType::Bool,
                             },
                             SpillTag::Bool,
-                        ) if val_bytes.len() == 8 => {
-                            let bit = 1_u64 << col_idx;
-                            if written_mask & bit == 0 {
-                                if let KnownBuilder::Bool(b) =
-                                    &mut self.known_builders[usize::from(col_idx)]
-                                {
-                                    b.append_value(
-                                        u64::from_le_bytes(val_bytes.try_into().unwrap()) != 0,
-                                    );
-                                }
-                                written_mask |= bit;
+                        ) if written_mask & (1_u64 << col_idx) == 0 && val_bytes.len() == 8 => {
+                            if let KnownBuilder::Bool(b) =
+                                &mut self.known_builders[usize::from(col_idx)]
+                            {
+                                b.append_value(
+                                    u64::from_le_bytes(val_bytes.try_into().unwrap()) != 0,
+                                );
                             }
+                            written_mask |= 1_u64 << col_idx;
                         }
                         (route, tag) => {
                             let key_sym = match route {
@@ -693,11 +835,19 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                                 }
                                 FieldRoute::None => return,
                             };
+                            if tag == SpillTag::Utf8
+                                && let Ok(s) = std::str::from_utf8(val_bytes)
+                            {
+                                self.append_extra(key_sym, s, ExtraValueTag::Utf8);
+                                row_has_extra = true;
+                                return;
+                            }
                             self.scratch_val.clear();
-                            match tag {
+                            let extra_tag = match tag {
                                 SpillTag::Utf8 => {
                                     self.scratch_val
                                         .push_str(&String::from_utf8_lossy(val_bytes));
+                                    ExtraValueTag::Utf8
                                 }
                                 SpillTag::U64 if val_bytes.len() == 8 => {
                                     let _ = write!(
@@ -705,6 +855,7 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                                         "{}",
                                         u64::from_le_bytes(val_bytes.try_into().unwrap())
                                     );
+                                    ExtraValueTag::U64
                                 }
                                 SpillTag::I64 if val_bytes.len() == 8 => {
                                     let _ = write!(
@@ -712,6 +863,7 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                                         "{}",
                                         i64::from_le_bytes(val_bytes.try_into().unwrap())
                                     );
+                                    ExtraValueTag::I64
                                 }
                                 SpillTag::F64 if val_bytes.len() == 8 => {
                                     let _ = write!(
@@ -719,6 +871,7 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                                         "{}",
                                         f64::from_le_bytes(val_bytes.try_into().unwrap())
                                     );
+                                    ExtraValueTag::F64
                                 }
                                 SpillTag::Bool if val_bytes.len() == 8 => {
                                     let _ = write!(
@@ -726,13 +879,15 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                                         "{}",
                                         u64::from_le_bytes(val_bytes.try_into().unwrap()) != 0
                                     );
+                                    ExtraValueTag::Bool
                                 }
                                 _ => {
                                     let _ = write!(&mut self.scratch_val, "{val_bytes:02x?}");
+                                    ExtraValueTag::Bytes
                                 }
-                            }
+                            };
                             let val_s = std::mem::take(&mut self.scratch_val);
-                            self.append_extra(key_sym, &val_s);
+                            self.append_extra(key_sym, &val_s, extra_tag);
                             self.scratch_val = val_s;
                             row_has_extra = true;
                         }
@@ -747,10 +902,9 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                 self.known_builders[idx].append_null();
             }
 
-            if row_has_extra {
-                self.extra.as_mut().unwrap().append(true);
-            } else if let Some(extra) = self.extra.as_mut() {
-                extra.append_null();
+            debug_assert!(!row_has_extra || self.extra.is_some());
+            if let Some(extra) = self.extra.as_mut() {
+                extra.finish_row(row_has_extra);
             }
 
             let was_empty = self.pending_rows == 0;
