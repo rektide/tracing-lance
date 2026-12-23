@@ -15,13 +15,13 @@ tracing-core = "=0.1.36"
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry"] }
 try-lock = "=0.2.5"
 
+trace-arrow = { path = "../../crates/arrow" }
 trace-capture = { path = "../../crates/capture" }
 trace-clock-rdtsc = { path = "../../crates/clock-rdtsc" }
 trace-cpu-hint = { path = "../../crates/cpu-hint" }
 trace-event = { path = "../../crates/event" }
 
 [dev-dependencies]
-trace-arrow = { path = "../../crates/arrow" }
 trace-driver = { path = "../../crates/driver" }
 trace-lease = { path = "../../crates/lease" }
 

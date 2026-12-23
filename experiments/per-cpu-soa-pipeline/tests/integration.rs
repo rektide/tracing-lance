@@ -6,17 +6,18 @@ use arrow_array::{
     types::{UInt8Type, UInt16Type, UInt64Type},
 };
 use per_cpu_soa_pipeline::{
-    CapacityMode, DeliveryPolicy, LEVEL_ERROR, LEVEL_INFO, LEVEL_TRACE, SoaDirectSink,
-    SoaFlightRecorder, SoaFlightRecorderConfig, SoaTileArrowConverter, SoaTilePool,
-    SoaTracingLayer, SoaTracingSubscriber, SoaWeaveSpan, TILE_ROWS, cpu_probe, emit_direct_mixed,
-    num_logical_cpus, probe_rseq, reset_thread_state, spawn_arrow_consumer,
-    spawn_flight_recorder_consumer, with_local_soa_direct,
+    BatchTapLease, CapacityMode, DeliveryPolicy, LEVEL_ERROR, LEVEL_INFO, LEVEL_TRACE,
+    SoaDirectSink, SoaFlightRecorder, SoaFlightRecorderConfig, SoaTileArrowConverter, SoaTilePool,
+    SoaTracingLayer, SoaTracingSubscriber, SoaWeaveSpan, TILE_ROWS, batch_tap, cpu_probe,
+    emit_direct_mixed, headroom_batch_tap, headroom_owned_batch_tap, num_logical_cpus, probe_rseq,
+    reset_thread_state, spawn_arrow_consumer, spawn_flight_recorder_consumer,
+    with_local_soa_direct,
 };
 use std::{
     collections::HashSet,
     sync::{
         Arc, Barrier, Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -1255,4 +1256,198 @@ fn quiet_lane0_history_headroom_prevents_last_tile_starvation() {
     batches.lock().unwrap().clear();
     assert_eq!(pool.in_flight_batches(), 0);
     assert_eq!(pool.free_tiles(), 3);
+}
+
+#[test]
+fn capped_soa_pool_headroom_batch_tap_isolates_required_from_50ms_stalled_optional() {
+    const TOTAL_BATCHES: usize = 8;
+    const TOTAL_ROWS: usize = TOTAL_BATCHES * TILE_ROWS;
+    const MAX_TILES: usize = 4;
+    const MIN_WRITE_HEADROOM: usize = 2;
+
+    // Quick sanity check of `available_write_tiles` / `has_write_headroom` across capacity modes.
+    let uncapped = SoaTilePool::new_uncapped(1, 2, DeliveryPolicy::Observability);
+    assert_eq!(uncapped.available_write_tiles(), usize::MAX);
+    assert!(uncapped.has_write_headroom(usize::MAX));
+
+    let partial_capped = SoaTilePool::new(1, 2, MAX_TILES, DeliveryPolicy::Observability);
+    assert_eq!(partial_capped.allocated_tiles(), 2);
+    assert_eq!(partial_capped.free_tiles(), 2);
+    assert_eq!(partial_capped.available_write_tiles(), MAX_TILES);
+    assert!(partial_capped.has_write_headroom(MAX_TILES));
+    assert!(!partial_capped.has_write_headroom(MAX_TILES + 1));
+
+    let run_case = |policy: DeliveryPolicy, use_owned_helper: bool| {
+        reset_thread_state();
+        let clock = NoClock;
+        let pool = SoaTilePool::new(1, MAX_TILES, MAX_TILES, policy);
+        assert_eq!(pool.capacity_mode(), CapacityMode::Capped(MAX_TILES));
+        assert_eq!(pool.available_write_tiles(), MAX_TILES);
+
+        // Deliberately set tap queue capacity == entire pool size (4) so ONLY the
+        // headroom guard prevents the stalled optional consumer from pinning all 4 tiles.
+        let (tap_tx, tap_rx) = batch_tap(MAX_TILES);
+        let tap_stats = tap_tx.stats();
+
+        let optional_stalled = Arc::new(AtomicBool::new(false));
+        let optional_stalled_bg = Arc::clone(&optional_stalled);
+        let optional_batches = Arc::new(AtomicU64::new(0));
+        let optional_rows = Arc::new(AtomicU64::new(0));
+        let opt_batches_bg = Arc::clone(&optional_batches);
+        let opt_rows_bg = Arc::clone(&optional_rows);
+
+        let mut slept = false;
+        let tap_handle = tap_rx.spawn(move |lease: BatchTapLease| {
+            if !slept {
+                slept = true;
+                optional_stalled_bg.store(true, Ordering::Release);
+                thread::sleep(Duration::from_millis(50));
+            }
+            opt_batches_bg.fetch_add(1, Ordering::Relaxed);
+            opt_rows_bg.fetch_add(lease.num_rows() as u64, Ordering::Relaxed);
+            drop(lease);
+        });
+
+        let required_batches = Arc::new(AtomicUsize::new(0));
+        let required_rows = Arc::new(AtomicUsize::new(0));
+        let req_batches_bg = Arc::clone(&required_batches);
+        let req_rows_bg = Arc::clone(&required_rows);
+
+        let consumer = if use_owned_helper {
+            spawn_arrow_consumer(
+                Arc::clone(&pool),
+                ClockCalibration::identity(0),
+                headroom_owned_batch_tap(
+                    Arc::clone(&pool),
+                    MIN_WRITE_HEADROOM,
+                    move |batch: RecordBatch| {
+                        req_batches_bg.fetch_add(1, Ordering::Relaxed);
+                        req_rows_bg.fetch_add(batch.num_rows(), Ordering::Relaxed);
+                    },
+                    tap_tx,
+                ),
+            )
+        } else {
+            spawn_arrow_consumer(
+                Arc::clone(&pool),
+                ClockCalibration::identity(0),
+                headroom_batch_tap(
+                    Arc::clone(&pool),
+                    MIN_WRITE_HEADROOM,
+                    move |batch: Arc<RecordBatch>| {
+                        req_batches_bg.fetch_add(1, Ordering::Relaxed);
+                        req_rows_bg.fetch_add(batch.num_rows(), Ordering::Relaxed);
+                    },
+                    tap_tx,
+                ),
+            )
+        };
+
+        let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool), clock, false);
+        let dispatch = dispatcher::Dispatch::new(subscriber);
+
+        // Prime batch 0 so the optional consumer enters its 50 ms stall deterministically.
+        dispatcher::with_default(&dispatch, || {
+            for seq in 0..TILE_ROWS {
+                tracing::info!(status = 200_u64, latency_us = seq as u64, ok = true);
+            }
+        });
+        while !optional_stalled.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+
+        // Emit the remaining 7 * 1,024 = 7,168 rows (total 8,192 rows) while optional is stalled 50 ms.
+        let started = Instant::now();
+        dispatcher::with_default(&dispatch, || {
+            for batch_idx in 1..TOTAL_BATCHES {
+                if policy == DeliveryPolicy::Observability {
+                    // Wait only if the consumer thread is momentarily still recycling a tile
+                    // (bounded so a broken headroom guard cannot hide behind a spin loop).
+                    let wait_deadline = Instant::now() + Duration::from_millis(100);
+                    while pool.free_tiles() == 0 && Instant::now() < wait_deadline {
+                        thread::yield_now();
+                    }
+                }
+                for r in 0..TILE_ROWS {
+                    let seq = (batch_idx * TILE_ROWS + r) as u64;
+                    tracing::info!(status = 200_u64, latency_us = seq, ok = true);
+                }
+            }
+        });
+
+        pool.flush_and_close();
+        let consumer_stats = consumer.join().expect("arrow consumer thread panicked");
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            pool.dropped_events(),
+            0,
+            "policy={policy:?} use_owned={use_owned_helper}: expected 0 pool drops"
+        );
+        assert_eq!(
+            consumer_stats.total_rows, TOTAL_ROWS,
+            "policy={policy:?} use_owned={use_owned_helper}: consumer must emit all 8,192 rows"
+        );
+        assert_eq!(
+            required_rows.load(Ordering::Relaxed),
+            TOTAL_ROWS,
+            "policy={policy:?} use_owned={use_owned_helper}: required must receive 8,192/8,192 rows"
+        );
+        assert_eq!(
+            required_batches.load(Ordering::Relaxed),
+            TOTAL_BATCHES,
+            "policy={policy:?} use_owned={use_owned_helper}: required must receive all {TOTAL_BATCHES} batches"
+        );
+        assert!(
+            elapsed < Duration::from_millis(25),
+            "policy={policy:?} use_owned={use_owned_helper}: emit + required drain must not stall on 50ms optional consumer (elapsed={elapsed:?})"
+        );
+
+        let snap = tap_stats.snapshot();
+        assert!(
+            snap.headroom_drops > 0,
+            "policy={policy:?} use_owned={use_owned_helper}: expected headroom_drops > 0, got {snap:?}"
+        );
+        assert_eq!(
+            snap.forwarded_batches + snap.dropped_batches,
+            TOTAL_BATCHES as u64,
+            "policy={policy:?} use_owned={use_owned_helper}: forwarded + dropped batches must equal total: {snap:?}"
+        );
+        assert_eq!(
+            snap.forwarded_rows + snap.dropped_rows,
+            TOTAL_ROWS as u64,
+            "policy={policy:?} use_owned={use_owned_helper}: forwarded + dropped rows must equal total: {snap:?}"
+        );
+
+        // Wait for the optional consumer to finish its 50 ms stall and release all leases.
+        let _opt_worker = tap_handle.join();
+        let final_snap = tap_stats.snapshot();
+        assert_eq!(
+            optional_batches.load(Ordering::Relaxed),
+            final_snap.forwarded_batches,
+            "policy={policy:?} use_owned={use_owned_helper}: optional must drain every forwarded batch"
+        );
+        assert_eq!(
+            optional_rows.load(Ordering::Relaxed),
+            final_snap.forwarded_rows,
+            "policy={policy:?} use_owned={use_owned_helper}: optional must drain every forwarded row"
+        );
+        assert_eq!(
+            pool.in_flight_batches(),
+            0,
+            "policy={policy:?} use_owned={use_owned_helper}: all in-flight batches must drop on join"
+        );
+        assert_eq!(
+            pool.free_tiles(),
+            pool.allocated_tiles(),
+            "policy={policy:?} use_owned={use_owned_helper}: all 4/4 tiles must recycle cleanly"
+        );
+        assert_eq!(pool.allocated_tiles(), MAX_TILES);
+        assert_eq!(pool.available_write_tiles(), MAX_TILES);
+    };
+
+    run_case(DeliveryPolicy::Observability, false);
+    run_case(DeliveryPolicy::Authoritative, false);
+    run_case(DeliveryPolicy::Observability, true);
+    run_case(DeliveryPolicy::Authoritative, true);
 }

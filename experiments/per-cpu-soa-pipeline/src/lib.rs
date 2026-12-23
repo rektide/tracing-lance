@@ -56,6 +56,10 @@ pub use frontends::{
 };
 pub use soa_pool::{
     CallsitePlan, CapacityMode, DeliveryPolicy, FieldTarget, QuietSweep, RecvTileResult,
-    SoaConsumerStats, SoaTileArrowConverter, SoaTileData, SoaTilePool, TILE_ROWS, soa_schema,
-    spawn_arrow_consumer,
+    SoaConsumerStats, SoaTileArrowConverter, SoaTileData, SoaTilePool, TILE_ROWS,
+    headroom_batch_tap, headroom_owned_batch_tap, soa_schema, spawn_arrow_consumer,
+};
+pub use trace_arrow::{
+    BatchTap, BatchTapHandle, BatchTapLease, BatchTapReceiver, BatchTapSender, BatchTapStats,
+    BatchTapStatsSnapshot, batch_tap,
 };

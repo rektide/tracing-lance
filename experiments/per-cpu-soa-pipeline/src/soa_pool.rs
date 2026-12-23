@@ -36,6 +36,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+use trace_arrow::BatchTapSender;
 use trace_event::{ClockCalibration, Kind, SiteDescriptor};
 use try_lock::TryLock;
 
@@ -1090,6 +1091,31 @@ impl SoaTilePool {
             .len()
     }
 
+    /// Number of tiles currently free in the recycler plus any additional tiles
+    /// still allocatable up to the configured cap.
+    ///
+    /// Returns [`usize::MAX`] in [`CapacityMode::Uncapped`].
+    pub fn available_write_tiles(&self) -> usize {
+        let guard = self.free.mu.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.capacity {
+            CapacityMode::Uncapped => usize::MAX,
+            CapacityMode::Capped(cap) => guard.tiles.len() + cap.saturating_sub(guard.allocated),
+        }
+    }
+
+    /// Returns `true` when at least `min_write_headroom` writable tiles remain
+    /// free or allocatable in this pool.
+    ///
+    /// Because a checked-out batch's backing tile is already excluded from
+    /// [`Self::available_write_tiles`], gating optional pinning on
+    /// `has_write_headroom(min_write_headroom)` guarantees that at least
+    /// `min_write_headroom` tiles remain available to active writers even if
+    /// optional subscribers hold pinned batches indefinitely.
+    #[inline]
+    pub fn has_write_headroom(&self, min_write_headroom: usize) -> bool {
+        self.available_write_tiles() >= min_write_headroom
+    }
+
     /// Approximate total heap memory currently allocated across all tiles in the pool.
     pub fn allocated_memory_bytes(&self) -> usize {
         let allocated = self.allocated_tiles();
@@ -1857,6 +1883,51 @@ pub struct SoaConsumerStats {
     pub total_batches: usize,
     pub active_wire_bytes: usize,
     pub recycled_tiles: usize,
+}
+
+/// Combine a required `Arc<RecordBatch>` consumer with a headroom-gated
+/// optional [`BatchTapSender`] for use with [`spawn_arrow_consumer`] or
+/// [`SoaTileArrowConverter`].
+///
+/// Always invokes `required` first with zero delay, then attempts a
+/// non-blocking [`BatchTapSender::try_tap_if`] gated on
+/// [`SoaTilePool::has_write_headroom`]. When write headroom is below
+/// `min_write_headroom`, the batch is shed without cloning or pinning its
+/// backing `TileGuard`, so the tile recycles immediately once `required` drops
+/// its handle.
+pub fn headroom_batch_tap<Req: FnMut(Arc<RecordBatch>)>(
+    pool: Arc<SoaTilePool>,
+    min_write_headroom: usize,
+    mut required: Req,
+    tap: BatchTapSender,
+) -> impl FnMut(RecordBatch) {
+    move |batch: RecordBatch| {
+        let arc_batch = Arc::new(batch);
+        required(Arc::clone(&arc_batch));
+        tap.try_tap_if(&arc_batch, || pool.has_write_headroom(min_write_headroom));
+    }
+}
+
+/// Combine a required owned-`RecordBatch` consumer with a headroom-gated
+/// optional [`BatchTapSender`] for use with [`spawn_arrow_consumer`] or
+/// [`SoaTileArrowConverter`].
+///
+/// Always invokes `required` first with an owned (zero-copy shallow-cloned)
+/// [`RecordBatch`], then attempts a non-blocking [`BatchTapSender::try_tap_if`]
+/// gated on [`SoaTilePool::has_write_headroom`]. When the tap declines, the
+/// temporary `Arc<RecordBatch>` drops at the end of the callback so the backing
+/// `TileGuard` recycles as soon as `required` drops its batch.
+pub fn headroom_owned_batch_tap<Req: FnMut(RecordBatch)>(
+    pool: Arc<SoaTilePool>,
+    min_write_headroom: usize,
+    mut required: Req,
+    tap: BatchTapSender,
+) -> impl FnMut(RecordBatch) {
+    move |batch: RecordBatch| {
+        let arc_batch = Arc::new(batch);
+        required((*arc_batch).clone());
+        tap.try_tap_if(&arc_batch, || pool.has_write_headroom(min_write_headroom));
+    }
 }
 
 /// Spawn a dedicated 1-core OS consumer thread converting sealed [`SoaTileData`]
