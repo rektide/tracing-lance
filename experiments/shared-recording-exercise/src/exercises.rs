@@ -16,7 +16,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch};
 use per_cpu_soa_pipeline::{
     CapacityMode, DeliveryPolicy as ColPolicy, LEVEL_ERROR, SoaFlightRecorder,
     SoaFlightRecorderConfig, SoaTileArrowConverter, SoaTileData, SoaTilePool,
-    SoaTracingSubscriber, TILE_ROWS, current_cpu_id, reset_thread_state,
+    SoaTracingSubscriber, TILE_ROWS, current_cpu_id, headroom_batch_tap, reset_thread_state,
     soa_pool::{EXTRA_STR_CAP, ROUTE_STR_CAP, USER_STR_CAP},
     spawn_arrow_consumer,
 };
@@ -24,18 +24,22 @@ use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     sync::{
         Arc, Barrier, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
-use trace_arrow::{ArrowProcessor, KnownKey};
+use trace_arrow::{
+    ArrowProcessor, BatchTapLease, BatchTapStatsSnapshot, KnownKey, batch_tap, wrap_batch_tap,
+};
 use trace_capture::{
     DeliveryPolicy as RowPolicy, TracingLayer, TracingSite, reset_thread_cursor,
 };
 use trace_driver::{DriverHandle, ParkedWake};
 use trace_event::{ClockCalibration, EventSlot, NoClock, SiteDescriptor};
-use trace_lease::{Config, FanOut, MAX_POOL_BLOCKS, Processor, pool};
+use trace_lease::{
+    Config, FanOut, MAX_POOL_BLOCKS, Processor, TapStatsSnapshot, non_blocking_tap, pool,
+};
 use tracing_subscriber::prelude::*;
 
 const LEVEL_INFO_U8: u8 = 2;
@@ -471,12 +475,73 @@ pub struct ColPinnedArrayResult {
 }
 
 #[derive(Clone, Debug)]
+pub struct RowNonBlockingTapResult {
+    pub stall_ms: u64,
+    pub tap_capacity: usize,
+    pub total_emitted: usize,
+    pub required_rows_during_stall: usize,
+    pub worst_emitter_delay_ms: f64,
+    pub pinned_pool_bytes: usize,
+    pub free_blocks_while_stalled: usize,
+    pub total_blocks: usize,
+    pub required_drops: u64,
+    pub optional_received_rows: u64,
+    pub tap_stats: TapStatsSnapshot,
+    pub completeness: CompletenessReport,
+}
+
+#[derive(Clone, Debug)]
+pub struct RowBatchTapResult {
+    pub stall_ms: u64,
+    pub tap_capacity: usize,
+    pub total_emitted: usize,
+    pub total_batches: usize,
+    pub required_batches_during_stall: usize,
+    pub required_rows_during_stall: usize,
+    pub worst_emitter_delay_ms: f64,
+    pub pinned_pool_bytes: usize,
+    pub free_blocks_while_stalled: usize,
+    pub total_blocks: usize,
+    pub required_drops: u64,
+    pub optional_received_batches: u64,
+    pub optional_received_rows: u64,
+    pub tap_stats: BatchTapStatsSnapshot,
+    pub completeness: CompletenessReport,
+}
+
+#[derive(Clone, Debug)]
+pub struct ColHeadroomBatchTapResult {
+    pub label: &'static str,
+    pub policy: &'static str,
+    pub pool_tiles: usize,
+    pub tap_capacity: usize,
+    pub min_write_headroom: usize,
+    pub stall_ms: u64,
+    pub total_emitted: usize,
+    pub total_batches: usize,
+    pub required_rows_during_stall: usize,
+    pub worst_emitter_delay_ms: f64,
+    pub dropped_events: u64,
+    pub free_tiles_after_join: usize,
+    pub allocated_tiles_after_join: usize,
+    pub recycled_all_after_join: bool,
+    pub optional_received_batches: u64,
+    pub optional_received_rows: u64,
+    pub tap_stats: BatchTapStatsSnapshot,
+    pub completeness: CompletenessReport,
+}
+
+#[derive(Clone, Debug)]
 pub struct Exercise2Report {
     pub row_fanout: RowSlowOptionalResult,
     pub col_partial_pin: ColPinnedArrayResult,
     pub col_exhaust_auth: ColPinnedArrayResult,
     pub col_exhaust_obs: ColPinnedArrayResult,
     pub col_exhaust_uncapped: ColPinnedArrayResult,
+    pub row_tap1: RowNonBlockingTapResult,
+    pub row_tap2: RowBatchTapResult,
+    pub col_tap2_auth: ColHeadroomBatchTapResult,
+    pub col_tap2_obs: ColHeadroomBatchTapResult,
 }
 
 struct CountingArrowProcessor<F> {
@@ -876,6 +941,435 @@ fn run_col_pinned_array_uncapped() -> ColPinnedArrayResult {
     }
 }
 
+struct SlowOptionalTapProcessor {
+    stall: Duration,
+    stalled_once: bool,
+    stalled_tx: Option<std::sync::mpsc::Sender<()>>,
+    required_ack: Arc<AtomicUsize>,
+    required_progress_during_stall: Arc<AtomicUsize>,
+    received_rows: u64,
+}
+
+impl Processor<EventSlot<TracingSite>> for SlowOptionalTapProcessor {
+    fn on_batch(&mut self, items: &[EventSlot<TracingSite>], _spill_bytes: &[u8]) {
+        if !self.stalled_once && !items.is_empty() {
+            self.stalled_once = true;
+            let before = self.required_ack.load(Ordering::Acquire);
+            if let Some(tx) = self.stalled_tx.take() {
+                let _ = tx.send(());
+            }
+            thread::sleep(self.stall);
+            let after = self.required_ack.load(Ordering::Acquire);
+            self.required_progress_during_stall
+                .store(after.saturating_sub(before), Ordering::Release);
+        }
+        self.received_rows += items.len() as u64;
+    }
+}
+
+fn run_row_non_blocking_tap() -> RowNonBlockingTapResult {
+    const TOTAL: usize = 2_048;
+    const PRIME_ROWS: usize = 64;
+    const STALL_MS: u64 = 50;
+    const BLOCKS: usize = 8;
+    const DEPTH: usize = 64;
+    const TAP_CAP: usize = 2;
+
+    let (p, r) = pool(Config::fixed(BLOCKS, DEPTH, 2048));
+    let layer = TracingLayer::single(p.clone(), NoClock, RowPolicy::Authoritative, false);
+    let drops = layer.drop_stats();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
+
+    let batches: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
+    let b_out = batches.clone();
+    let known = row_known_keys_standard();
+
+    let required_ack = Arc::new(AtomicUsize::new(0));
+    let progress_during_stall = Arc::new(AtomicUsize::new(0));
+    let (stalled_tx, stalled_rx) = std::sync::mpsc::channel::<()>();
+
+    let arrow = ArrowProcessor::new(&known, 64, move |b| {
+        b_out.lock().unwrap().push(b);
+    });
+    let required = CountingArrowProcessor {
+        inner: arrow,
+        ack_rows: required_ack.clone(),
+    };
+    let (tap, tap_rx) = non_blocking_tap(required, TAP_CAP);
+    let tap_stats = tap.stats();
+
+    let opt_handle = tap_rx.spawn(SlowOptionalTapProcessor {
+        stall: Duration::from_millis(STALL_MS),
+        stalled_once: false,
+        stalled_tx: Some(stalled_tx),
+        required_ack: required_ack.clone(),
+        required_progress_during_stall: progress_during_stall.clone(),
+        received_rows: 0,
+    });
+
+    let drv = DriverHandle::spawn(r, tap, ParkedWake::default(), 64);
+
+    let mut worst_delay = Duration::ZERO;
+    reset_thread_cursor();
+    tracing::dispatcher::with_default(&dispatch, || {
+        // Prime 1 block so the spawned optional worker deterministically enters its 50 ms stall.
+        for i in 0..PRIME_ROWS {
+            tracing::info!(
+                parent: None,
+                seq = i as u64,
+                latency_us = 10_u64,
+                route = "/checkout"
+            );
+        }
+        stalled_rx
+            .recv()
+            .expect("optional tap worker must enter 50 ms stall");
+        for i in PRIME_ROWS..TOTAL {
+            let t0 = Instant::now();
+            tracing::info!(
+                parent: None,
+                seq = i as u64,
+                latency_us = 10_u64,
+                route = "/checkout"
+            );
+            let dt = t0.elapsed();
+            if dt > worst_delay {
+                worst_delay = dt;
+            }
+        }
+    });
+    reset_thread_cursor();
+
+    let tap_done = drv.shutdown();
+    // Optional worker is still stalled holding its TapLease: verify 0 pool blocks pinned.
+    let free_while_stalled = p.free_blocks();
+    let total_blocks = p.allocated_blocks();
+    let req_done = tap_done.into_inner();
+    let opt_done = opt_handle.join();
+    let stats_snap = tap_stats.snapshot();
+
+    let extra_fields = [
+        ("latency_us", TypedValue::U64(10)),
+        ("route", TypedValue::Str("/checkout".to_owned())),
+    ];
+    let expected = make_seq_expected(TOTAL, &extra_fields);
+    let obs = normalize_row_batches(&batches.lock().unwrap(), req_done.inner.extra_keys());
+    let req_drops = drops.total_dropped();
+    let completeness = verify_completeness(&expected, &obs, req_drops);
+
+    RowNonBlockingTapResult {
+        stall_ms: STALL_MS,
+        tap_capacity: TAP_CAP,
+        total_emitted: TOTAL,
+        required_rows_during_stall: progress_during_stall.load(Ordering::Acquire),
+        worst_emitter_delay_ms: worst_delay.as_secs_f64() * 1000.0,
+        pinned_pool_bytes: 0,
+        free_blocks_while_stalled: free_while_stalled,
+        total_blocks,
+        required_drops: req_drops,
+        optional_received_rows: opt_done.received_rows,
+        tap_stats: stats_snap,
+        completeness,
+    }
+}
+
+fn run_row_batch_tap() -> RowBatchTapResult {
+    const TOTAL: usize = 2_048;
+    const BATCH_SIZE: usize = 64;
+    const PRIME_ROWS: usize = BATCH_SIZE;
+    const STALL_MS: u64 = 50;
+    const BLOCKS: usize = 8;
+    const DEPTH: usize = 64;
+    const TAP_CAP: usize = 2;
+
+    let (p, r) = pool(Config::fixed(BLOCKS, DEPTH, 2048));
+    let layer = TracingLayer::single(p.clone(), NoClock, RowPolicy::Authoritative, false);
+    let drops = layer.drop_stats();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
+
+    let batches: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
+    let b_out = batches.clone();
+    let known = row_known_keys_standard();
+
+    let required_batches = Arc::new(AtomicUsize::new(0));
+    let required_rows = Arc::new(AtomicUsize::new(0));
+    let progress_batches = Arc::new(AtomicUsize::new(0));
+    let progress_rows = Arc::new(AtomicUsize::new(0));
+    let opt_batches = Arc::new(AtomicU64::new(0));
+    let opt_rows = Arc::new(AtomicU64::new(0));
+    let (stalled_tx, stalled_rx) = std::sync::mpsc::channel::<()>();
+
+    let (tap_tx, tap_rx) = batch_tap(TAP_CAP);
+    let tap_stats = tap_tx.stats();
+
+    let req_b_opt = required_batches.clone();
+    let req_r_opt = required_rows.clone();
+    let prog_b_opt = progress_batches.clone();
+    let prog_r_opt = progress_rows.clone();
+    let opt_b_bg = opt_batches.clone();
+    let opt_r_bg = opt_rows.clone();
+    let mut stalled_tx = Some(stalled_tx);
+    let mut stalled_once = false;
+    let opt_handle = tap_rx.spawn(move |lease: BatchTapLease| {
+        if !stalled_once {
+            stalled_once = true;
+            let before_b = req_b_opt.load(Ordering::Acquire);
+            let before_r = req_r_opt.load(Ordering::Acquire);
+            if let Some(tx) = stalled_tx.take() {
+                let _ = tx.send(());
+            }
+            thread::sleep(Duration::from_millis(STALL_MS));
+            let after_b = req_b_opt.load(Ordering::Acquire);
+            let after_r = req_r_opt.load(Ordering::Acquire);
+            prog_b_opt.store(after_b.saturating_sub(before_b), Ordering::Release);
+            prog_r_opt.store(after_r.saturating_sub(before_r), Ordering::Release);
+        }
+        opt_b_bg.fetch_add(1, Ordering::Relaxed);
+        opt_r_bg.fetch_add(lease.num_rows() as u64, Ordering::Relaxed);
+        drop(lease);
+    });
+
+    let req_b_sink = required_batches.clone();
+    let req_r_sink = required_rows.clone();
+    let required_sink = move |b: RecordBatch| {
+        let rows = b.num_rows();
+        b_out.lock().unwrap().push(b);
+        req_b_sink.fetch_add(1, Ordering::Release);
+        req_r_sink.fetch_add(rows, Ordering::Release);
+    };
+
+    let arrow = ArrowProcessor::new(&known, BATCH_SIZE, wrap_batch_tap(required_sink, tap_tx));
+    let drv = DriverHandle::spawn(r, arrow, ParkedWake::default(), 64);
+
+    let mut worst_delay = Duration::ZERO;
+    reset_thread_cursor();
+    tracing::dispatcher::with_default(&dispatch, || {
+        // Prime 1 full Arrow batch (64 rows) so optional worker enters its 50 ms stall.
+        for i in 0..PRIME_ROWS {
+            tracing::info!(
+                parent: None,
+                seq = i as u64,
+                latency_us = 10_u64,
+                route = "/checkout"
+            );
+        }
+        stalled_rx
+            .recv()
+            .expect("optional batch tap worker must enter 50 ms stall");
+        for i in PRIME_ROWS..TOTAL {
+            let t0 = Instant::now();
+            tracing::info!(
+                parent: None,
+                seq = i as u64,
+                latency_us = 10_u64,
+                route = "/checkout"
+            );
+            let dt = t0.elapsed();
+            if dt > worst_delay {
+                worst_delay = dt;
+            }
+        }
+    });
+    reset_thread_cursor();
+
+    let arrow_done = drv.shutdown();
+    // Optional worker is still stalled holding BatchTapLease: verify 0 pool blocks pinned.
+    let free_while_stalled = p.free_blocks();
+    let total_blocks = p.allocated_blocks();
+    let total_batches = arrow_done.total_batches();
+    let obs = normalize_row_batches(&batches.lock().unwrap(), arrow_done.extra_keys());
+    // Drop ArrowProcessor to close tap_tx before joining the optional worker thread.
+    drop(arrow_done);
+
+    let _ = opt_handle.join();
+    let stats_snap = tap_stats.snapshot();
+
+    let extra_fields = [
+        ("latency_us", TypedValue::U64(10)),
+        ("route", TypedValue::Str("/checkout".to_owned())),
+    ];
+    let expected = make_seq_expected(TOTAL, &extra_fields);
+    let req_drops = drops.total_dropped();
+    let completeness = verify_completeness(&expected, &obs, req_drops);
+
+    RowBatchTapResult {
+        stall_ms: STALL_MS,
+        tap_capacity: TAP_CAP,
+        total_emitted: TOTAL,
+        total_batches,
+        required_batches_during_stall: progress_batches.load(Ordering::Acquire),
+        required_rows_during_stall: progress_rows.load(Ordering::Acquire),
+        worst_emitter_delay_ms: worst_delay.as_secs_f64() * 1000.0,
+        pinned_pool_bytes: 0,
+        free_blocks_while_stalled: free_while_stalled,
+        total_blocks,
+        required_drops: req_drops,
+        optional_received_batches: opt_batches.load(Ordering::Relaxed),
+        optional_received_rows: opt_rows.load(Ordering::Relaxed),
+        tap_stats: stats_snap,
+        completeness,
+    }
+}
+
+fn run_col_headroom_batch_tap(
+    label: &'static str,
+    policy: ColPolicy,
+) -> ColHeadroomBatchTapResult {
+    const TOTAL_BATCHES: usize = 6;
+    const TOTAL: usize = TOTAL_BATCHES * TILE_ROWS; // 6,144 rows (matches capped Ex2 cases)
+    const POOL_TILES: usize = 4;
+    const TAP_CAP: usize = 4;
+    const MIN_WRITE_HEADROOM: usize = 2;
+    const STALL_MS: u64 = 50;
+
+    let guard = AffinityGuard::capture();
+    let cpu0 = guard.available_cpus().first().copied().unwrap_or(0);
+    guard.pin_to(cpu0);
+
+    let soa_pool = SoaTilePool::new(1, POOL_TILES, POOL_TILES, policy);
+    let sub = SoaTracingSubscriber::new(Arc::clone(&soa_pool), NoClock, false);
+    let dispatch = tracing::Dispatch::new(sub);
+
+    let required_rows = Arc::new(AtomicUsize::new(0));
+    let progress_during_stall = Arc::new(AtomicUsize::new(0));
+    let opt_batches = Arc::new(AtomicU64::new(0));
+    let opt_rows = Arc::new(AtomicU64::new(0));
+    let (stalled_tx, stalled_rx) = std::sync::mpsc::channel::<()>();
+
+    // Deliberately set tap capacity == full pool size (4) so ONLY `min_write_headroom = 2`
+    // prevents the stalled optional consumer from pinning all 4 tiles.
+    let (tap_tx, tap_rx) = batch_tap(TAP_CAP);
+    let tap_stats = tap_tx.stats();
+
+    let req_for_opt = required_rows.clone();
+    let prog_for_opt = progress_during_stall.clone();
+    let opt_b_bg = opt_batches.clone();
+    let opt_r_bg = opt_rows.clone();
+    let mut stalled_tx = Some(stalled_tx);
+    let mut stalled_once = false;
+    let opt_handle = tap_rx.spawn(move |lease: BatchTapLease| {
+        if !stalled_once {
+            stalled_once = true;
+            let before = req_for_opt.load(Ordering::Acquire);
+            if let Some(tx) = stalled_tx.take() {
+                let _ = tx.send(());
+            }
+            thread::sleep(Duration::from_millis(STALL_MS));
+            let after = req_for_opt.load(Ordering::Acquire);
+            prog_for_opt.store(after.saturating_sub(before), Ordering::Release);
+        }
+        opt_b_bg.fetch_add(1, Ordering::Relaxed);
+        opt_r_bg.fetch_add(lease.num_rows() as u64, Ordering::Relaxed);
+        drop(lease);
+    });
+
+    let decoded_all: Arc<Mutex<Vec<NormalizedObservation>>> = Arc::new(Mutex::new(Vec::new()));
+    let decoded_sink = decoded_all.clone();
+    let req_for_cons = required_rows.clone();
+    let consumer = spawn_arrow_consumer(
+        Arc::clone(&soa_pool),
+        ClockCalibration::identity(0),
+        headroom_batch_tap(
+            Arc::clone(&soa_pool),
+            MIN_WRITE_HEADROOM,
+            move |batch: Arc<RecordBatch>| {
+                let rows = batch.num_rows();
+                let decoded = normalize_column_batches(&[(*batch).clone()]);
+                decoded_sink.lock().unwrap().extend(decoded);
+                req_for_cons.fetch_add(rows, Ordering::Release);
+            },
+            tap_tx,
+        ),
+    );
+
+    let mut worst_delay = Duration::ZERO;
+    reset_thread_state();
+    tracing::dispatcher::with_default(&dispatch, || {
+        // Prime batch 0 (1,024 rows) so optional consumer pins 1 tile and enters its 50 ms stall.
+        for i in 0..TILE_ROWS {
+            tracing::info!(
+                parent: None,
+                seq = i as u64,
+                latency_us = 10_u64,
+                route = "/checkout"
+            );
+        }
+        stalled_rx
+            .recv()
+            .expect("optional headroom batch tap worker must enter 50 ms stall");
+
+        // Emit remaining 5 tiles (5,120 rows) while optional consumer is stalled for 50 ms.
+        for batch_idx in 1..TOTAL_BATCHES {
+            for r in 0..TILE_ROWS {
+                let i = batch_idx * TILE_ROWS + r;
+                let t0 = Instant::now();
+                if r == 0 && policy == ColPolicy::Observability {
+                    // Brief bounded yield (< stall duration) if the required consumer is still
+                    // decoding the previous tile; cannot hide a 50 ms pool exhaustion stall.
+                    let deadline = Instant::now() + Duration::from_millis(20);
+                    while soa_pool.free_tiles() == 0 && Instant::now() < deadline {
+                        thread::yield_now();
+                    }
+                }
+                tracing::info!(
+                    parent: None,
+                    seq = i as u64,
+                    latency_us = 10_u64,
+                    route = "/checkout"
+                );
+                let dt = t0.elapsed();
+                if dt > worst_delay {
+                    worst_delay = dt;
+                }
+            }
+        }
+    });
+    reset_thread_state();
+
+    soa_pool.flush_and_close();
+    let consumer_stats = consumer.join().unwrap();
+    let _ = opt_handle.join();
+    drop(guard);
+
+    let drops = soa_pool.dropped_events();
+    let free_after = soa_pool.free_tiles();
+    let alloc_after = soa_pool.allocated_tiles();
+    let recycled_all = soa_pool.in_flight_batches() == 0 && free_after == alloc_after;
+    let stats_snap = tap_stats.snapshot();
+
+    let extra_fields = [
+        ("latency_us", TypedValue::U64(10)),
+        ("route", TypedValue::Str("/checkout".to_owned())),
+    ];
+    let expected = make_seq_expected(TOTAL, &extra_fields);
+    let obs = decoded_all.lock().unwrap().clone();
+    let completeness = verify_completeness(&expected, &obs, drops);
+
+    ColHeadroomBatchTapResult {
+        label,
+        policy: match policy {
+            ColPolicy::Authoritative => "Authoritative",
+            ColPolicy::Observability => "Observability",
+        },
+        pool_tiles: POOL_TILES,
+        tap_capacity: TAP_CAP,
+        min_write_headroom: MIN_WRITE_HEADROOM,
+        stall_ms: STALL_MS,
+        total_emitted: TOTAL,
+        total_batches: consumer_stats.total_batches,
+        required_rows_during_stall: progress_during_stall.load(Ordering::Acquire),
+        worst_emitter_delay_ms: worst_delay.as_secs_f64() * 1000.0,
+        dropped_events: drops,
+        free_tiles_after_join: free_after,
+        allocated_tiles_after_join: alloc_after,
+        recycled_all_after_join: recycled_all,
+        optional_received_batches: opt_batches.load(Ordering::Relaxed),
+        optional_received_rows: opt_rows.load(Ordering::Relaxed),
+        tap_stats: stats_snap,
+        completeness,
+    }
+}
+
 pub fn run_exercise_2() -> Exercise2Report {
     let row_fanout = run_row_slow_optional();
     let col_partial_pin = run_col_pinned_array(
@@ -897,6 +1391,16 @@ pub fn run_exercise_2() -> Exercise2Report {
         4,
     );
     let col_exhaust_uncapped = run_col_pinned_array_uncapped();
+    let row_tap1 = run_row_non_blocking_tap();
+    let row_tap2 = run_row_batch_tap();
+    let col_tap2_auth = run_col_headroom_batch_tap(
+        "Column Capped(4) + headroom_batch_tap(2)",
+        ColPolicy::Authoritative,
+    );
+    let col_tap2_obs = run_col_headroom_batch_tap(
+        "Column Capped(4) + headroom_batch_tap(2)",
+        ColPolicy::Observability,
+    );
 
     Exercise2Report {
         row_fanout,
@@ -904,6 +1408,10 @@ pub fn run_exercise_2() -> Exercise2Report {
         col_exhaust_auth,
         col_exhaust_obs,
         col_exhaust_uncapped,
+        row_tap1,
+        row_tap2,
+        col_tap2_auth,
+        col_tap2_obs,
     }
 }
 

@@ -130,6 +130,107 @@ fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
     assert_eq!(r.col_exhaust_uncapped.dropped_events, 0);
     assert!(r.col_exhaust_uncapped.completeness.complete);
     assert!(r.col_exhaust_uncapped.recycled_all_after_release);
+
+    // Ex2-Row-Tap1: Row + NonBlockingTap (Seam #1, crates/lease, capacity=2).
+    // Required path completes all remaining rows during the 50 ms optional stall with 0 drops,
+    // worst emitter delay << 50 ms, 0 B pinned, and exact forwarded + dropped row accounting.
+    assert!(
+        r.row_tap1.required_rows_during_stall >= 1_900,
+        "expected NonBlockingTap required progress >= 1900 rows during 50 ms stall, got {}",
+        r.row_tap1.required_rows_during_stall
+    );
+    assert!(
+        r.row_tap1.worst_emitter_delay_ms < 25.0,
+        "expected NonBlockingTap worst emit delay << 50 ms, got {:.2} ms",
+        r.row_tap1.worst_emitter_delay_ms
+    );
+    assert_eq!(r.row_tap1.required_drops, 0);
+    assert_eq!(r.row_tap1.pinned_pool_bytes, 0);
+    assert_eq!(r.row_tap1.free_blocks_while_stalled, r.row_tap1.total_blocks);
+    assert!(r.row_tap1.tap_stats.forwarded_rows > 0);
+    assert!(r.row_tap1.tap_stats.dropped_rows > 0);
+    assert_eq!(
+        r.row_tap1.tap_stats.forwarded_rows + r.row_tap1.tap_stats.dropped_rows,
+        r.row_tap1.total_emitted as u64
+    );
+    assert_eq!(
+        r.row_tap1.optional_received_rows,
+        r.row_tap1.tap_stats.forwarded_rows
+    );
+    assert!(r.row_tap1.tap_stats.queue_high_water <= r.row_tap1.tap_capacity as u64);
+    assert!(r.row_tap1.completeness.complete);
+
+    // Ex2-Row-Tap2: Row + ArrowProcessor + wrap_batch_tap (Seam #2, crates/arrow, capacity=2).
+    // Required sink completes all 31 remaining batches (1,984 rows) during the 50 ms stall,
+    // pins 0 B of transport ring, and maintains exact batch/row accounting.
+    assert_eq!(r.row_tap2.total_batches, 32);
+    assert_eq!(r.row_tap2.required_batches_during_stall, 31);
+    assert_eq!(r.row_tap2.required_rows_during_stall, 1_984);
+    assert!(
+        r.row_tap2.worst_emitter_delay_ms < 25.0,
+        "expected BatchTap worst emit delay << 50 ms, got {:.2} ms",
+        r.row_tap2.worst_emitter_delay_ms
+    );
+    assert_eq!(r.row_tap2.required_drops, 0);
+    assert_eq!(r.row_tap2.pinned_pool_bytes, 0);
+    assert_eq!(r.row_tap2.free_blocks_while_stalled, r.row_tap2.total_blocks);
+    assert!(r.row_tap2.tap_stats.forwarded_batches > 0);
+    assert!(r.row_tap2.tap_stats.dropped_batches > 0);
+    assert_eq!(
+        r.row_tap2.tap_stats.forwarded_batches + r.row_tap2.tap_stats.dropped_batches,
+        r.row_tap2.total_batches as u64
+    );
+    assert_eq!(
+        r.row_tap2.tap_stats.forwarded_rows + r.row_tap2.tap_stats.dropped_rows,
+        r.row_tap2.total_emitted as u64
+    );
+    assert_eq!(
+        r.row_tap2.optional_received_batches,
+        r.row_tap2.tap_stats.forwarded_batches
+    );
+    assert_eq!(
+        r.row_tap2.optional_received_rows,
+        r.row_tap2.tap_stats.forwarded_rows
+    );
+    assert!(r.row_tap2.tap_stats.queue_high_water <= r.row_tap2.tap_capacity as u64);
+    assert!(r.row_tap2.completeness.complete);
+
+    // Ex2-Column-Tap2: Column Capped(4) + headroom_batch_tap(min_write_headroom=2) under BOTH
+    // Authoritative and Observability policies. Prevents tile-pool exhaustion during the 50 ms
+    // optional stall via headroom drops, delivers 5,120 required rows during the stall with 0 drops,
+    // keeps emitter delay << 50 ms, and recycles all 4/4 tiles after join().
+    for c in [&r.col_tap2_auth, &r.col_tap2_obs] {
+        assert_eq!(c.pool_tiles, 4);
+        assert_eq!(c.total_batches, 6);
+        assert_eq!(c.required_rows_during_stall, 5_120);
+        assert!(
+            c.worst_emitter_delay_ms < 25.0,
+            "policy={}: expected headroom_batch_tap worst emit delay << 50 ms, got {:.2} ms",
+            c.policy,
+            c.worst_emitter_delay_ms
+        );
+        assert_eq!(c.dropped_events, 0, "policy={}: expected 0 pool drops", c.policy);
+        assert!(
+            c.tap_stats.headroom_drops > 0,
+            "policy={}: expected headroom_drops > 0, got {:?}",
+            c.policy,
+            c.tap_stats
+        );
+        assert_eq!(
+            c.tap_stats.forwarded_batches + c.tap_stats.dropped_batches,
+            c.total_batches as u64
+        );
+        assert_eq!(
+            c.tap_stats.forwarded_rows + c.tap_stats.dropped_rows,
+            c.total_emitted as u64
+        );
+        assert_eq!(c.optional_received_batches, c.tap_stats.forwarded_batches);
+        assert_eq!(c.optional_received_rows, c.tap_stats.forwarded_rows);
+        assert_eq!(c.free_tiles_after_join, 4);
+        assert_eq!(c.allocated_tiles_after_join, 4);
+        assert!(c.recycled_all_after_join);
+        assert!(c.completeness.complete);
+    }
 }
 
 #[test]

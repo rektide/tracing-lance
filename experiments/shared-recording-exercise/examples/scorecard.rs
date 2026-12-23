@@ -79,9 +79,20 @@ fn main() {
         sc.ex1.col_concentrated.eventual_admitted,
     );
     println!(
-        "| **Ex2** Slow optional export / pinned `ArrayRef` (50 ms) | FanOut **BLOCKS** required ({} rows during stall, worst emit {:.1} ms); held `ArrayRef` pins 0 blocks | Capped(4): 1 pinned `ArrayRef` pins {} KiB (required progresses {}); 4 pinned `ArrayRef`s exhaust pool ({:.1} ms Auth stall / {} Obs drops); Uncapped: {} ({} rows during hold, {:.1} ms worst emit, {} drops, recycled={}) |",
+        "| **Ex2** Slow optional export / pinned `ArrayRef` (50 ms) | `FanOut` **BLOCKS** ({} rows, {:.1} ms); **`NonBlockingTap` (Seam #1)**: {} ({} rows during stall, {:.2} ms, 0 drops, opt fwd={}/drop={}); **`BatchTap` (Seam #2)**: {} ({} batches / {} rows during stall, {:.2} ms, 0 B pinned, opt fwd={}/drop={}) | `Capped(4)` unguarded: 1 pinned `ArrayRef` pins {} KiB (progress {}); 4 pinned exhaust pool ({:.1} ms Auth / {} Obs drops); Uncapped: {} ({} rows, {:.2} ms); **`Capped(4)` + `headroom_batch_tap(2)`**: Auth {} ({} rows during stall, {:.2} ms, {} drops, headroom_drops={}, {}/{} recycled) / Obs {} ({} rows during stall, {:.2} ms, {} drops, headroom_drops={}, {}/{} recycled) |",
         sc.ex2.row_fanout.required_rows_during_stall,
         sc.ex2.row_fanout.worst_emitter_delay_ms,
+        pass_fail(sc.ex2.row_tap1.completeness.complete),
+        sc.ex2.row_tap1.required_rows_during_stall,
+        sc.ex2.row_tap1.worst_emitter_delay_ms,
+        sc.ex2.row_tap1.tap_stats.forwarded_rows,
+        sc.ex2.row_tap1.tap_stats.dropped_rows,
+        pass_fail(sc.ex2.row_tap2.completeness.complete),
+        sc.ex2.row_tap2.required_batches_during_stall,
+        sc.ex2.row_tap2.required_rows_during_stall,
+        sc.ex2.row_tap2.worst_emitter_delay_ms,
+        sc.ex2.row_tap2.tap_stats.forwarded_batches,
+        sc.ex2.row_tap2.tap_stats.dropped_batches,
         sc.ex2.col_partial_pin.pinned_tile_bytes / 1024,
         sc.ex2.col_partial_pin.required_rows_during_hold,
         sc.ex2.col_exhaust_auth.worst_emitter_delay_ms,
@@ -89,8 +100,20 @@ fn main() {
         pass_fail(sc.ex2.col_exhaust_uncapped.completeness.complete),
         sc.ex2.col_exhaust_uncapped.required_rows_during_hold,
         sc.ex2.col_exhaust_uncapped.worst_emitter_delay_ms,
-        sc.ex2.col_exhaust_uncapped.dropped_events,
-        sc.ex2.col_exhaust_uncapped.recycled_all_after_release,
+        pass_fail(sc.ex2.col_tap2_auth.completeness.complete),
+        sc.ex2.col_tap2_auth.required_rows_during_stall,
+        sc.ex2.col_tap2_auth.worst_emitter_delay_ms,
+        sc.ex2.col_tap2_auth.dropped_events,
+        sc.ex2.col_tap2_auth.tap_stats.headroom_drops,
+        sc.ex2.col_tap2_auth.free_tiles_after_join,
+        sc.ex2.col_tap2_auth.allocated_tiles_after_join,
+        pass_fail(sc.ex2.col_tap2_obs.completeness.complete),
+        sc.ex2.col_tap2_obs.required_rows_during_stall,
+        sc.ex2.col_tap2_obs.worst_emitter_delay_ms,
+        sc.ex2.col_tap2_obs.dropped_events,
+        sc.ex2.col_tap2_obs.tap_stats.headroom_drops,
+        sc.ex2.col_tap2_obs.free_tiles_after_join,
+        sc.ex2.col_tap2_obs.allocated_tiles_after_join,
     );
     println!(
         "| **Ex3a** Stalled required consumer (30 ms, capped `Authoritative`) | {} (blocked {:.1} ms, {}/{}, {} drops) | {} (blocked {:.1} ms, {}/{}, {} drops) |",
@@ -288,6 +311,68 @@ fn main() {
             c.dropped_events,
             pass_fail(c.completeness.complete),
             c.recycled_all_after_release,
+        );
+    }
+
+    println!();
+    println!("### Ex2 Decoupled Optional Consumer Controls (50 ms Stalled Optional Consumer)");
+    println!();
+    println!("| Control | Policy | Required Progress During Stall | Worst Emitter Delay (ms) | Required Drops | Transport Pinning / Recycling | Optional Tap Accounting | Complete |");
+    println!("|---|---|---:|---:|---:|---|---|---|");
+    println!(
+        "| **Ex2-Row-Tap1** (`NonBlockingTap`, cap={}) | Authoritative | {} rows | {:.2} | {} | {} B ({}/{} blocks free while stalled) | fwd={} rows ({} b) / drop={} rows ({} b), hi={} | {} |",
+        sc.ex2.row_tap1.tap_capacity,
+        sc.ex2.row_tap1.required_rows_during_stall,
+        sc.ex2.row_tap1.worst_emitter_delay_ms,
+        sc.ex2.row_tap1.required_drops,
+        sc.ex2.row_tap1.pinned_pool_bytes,
+        sc.ex2.row_tap1.free_blocks_while_stalled,
+        sc.ex2.row_tap1.total_blocks,
+        sc.ex2.row_tap1.tap_stats.forwarded_rows,
+        sc.ex2.row_tap1.tap_stats.forwarded_batches,
+        sc.ex2.row_tap1.tap_stats.dropped_rows,
+        sc.ex2.row_tap1.tap_stats.dropped_batches,
+        sc.ex2.row_tap1.tap_stats.queue_high_water,
+        pass_fail(sc.ex2.row_tap1.completeness.complete),
+    );
+    println!(
+        "| **Ex2-Row-Tap2** (`ArrowProcessor` + `wrap_batch_tap`, cap={}) | Authoritative | {} batches / {} rows | {:.2} | {} | {} B ({}/{} blocks free while stalled) | fwd={}/{} b ({} r) / drop={} b ({} r), hi={} | {} |",
+        sc.ex2.row_tap2.tap_capacity,
+        sc.ex2.row_tap2.required_batches_during_stall,
+        sc.ex2.row_tap2.required_rows_during_stall,
+        sc.ex2.row_tap2.worst_emitter_delay_ms,
+        sc.ex2.row_tap2.required_drops,
+        sc.ex2.row_tap2.pinned_pool_bytes,
+        sc.ex2.row_tap2.free_blocks_while_stalled,
+        sc.ex2.row_tap2.total_blocks,
+        sc.ex2.row_tap2.tap_stats.forwarded_batches,
+        sc.ex2.row_tap2.total_batches,
+        sc.ex2.row_tap2.tap_stats.forwarded_rows,
+        sc.ex2.row_tap2.tap_stats.dropped_batches,
+        sc.ex2.row_tap2.tap_stats.dropped_rows,
+        sc.ex2.row_tap2.tap_stats.queue_high_water,
+        pass_fail(sc.ex2.row_tap2.completeness.complete),
+    );
+    for c in [&sc.ex2.col_tap2_auth, &sc.ex2.col_tap2_obs] {
+        println!(
+            "| **Ex2-Column-Tap2** (`Capped({})` + `headroom_batch_tap`, cap={}, headroom={}) | {} | {} rows | {:.2} | {} | {}/{} tiles recycled after join (recycled={}) | fwd={}/{} b ({} r) / drop={} b (headroom={}), hi={} | {} |",
+            c.pool_tiles,
+            c.tap_capacity,
+            c.min_write_headroom,
+            c.policy,
+            c.required_rows_during_stall,
+            c.worst_emitter_delay_ms,
+            c.dropped_events,
+            c.free_tiles_after_join,
+            c.allocated_tiles_after_join,
+            c.recycled_all_after_join,
+            c.tap_stats.forwarded_batches,
+            c.total_batches,
+            c.tap_stats.forwarded_rows,
+            c.tap_stats.dropped_batches,
+            c.tap_stats.headroom_drops,
+            c.tap_stats.queue_high_water,
+            pass_fail(c.completeness.complete),
         );
     }
 

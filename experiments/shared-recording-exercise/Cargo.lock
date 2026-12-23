@@ -680,6 +680,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-schema",
+ "trace-arrow",
  "trace-capture",
  "trace-clock-rdtsc",
  "trace-cpu-hint",
@@ -1303,9 +1304,9 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "compio",
- "libc",
  "trace-arrow",
  "trace-capture",
+ "trace-cpu-hint",
  "trace-event",
  "trace-lease",
  "tracing",
