@@ -1,0 +1,26 @@
+[package]
+name = "predecessor-free-and-flight-recorder"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+arrow-array = "=58.4.2"
+boxcar = "=0.2.14"
+libc = "=0.2.191"
+rtrb = "=0.4.1"
+try-lock = "=0.2.5"
+
+trace-arrow = { path = "../../crates/arrow" }
+trace-event = { path = "../../crates/event" }
+trace-lease = { path = "../../crates/lease" }
+
+[dev-dependencies]
+trace-clock-rdtsc = { path = "../../crates/clock-rdtsc" }
+trace-metrics = { path = "../../crates/metrics" }
+
+[[bin]]
+name = "shm-emitter"
+path = "src/bin/shm_emitter.rs"
