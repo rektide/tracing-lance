@@ -1,0 +1,29 @@
+[workspace]
+
+[package]
+name = "memory-geometry-allocators"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+arrow-array = "=58.4.2"
+arrow-buffer = "=58.4.2"
+arrow-schema = "=58.4.2"
+bumpalo = { version = "=3.20.4", features = ["collections", "allocator_api"] }
+
+trace-arrow = { path = "../../crates/arrow" }
+trace-clock-rdtsc = { path = "../../crates/clock-rdtsc" }
+trace-driver = { path = "../../crates/driver" }
+trace-event = { path = "../../crates/event" }
+trace-lease = { path = "../../crates/lease" }
+
+[dev-dependencies]
+mimalloc = "=0.1.52"
+tikv-jemallocator = "=0.6.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = 1
