@@ -1,0 +1,29 @@
+[package]
+name = "rseq-shm-sidecar"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[[bin]]
+name = "host_app"
+path = "src/bin/host_app.rs"
+
+[[bin]]
+name = "sidecar"
+path = "src/bin/sidecar.rs"
+
+[dependencies]
+arrow-array = "=58.4.2"
+arrow-schema = "=58.4.2"
+libc = "=0.2.191"
+trace-clock-rdtsc = { path = "../../crates/clock-rdtsc" }
+trace-event = { path = "../../crates/event" }
+trace-lease = { path = "../../crates/lease" }
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+tracing-core = "=0.1.36"
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry"] }
