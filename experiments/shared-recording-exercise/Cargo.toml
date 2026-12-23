@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "shared-recording-exercise"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+arrow-array = "=58.4.2"
+arrow-schema = "=58.4.2"
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry"] }
+
+trace-arrow = { path = "../../crates/arrow" }
+trace-capture = { path = "../../crates/capture" }
+trace-driver = { path = "../../crates/driver" }
+trace-event = { path = "../../crates/event" }
+trace-lease = { path = "../../crates/lease" }
+per-cpu-soa-pipeline = { path = "../per-cpu-soa-pipeline" }
+zonal-compio-lanes = { path = "../zonal-compio-lanes" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = 1
