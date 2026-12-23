@@ -1,9 +1,17 @@
+#![forbid(unsafe_code)]
+
 //! Zero-copy Arrow `RecordBatch` processor with lazy `CallsitePlan` compilation,
 //! known-key typed column promotion, callsite dictionary interning, and
 //! symbol-encoded `extra` fallback for unrecognized keys.
 //!
 //! Feeds any Arrow-native downstream sink (Lance MemWAL, Parquet, Arrow Flight,
 //! DataFusion) via the `on_batch: impl FnMut(RecordBatch)` callback.
+
+pub mod tap;
+pub use tap::{
+    BatchTap, BatchTapHandle, BatchTapLease, BatchTapReceiver, BatchTapSender, BatchTapStats,
+    BatchTapStatsSnapshot, batch_tap, wrap_batch_tap,
+};
 
 use arrow_array::{
     ArrayRef, DictionaryArray, RecordBatch, StringArray,
