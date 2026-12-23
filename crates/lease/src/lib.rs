@@ -27,6 +27,12 @@
 //!   and striped admission-gated [`Pool::close`] / [`Reader::try_seal`] shutdown
 //!   fencing.
 
+pub mod tap;
+pub use tap::{
+    NonBlockingTap, OwnedBatch, TapEvent, TapHandle, TapLease, TapReceiver, TapStats,
+    TapStatsSnapshot, non_blocking_tap,
+};
+
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     sync::{
