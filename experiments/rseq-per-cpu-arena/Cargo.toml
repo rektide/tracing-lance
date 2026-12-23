@@ -1,0 +1,19 @@
+[package]
+name = "rseq-per-cpu-arena"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+libc = "=0.2.191"
+
+[dev-dependencies]
+trace-clock-rdtsc = { path = "../../crates/clock-rdtsc" }
+trace-driver = { path = "../../crates/driver" }
+trace-event = { path = "../../crates/event" }
+trace-lease = { path = "../../crates/lease" }
+
+[lints.rust]
+unsafe_code = "deny"
