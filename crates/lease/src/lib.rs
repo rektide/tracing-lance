@@ -1,9 +1,15 @@
+#![forbid(unsafe_code)]
+
 //! Cache-isolated, zero-copy growable leasing service over paired `rtrb` blocks.
 //!
 //! # Architecture
 //! - **Growable block store (`boxcar::Vec`):** Allocates fixed-size `rtrb` block
-//!   pairs `(RingBuffer<T>, RingBuffer<u8>)` up to `Config::max_blocks` without
+//!   pairs `(RingBuffer<T>, RingBuffer<u8>)` up to `Config::max_blocks` (or
+//!   unbounded segmented growth via [`Config::with_uncapped_blocks`]) without
 //!   copying or moving existing blocks.
+//! - **Segmented free directory (`boxcar::Vec<DirSegment>`):** Allocates
+//!   1,024-block bitmap segments on demand, reusing free blocks across existing
+//!   segments before growing.
 //! - **Cache-line isolation:** `WriterLine` (`TryLock<WriteEnd<T>>`) and
 //!   `MetaLine` (`previous: AtomicU64`) sit on distinct 128-byte aligned lines so
 //!   reader sweeps never invalidate an active emitter's L1-Modified lock line.
@@ -17,8 +23,9 @@
 //!   intact; [`Pool::try_emit`] provides non-blocking observability shedding, and
 //!   [`Pool::emit_blocking`] provides authoritative credit-condvar backpressure.
 //! - **Lifecycle primitives:** Race-safe `reader_parked` wakeup (`park_until_data`),
-//!   finite [`Cut`] flush barriers under continuous load, and [`Reader::try_seal`]
-//!   shutdown fencing.
+//!   predecessor-closed deadlock-free [`Cut`] flush barriers under continuous load,
+//!   and striped admission-gated [`Pool::close`] / [`Reader::try_seal`] shutdown
+//!   fencing.
 
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
@@ -30,15 +37,35 @@ use std::{
 };
 use try_lock::TryLock;
 
-const BLOCK_BITS: u32 = 16;
+const BLOCK_BITS: u32 = 24;
 const BLOCK_MASK: u64 = (1 << BLOCK_BITS) - 1;
 const MAX_GENERATION: u64 = u64::MAX >> BLOCK_BITS;
 const FREE: u64 = 0;
 const ROOT: u64 = 1;
-const DIR_WORDS: usize = 16;
+const DIR_WORDS_PER_SEGMENT: usize = 16;
+const BLOCKS_PER_SEGMENT: usize = DIR_WORDS_PER_SEGMENT * 64;
 
-/// Maximum number of blocks addressable by a single [`Pool`] (`16 * 64 = 1,024`).
-pub const MAX_POOL_BLOCKS: usize = DIR_WORDS * 64;
+const GATE_STRIPES: usize = 32;
+const CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
+const ACTIVE_MASK: usize = CLOSED_BIT - 1;
+
+/// Maximum number of blocks addressable by a single [`Pool`] (`2^24 - 1 = 16,777,215`).
+pub const MAX_POOL_BLOCKS: usize = (1 << BLOCK_BITS) - 1;
+
+/// Sentinel value for [`Config::max_blocks`] enabling unbounded segmented growth
+/// up to [`MAX_POOL_BLOCKS`].
+pub const UNBOUNDED_BLOCKS: usize = usize::MAX;
+
+/// Capacity limit mode derived from [`Config::max_blocks`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapacityLimit {
+    /// Bounded pool capacity (default): enforces `max_blocks` with `Refusal::NoGrant`
+    /// on `try_emit` and credit-condvar backpressure on `emit_blocking`.
+    Capped(usize),
+    /// Uncapped segmented growth: allocates 1,024-block directory segments on demand
+    /// up to [`MAX_POOL_BLOCKS`].
+    Uncapped,
+}
 
 static RUN: AtomicU64 = AtomicU64::new(0);
 static SHARD_SEED: AtomicUsize = AtomicUsize::new(0);
@@ -145,6 +172,21 @@ impl Config {
             idle_recall_sweeps: 32,
         }
     }
+
+    /// Enable uncapped segmented growth (`max_blocks = UNBOUNDED_BLOCKS`).
+    pub const fn with_uncapped_blocks(mut self) -> Self {
+        self.max_blocks = UNBOUNDED_BLOCKS;
+        self
+    }
+
+    /// Inspect whether this configuration uses a finite cap or uncapped growth.
+    pub const fn capacity_limit(&self) -> CapacityLimit {
+        if self.max_blocks == UNBOUNDED_BLOCKS {
+            CapacityLimit::Uncapped
+        } else {
+            CapacityLimit::Capped(self.max_blocks)
+        }
+    }
 }
 
 /// Non-cloneable stream cursor. Store in TLS for per-thread ordering or move
@@ -201,46 +243,89 @@ struct Block<T> {
 #[repr(align(128))]
 struct DirWord(AtomicU64);
 
-struct FreeDirectory {
-    words: [DirWord; DIR_WORDS],
-    allocated: [AtomicU64; DIR_WORDS],
+#[repr(align(128))]
+struct GateStripe(AtomicUsize);
+
+struct OfferGateGuard<'a> {
+    stripe: &'a GateStripe,
 }
 
-impl FreeDirectory {
+impl Drop for OfferGateGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.stripe.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+struct DirSegment {
+    words: [DirWord; DIR_WORDS_PER_SEGMENT],
+    allocated: [AtomicU64; DIR_WORDS_PER_SEGMENT],
+}
+
+impl DirSegment {
     fn new() -> Self {
         Self {
             words: std::array::from_fn(|_| DirWord(AtomicU64::new(0))),
             allocated: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
+}
+
+struct FreeDirectory {
+    segments: boxcar::Vec<DirSegment>,
+    segment_count: AtomicUsize,
+}
+
+impl FreeDirectory {
+    fn new() -> Self {
+        Self {
+            segments: boxcar::Vec::new(),
+            segment_count: AtomicUsize::new(0),
+        }
+    }
+
+    /// Must only be called during pool initialization or while holding `Pool::grow_lock`.
+    fn ensure_segment_for(&self, id: usize) {
+        let seg_idx = id / BLOCKS_PER_SEGMENT;
+        while self.segment_count.load(Ordering::Acquire) <= seg_idx {
+            let pushed_idx = self.segments.push(DirSegment::new());
+            self.segment_count.store(pushed_idx + 1, Ordering::Release);
+        }
+    }
 
     fn mark_allocated_and_free(&self, id: usize) {
-        let w = id >> 6;
+        self.ensure_segment_for(id);
+        let seg = &self.segments[id / BLOCKS_PER_SEGMENT];
+        let local_w = (id >> 6) % DIR_WORDS_PER_SEGMENT;
         let bit = 1_u64 << (id & 63);
-        self.allocated[w].fetch_or(bit, Ordering::Release);
-        self.words[w].0.fetch_or(bit, Ordering::Release);
+        seg.allocated[local_w].fetch_or(bit, Ordering::Release);
+        seg.words[local_w].0.fetch_or(bit, Ordering::Release);
     }
 
     fn mark_allocated_leased(&self, id: usize) {
-        let w = id >> 6;
+        self.ensure_segment_for(id);
+        let seg = &self.segments[id / BLOCKS_PER_SEGMENT];
+        let local_w = (id >> 6) % DIR_WORDS_PER_SEGMENT;
         let bit = 1_u64 << (id & 63);
-        self.allocated[w].fetch_or(bit, Ordering::Release);
+        seg.allocated[local_w].fetch_or(bit, Ordering::Release);
     }
 
     #[inline]
     fn try_claim(&self, start_word: usize, active_words: usize) -> Option<(usize, u32)> {
-        let count = active_words.min(DIR_WORDS);
+        let segs = self.segment_count.load(Ordering::Acquire);
+        let count = active_words.min(segs * DIR_WORDS_PER_SEGMENT);
+        if count == 0 {
+            return None;
+        }
+        let start = start_word % count;
         for offset in 0..count {
-            let w = (start_word + offset) % count;
-            let mut bits = self.words[w].0.load(Ordering::Acquire);
+            let w = (start + offset) % count;
+            let seg = &self.segments[w / DIR_WORDS_PER_SEGMENT];
+            let word = &seg.words[w % DIR_WORDS_PER_SEGMENT].0;
+            let mut bits = word.load(Ordering::Acquire);
             while bits != 0 {
                 let next = bits & (bits - 1);
-                match self.words[w].0.compare_exchange_weak(
-                    bits,
-                    next,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
+                match word.compare_exchange_weak(bits, next, Ordering::AcqRel, Ordering::Acquire) {
                     Ok(_) => {
                         return Some(((w << 6) | bits.trailing_zeros() as usize, next.count_ones()));
                     }
@@ -253,18 +338,40 @@ impl FreeDirectory {
 
     #[inline]
     fn release(&self, id: usize) {
-        let w = id >> 6;
+        let seg = &self.segments[id / BLOCKS_PER_SEGMENT];
+        let local_w = (id >> 6) % DIR_WORDS_PER_SEGMENT;
         let bit = 1_u64 << (id & 63);
-        let old = self.words[w].0.fetch_or(bit, Ordering::Release);
+        let old = seg.words[local_w].0.fetch_or(bit, Ordering::Release);
         debug_assert_eq!(old & bit, 0, "double return of block {id}");
     }
 
+    #[inline]
+    fn leased_mask(&self, global_word: usize) -> u64 {
+        let seg_idx = global_word / DIR_WORDS_PER_SEGMENT;
+        if seg_idx >= self.segment_count.load(Ordering::Acquire) {
+            return 0;
+        }
+        let seg = &self.segments[seg_idx];
+        let local_w = global_word % DIR_WORDS_PER_SEGMENT;
+        let alloc = seg.allocated[local_w].load(Ordering::Acquire);
+        let free = seg.words[local_w].0.load(Ordering::Acquire);
+        alloc & !free
+    }
+
     fn free_count(&self) -> usize {
+        let segs = self.segment_count.load(Ordering::Acquire);
         let mut sum = 0;
-        for w in &self.words {
-            sum += w.0.load(Ordering::Acquire).count_ones() as usize;
+        for s in 0..segs {
+            let seg = &self.segments[s];
+            for w in &seg.words {
+                sum += w.0.load(Ordering::Acquire).count_ones() as usize;
+            }
         }
         sum
+    }
+
+    fn segment_count(&self) -> usize {
+        self.segment_count.load(Ordering::Acquire)
     }
 }
 
@@ -289,6 +396,7 @@ pub struct Pool<T> {
     pending_heads: Mutex<Vec<(usize, Head<T>)>>,
     pressure: AtomicBool,
     closed: AtomicBool,
+    gates: [GateStripe; GATE_STRIPES],
 
     reader_parked: AtomicBool,
     reader_wake_mu: Mutex<()>,
@@ -317,7 +425,11 @@ pub struct Reader<T> {
 /// Create a paired `(Arc<Pool<T>>, Reader<T>)`.
 pub fn pool<T: SpillSized>(config: Config) -> (Arc<Pool<T>>, Reader<T>) {
     assert!(config.initial_blocks >= 1 && config.initial_blocks <= config.max_blocks);
-    assert!(config.max_blocks <= MAX_POOL_BLOCKS && config.depth > 0);
+    assert!(
+        config.initial_blocks <= MAX_POOL_BLOCKS
+            && (config.max_blocks == UNBOUNDED_BLOCKS || config.max_blocks <= MAX_POOL_BLOCKS)
+            && config.depth > 0
+    );
 
     let run = RUN
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -326,7 +438,7 @@ pub fn pool<T: SpillSized>(config: Config) -> (Arc<Pool<T>>, Reader<T>) {
 
     let blocks = boxcar::Vec::with_capacity(config.initial_blocks);
     let free = FreeDirectory::new();
-    let mut heads = Vec::with_capacity(config.max_blocks);
+    let mut heads = Vec::with_capacity(config.initial_blocks);
 
     for _ in 0..config.initial_blocks {
         let (tx, rx) = RingBuffer::new(config.depth);
@@ -370,6 +482,7 @@ pub fn pool<T: SpillSized>(config: Config) -> (Arc<Pool<T>>, Reader<T>) {
         pending_heads: Mutex::new(Vec::new()),
         pressure: AtomicBool::new(false),
         closed: AtomicBool::new(false),
+        gates: std::array::from_fn(|_| GateStripe(AtomicUsize::new(0))),
         reader_parked: AtomicBool::new(false),
         reader_wake_mu: Mutex::new(()),
         reader_wake_cv: Condvar::new(),
@@ -403,7 +516,7 @@ fn write_spill_bytes(spill_tx: &mut Option<Producer<u8>>, bytes: &[u8]) -> bool 
     true
 }
 
-impl<T: SpillSized> Pool<T> {
+impl<T> Pool<T> {
     pub fn config(&self) -> Config {
         self.config
     }
@@ -416,8 +529,46 @@ impl<T: SpillSized> Pool<T> {
         self.allocated_count.load(Ordering::Acquire)
     }
 
+    pub fn directory_segments(&self) -> usize {
+        self.free.segment_count()
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    /// Close admission across all 32 stripes and wake any blocked credit waiters
+    /// or parked reader.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        for stripe in &self.gates {
+            stripe.0.fetch_or(CLOSED_BIT, Ordering::SeqCst);
+        }
+        {
+            let _g = self.credit_mu.lock().unwrap();
+            self.credit_cv.notify_all();
+        }
+        self.wake_reader_if_parked();
+    }
+
+    #[inline]
+    fn enter_offer_gate(&self) -> Option<OfferGateGuard<'_>> {
+        let idx = THREAD_SHARD_SEED.with(|s| *s) & (GATE_STRIPES - 1);
+        let stripe = &self.gates[idx];
+        let prev = stripe.0.fetch_add(1, Ordering::AcqRel);
+        if (prev & CLOSED_BIT) != 0 {
+            stripe.0.fetch_sub(1, Ordering::Release);
+            return None;
+        }
+        Some(OfferGateGuard { stripe })
+    }
+
+    #[inline]
+    fn effective_max_blocks(&self) -> usize {
+        match self.config.capacity_limit() {
+            CapacityLimit::Capped(max) => max,
+            CapacityLimit::Uncapped => MAX_POOL_BLOCKS,
+        }
     }
 
     #[inline]
@@ -445,15 +596,22 @@ impl<T: SpillSized> Pool<T> {
             self.credit_cv.notify_all();
         }
     }
+}
 
+impl<T: SpillSized> Pool<T> {
     #[cold]
     fn try_grow_one(&self) -> Option<usize> {
-        if self.allocated_count.load(Ordering::Acquire) >= self.config.max_blocks {
+        let max_blocks = self.effective_max_blocks();
+        if self.allocated_count.load(Ordering::Acquire) >= max_blocks {
             return None;
         }
         let _guard = self.grow_lock.lock().ok()?;
         let current = self.allocated_count.load(Ordering::Relaxed);
-        if current >= self.config.max_blocks {
+        let active_words = current.div_ceil(64).max(1);
+        if let Some((id, _)) = self.free.try_claim(0, active_words) {
+            return Some(id);
+        }
+        if current >= max_blocks {
             return None;
         }
         let (tx, rx) = RingBuffer::new(self.config.depth);
@@ -497,7 +655,11 @@ impl<T: SpillSized> Pool<T> {
     }
 
     fn claim_or_grow(&self, hint_word: usize) -> Option<usize> {
-        let active_words = self.allocated_count.load(Ordering::Acquire).div_ceil(64).max(1);
+        let active_words = self
+            .allocated_count
+            .load(Ordering::Acquire)
+            .div_ceil(64)
+            .max(1);
         if let Some((id, rem_in_word)) = self.free.try_claim(hint_word, active_words) {
             if self.config.pressure_watermark > 0
                 && (rem_in_word as usize) <= self.config.pressure_watermark
@@ -520,9 +682,20 @@ impl<T: SpillSized> Pool<T> {
         row: T,
         spill_bytes: &[u8],
     ) -> Result<Admission, (Refusal, T)> {
-        if self.closed.load(Ordering::Relaxed) {
+        self.offer_inner(cursor, row, spill_bytes, || {})
+    }
+
+    #[inline]
+    fn offer_inner(
+        &self,
+        cursor: &mut Cursor,
+        row: T,
+        spill_bytes: &[u8],
+        pre_claim_hook: impl FnOnce(),
+    ) -> Result<Admission, (Refusal, T)> {
+        let Some(_gate_guard) = self.enter_offer_gate() else {
             return Err((Refusal::Closed, row));
-        }
+        };
         if cursor.run != 0 && cursor.run != self.run {
             return Err((Refusal::WrongRun, row));
         }
@@ -552,7 +725,7 @@ impl<T: SpillSized> Pool<T> {
             cursor.left = 0;
         }
 
-        self.offer_grant(cursor, row, spill_bytes)
+        self.offer_grant(cursor, row, spill_bytes, pre_claim_hook)
     }
 
     #[cold]
@@ -561,10 +734,9 @@ impl<T: SpillSized> Pool<T> {
         cursor: &mut Cursor,
         row: T,
         spill_bytes: &[u8],
+        pre_claim_hook: impl FnOnce(),
     ) -> Result<Admission, (Refusal, T)> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err((Refusal::Closed, row));
-        }
+        pre_claim_hook();
         let hint_word = ((cursor.last & BLOCK_MASK) as usize) >> 6;
         let Some(id) = self.claim_or_grow(hint_word) else {
             self.wake_reader_if_parked();
@@ -675,9 +847,7 @@ impl<T: SpillSized> Reader<T> {
         self.adopt_grown_heads();
         let active_words = self.heads.len().div_ceil(64);
         for w in 0..active_words {
-            let alloc = self.pool.free.allocated[w].load(Ordering::Acquire);
-            let free = self.pool.free.words[w].0.load(Ordering::Acquire);
-            let mut leased = alloc & !free;
+            let mut leased = self.pool.free.leased_mask(w);
             while leased != 0 {
                 let bit = leased.trailing_zeros() as usize;
                 leased &= leased - 1;
@@ -767,9 +937,7 @@ impl<T: SpillSized> Reader<T> {
         let mut retired_any = false;
 
         for w in 0..active_words {
-            let alloc = self.pool.free.allocated[w].load(Ordering::Acquire);
-            let free = self.pool.free.words[w].0.load(Ordering::Acquire);
-            let mut leased = alloc & !free;
+            let mut leased = self.pool.free.leased_mask(w);
 
             while leased != 0 {
                 let bit = leased.trailing_zeros() as usize;
@@ -854,41 +1022,126 @@ impl<T: SpillSized> Reader<T> {
         total
     }
 
-    /// Snapshot a finite flush cut across all leased blocks.
+    /// Snapshot a finite flush cut across all leased blocks, closed transitively
+    /// over committed predecessors so [`Cut::drain_all`] is deadlock-free while
+    /// preserving strict per-[`Cursor`] FIFO order.
     pub fn cut(&mut self) -> Cut<'_, T> {
+        self.cut_with_hook(|_, _| {})
+    }
+
+    fn cut_with_hook(&mut self, mut on_block_sampled: impl FnMut(usize, usize)) -> Cut<'_, T> {
         self.adopt_grown_heads();
-        let mut remaining = 0;
-        for head in &mut self.heads {
-            head.owed = head.rx.slots();
-            remaining += head.owed;
+        let mut remaining = 0usize;
+        let mut worklist = Vec::new();
+        for (id, head) in self.heads.iter_mut().enumerate() {
+            let slots = head.rx.slots();
+            head.owed = slots;
+            remaining += slots;
+            if slots > 0 {
+                worklist.push(id);
+            }
+            on_block_sampled(id, slots);
         }
+
+        // Transitive predecessor closure: whenever a snapshotted block `id`
+        // points to an active predecessor `(prior_gen, prior_id)`, the cursor
+        // has already vacated `prior_id` at `prior_gen`, so no further rows can
+        // enter `prior_id` at `prior_gen`. Ensure `prior_id` is adopted and
+        // raise `owed[prior_id]` to cover all remaining committed rows in
+        // `prior_id`, continuing transitively along `prior_id`'s own chain.
+        let depth = self.pool.config.depth;
+        let mut expanded = vec![false; self.heads.len()];
+        while let Some(id) = worklist.pop() {
+            if id >= expanded.len() {
+                expanded.resize(self.heads.len(), false);
+            }
+            if expanded[id] {
+                continue;
+            }
+            expanded[id] = true;
+
+            let prev = if self.heads[id].cached_prev != FREE {
+                self.heads[id].cached_prev
+            } else {
+                let p = self.pool.blocks[id].meta.previous.load(Ordering::Acquire);
+                if p == FREE {
+                    continue;
+                }
+                self.heads[id].cached_prev = p;
+                p
+            };
+
+            if prev == ROOT {
+                continue;
+            }
+
+            let prior_id = (prev & BLOCK_MASK) as usize;
+            let prior_gen = prev >> BLOCK_BITS;
+
+            if prior_id >= self.heads.len() {
+                self.adopt_grown_heads();
+                if expanded.len() < self.heads.len() {
+                    expanded.resize(self.heads.len(), false);
+                }
+            }
+            debug_assert!(
+                prior_id < self.heads.len(),
+                "predecessor block {prior_id} must be allocated before successor {id}"
+            );
+            if prior_id >= self.heads.len() {
+                continue;
+            }
+
+            let prior = &mut self.heads[prior_id];
+            if prior.completed >= prior_gen {
+                continue;
+            }
+            if prior.completed + u64::from(prior.extracted == depth) >= prior_gen {
+                continue;
+            }
+
+            let avail = prior.rx.slots();
+            if avail > prior.owed {
+                remaining += avail - prior.owed;
+                prior.owed = avail;
+            }
+            if !expanded[prior_id] {
+                worklist.push(prior_id);
+            }
+        }
+
         Cut {
             reader: self,
             remaining,
         }
     }
 
-    /// Close admission and verify all currently leased blocks are fenced.
+    /// Close admission across all stripes and verify all in-flight offers have
+    /// settled, all grown blocks are adopted, and no writer loan is held.
+    ///
+    /// Once `try_seal()` returns `true`, no in-flight offer can later return
+    /// `Ok(Admission)` without its row being visible to the final drain.
     pub fn try_seal(&mut self) -> bool {
-        self.pool.closed.store(true, Ordering::Release);
-        self.pool.notify_credit_waiters();
+        self.pool.close();
+        for stripe in &self.pool.gates {
+            if (stripe.0.load(Ordering::Acquire) & ACTIVE_MASK) != 0 {
+                return false;
+            }
+        }
         self.adopt_grown_heads();
         let active_words = self.heads.len().div_ceil(64);
-        let mut all_fenced = true;
         for w in 0..active_words {
-            let alloc = self.pool.free.allocated[w].load(Ordering::Acquire);
-            let free = self.pool.free.words[w].0.load(Ordering::Acquire);
-            let mut leased = alloc & !free;
+            let mut leased = self.pool.free.leased_mask(w);
             while leased != 0 {
                 let bit = leased.trailing_zeros() as usize;
                 leased &= leased - 1;
                 let id = (w << 6) | bit;
                 if id < self.heads.len() && self.pool.blocks[id].writer.loan.try_lock().is_none() {
-                    all_fenced = false;
+                    return false;
                 }
             }
         }
-        all_fenced
+        true
     }
 }
 
@@ -906,8 +1159,10 @@ impl<T: SpillSized> Cut<'_, T> {
     pub fn drain_all<P: Processor<T>>(&mut self, quantum: usize, proc: &mut P) -> usize {
         let mut drained = 0;
         let depth = self.reader.pool.config.depth;
+        let quantum = quantum.max(1);
         while self.remaining > 0 {
             let mut progressed = false;
+            let mut retired_any = false;
             for id in 0..self.reader.heads.len() {
                 if self.reader.heads[id].owed == 0 {
                     continue;
@@ -929,16 +1184,28 @@ impl<T: SpillSized> Cut<'_, T> {
                 };
                 if prev != ROOT {
                     let prior_id = (prev & BLOCK_MASK) as usize;
+                    if prior_id >= self.reader.heads.len() {
+                        self.reader.adopt_grown_heads();
+                    }
                     if prior_id < self.reader.heads.len() {
+                        let prior_gen = prev >> BLOCK_BITS;
                         let earlier = &self.reader.heads[prior_id];
                         let through = earlier.completed + u64::from(earlier.extracted == depth);
-                        if through < prev >> BLOCK_BITS {
+                        if through < prior_gen {
+                            let mut unblocked = false;
                             if earlier.rx.is_empty()
                                 && let Some(end) =
                                     self.reader.pool.blocks[prior_id].writer.loan.try_lock()
                                 && self.reader.heads[prior_id].rx.is_empty()
                             {
                                 let eh = &mut self.reader.heads[prior_id];
+                                if let Some(ref srx) = eh.spill_rx {
+                                    debug_assert!(
+                                        srx.is_empty(),
+                                        "spill bytes must stay in lock-step"
+                                    );
+                                }
+                                let is_full = eh.extracted == depth;
                                 eh.completed = end.generation;
                                 eh.extracted = 0;
                                 eh.cached_prev = FREE;
@@ -948,10 +1215,21 @@ impl<T: SpillSized> Cut<'_, T> {
                                     .previous
                                     .store(FREE, Ordering::Release);
                                 drop(end);
-                                self.reader.pool.free.release(prior_id);
+                                if is_full {
+                                    self.reader.stats.full_retires += 1;
+                                } else {
+                                    self.reader.stats.partial_recalls += 1;
+                                }
+                                if eh.completed < MAX_GENERATION {
+                                    self.reader.pool.free.release(prior_id);
+                                    retired_any = true;
+                                }
                                 progressed = true;
+                                unblocked = eh.completed >= prior_gen;
                             }
-                            continue;
+                            if !unblocked {
+                                continue;
+                            }
                         }
                     }
                 }
@@ -966,6 +1244,9 @@ impl<T: SpillSized> Cut<'_, T> {
                     progressed = true;
                 }
             }
+            if retired_any {
+                self.reader.pool.notify_credit_waiters();
+            }
             if !progressed {
                 std::thread::yield_now();
             }
@@ -977,17 +1258,23 @@ impl<T: SpillSized> Cut<'_, T> {
 
 impl<T> Drop for Reader<T> {
     fn drop(&mut self) {
-        self.pool.closed.store(true, Ordering::Release);
-        if self.pool.credit_waiters.load(Ordering::Acquire) > 0 {
-            let _g = self.pool.credit_mu.lock().unwrap();
-            self.pool.credit_cv.notify_all();
-        }
+        self.pool.close();
     }
 }
 
 /// Multi-shard pool routing each emitting thread stably to `seed % shards`.
 pub struct ShardedPool<T> {
     shards: Box<[Arc<Pool<T>>]>,
+}
+
+impl<T> ShardedPool<T> {
+    /// Close admission across all shards and wake any blocked credit waiters
+    /// or parked readers.
+    pub fn close_all(&self) {
+        for shard in &self.shards {
+            shard.close();
+        }
+    }
 }
 
 impl<T: SpillSized> ShardedPool<T> {
@@ -1028,11 +1315,24 @@ impl<T: SpillSized> ShardedPool<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Barrier;
     use std::thread;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Item(usize, usize);
     impl SpillSized for Item {}
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct SpilledItem {
+        seq: usize,
+        spill_len: usize,
+    }
+
+    impl SpillSized for SpilledItem {
+        fn spill_bytes(&self) -> usize {
+            self.spill_len
+        }
+    }
 
     #[test]
     fn order_and_growth_under_16_threads() {
@@ -1075,5 +1375,554 @@ mod tests {
 
         assert_eq!(seen, THREADS * PER);
         assert_eq!(expected, [PER; THREADS]);
+    }
+
+    #[test]
+    fn finding1_cut_predecessor_closure_never_hangs() {
+        // 1. Exact lance-review0 Finding #1 schedule:
+        //    depth=1, snapshot block 0 at owed=0, cursor emits 11 -> block 0
+        //    and 12 -> block 1, snapshot block 1 at owed=1, drain with no
+        //    further producers.
+        {
+            let (p, mut r) = pool::<Item>(Config::fixed(2, 1, 0));
+            let mut c = Cursor::default();
+            let mut cut = r.cut_with_hook(|id, owed| {
+                if id == 0 {
+                    assert_eq!(owed, 0);
+                    assert_eq!(p.try_emit(&mut c, Item(0, 11), &[]), Ok(Admission::Granted(0)));
+                    assert_eq!(p.try_emit(&mut c, Item(0, 12), &[]), Ok(Admission::Granted(1)));
+                }
+            });
+            assert_eq!(cut.remaining(), 2);
+            let mut delivered = Vec::new();
+            let drained = cut.drain_all(16, &mut |items: &[Item], _: &[u8]| {
+                delivered.extend_from_slice(items);
+            });
+            assert_eq!(drained, 2);
+            assert_eq!(delivered, vec![Item(0, 11), Item(0, 12)]);
+        }
+
+        // 2. Multi-hop predecessor chain (0 -> 1 -> 2) with partial spill
+        //    (depth=4, spill=8 bytes, each item spills 6 bytes -> forces fresh
+        //    block grant while leaving predecessor partially filled).
+        {
+            let (p, mut r) = pool::<SpilledItem>(Config::fixed(3, 4, 8));
+            let mut c = Cursor::default();
+            let mut cut = r.cut_with_hook(|id, owed| {
+                if id == 1 {
+                    assert_eq!(owed, 0);
+                    for seq in 0..3 {
+                        let payload = format!("msg-{seq:02}");
+                        assert_eq!(payload.len(), 6);
+                        let item = SpilledItem {
+                            seq,
+                            spill_len: payload.len(),
+                        };
+                        assert_eq!(
+                            p.try_emit(&mut c, item, payload.as_bytes()),
+                            Ok(Admission::Granted(seq))
+                        );
+                    }
+                }
+            });
+            assert_eq!(cut.remaining(), 3);
+            let mut delivered = Vec::new();
+            let drained = cut.drain_all(1, &mut |items: &[SpilledItem], spill: &[u8]| {
+                let mut off = 0;
+                for it in items {
+                    let s = std::str::from_utf8(&spill[off..off + it.spill_len]).unwrap();
+                    delivered.push((it.seq, s.to_owned()));
+                    off += it.spill_len;
+                }
+                assert_eq!(off, spill.len());
+            });
+            assert_eq!(drained, 3);
+            assert_eq!(
+                delivered,
+                vec![
+                    (0, "msg-00".to_owned()),
+                    (1, "msg-01".to_owned()),
+                    (2, "msg-02".to_owned()),
+                ]
+            );
+        }
+
+        // 3. Partial snapshot of a predecessor before cursor finishes filling it
+        //    and spills to the next block (owed[0]=1 -> must rise to 4).
+        {
+            let (p, mut r) = pool::<Item>(Config::fixed(2, 4, 0));
+            let mut c = Cursor::default();
+            assert_eq!(p.try_emit(&mut c, Item(0, 0), &[]), Ok(Admission::Granted(0)));
+            let mut cut = r.cut_with_hook(|id, owed| {
+                if id == 0 {
+                    assert_eq!(owed, 1);
+                    for seq in 1..4 {
+                        assert_eq!(
+                            p.try_emit(&mut c, Item(0, seq), &[]),
+                            Ok(Admission::Continued(0))
+                        );
+                    }
+                    assert_eq!(p.try_emit(&mut c, Item(0, 4), &[]), Ok(Admission::Granted(1)));
+                }
+            });
+            assert_eq!(cut.remaining(), 5);
+            let mut delivered = Vec::new();
+            let drained = cut.drain_all(2, &mut |items: &[Item], _: &[u8]| {
+                delivered.extend_from_slice(items);
+            });
+            assert_eq!(drained, 5);
+            assert_eq!(
+                delivered,
+                (0..5).map(|seq| Item(0, seq)).collect::<Vec<_>>()
+            );
+        }
+
+        // 4. Reversed block IDs (2 -> 1 -> 0) with partial spill:
+        //    Verify `Cut::drain_all` drains blocks in strict predecessor order
+        //    even when predecessor IDs are strictly greater than successor IDs.
+        {
+            let (p, mut r) = pool::<Item>(Config::fixed(3, 2, 0));
+            let mut h0 = Cursor::default();
+            let mut h1 = Cursor::default();
+            let mut c = Cursor::default();
+
+            // Fill blocks 0 and 1 (full -> retired on sweep); partially fill block 2 (stays leased).
+            assert_eq!(p.try_emit(&mut h0, Item(1, 0), &[]), Ok(Admission::Granted(0)));
+            assert_eq!(
+                p.try_emit(&mut h0, Item(1, 1), &[]),
+                Ok(Admission::Continued(0))
+            );
+            assert_eq!(p.try_emit(&mut h1, Item(2, 0), &[]), Ok(Admission::Granted(1)));
+            assert_eq!(
+                p.try_emit(&mut h1, Item(2, 1), &[]),
+                Ok(Admission::Continued(1))
+            );
+            assert_eq!(p.try_emit(&mut c, Item(0, 100), &[]), Ok(Admission::Granted(2)));
+            r.sweep_active(2, false, &mut |_: &[Item], _: &[u8]| {});
+            // Blocks 0 & 1 are free; block 2 is still leased by `c` with 1 slot left.
+            // Have `h0` take block 0 temporarily so `c`'s spill lands on block 1 (2 -> 1).
+            assert_eq!(p.try_emit(&mut h0, Item(1, 2), &[]), Ok(Admission::Granted(0)));
+            assert_eq!(
+                p.try_emit(&mut h0, Item(1, 3), &[]),
+                Ok(Admission::Continued(0))
+            );
+            assert_eq!(
+                p.try_emit(&mut c, Item(0, 101), &[]),
+                Ok(Admission::Continued(2))
+            );
+            assert_eq!(p.try_emit(&mut c, Item(0, 102), &[]), Ok(Admission::Granted(1)));
+
+            // Now drain only block 0? Actually let's finish block 1 and retire block 0
+            // isn't needed: sweep_active with quantum=2 would drain 0, 1, 2. Instead
+            // `cut()` right here has block 2 (item 101) -> block 1 (item 102) in
+            // reversed ID order (prior_id = 2 > id = 1)!
+            let mut cut = r.cut();
+            let mut out = Vec::new();
+            cut.drain_all(1, &mut |items: &[Item], _: &[u8]| {
+                for &it in items {
+                    if it.0 == 0 {
+                        out.push(it.1);
+                    }
+                }
+            });
+            assert_eq!(out, vec![101, 102]);
+        }
+
+        // 5. Generation reuse: block 0 retired at gen 1, reused at gen 2 by
+        //    another cursor; block 1 pointing to (gen=1, id=0) must NOT pull in
+        //    block 0's gen-2 row when block 0 was sampled at 0 before gen-2 arrived.
+        {
+            let (p, mut r) = pool::<Item>(Config::fixed(2, 1, 0));
+            let mut c1 = Cursor::default();
+            let mut c2 = Cursor::default();
+            assert_eq!(p.try_emit(&mut c1, Item(1, 0), &[]), Ok(Admission::Granted(0)));
+            r.sweep_active(16, true, &mut |_: &[Item], _: &[u8]| {});
+            assert_eq!(p.free_blocks(), 2);
+
+            let mut cut = r.cut_with_hook(|id, owed| {
+                if id == 0 {
+                    assert_eq!(owed, 0);
+                    assert_eq!(p.try_emit(&mut c2, Item(2, 99), &[]), Ok(Admission::Granted(0)));
+                    assert_eq!(p.try_emit(&mut c1, Item(1, 1), &[]), Ok(Admission::Granted(1)));
+                }
+            });
+            // Closure must see `completed[0] (1) >= prior_gen (1)` and NOT pull
+            // in c2's unrelated gen-2 item!
+            assert_eq!(cut.remaining(), 1);
+            let mut out = Vec::new();
+            cut.drain_all(16, &mut |items: &[Item], _: &[u8]| {
+                out.extend_from_slice(items);
+            });
+            assert_eq!(out, vec![Item(1, 1)]);
+
+            // c2's gen-2 item is still intact for the next sweep.
+            let mut later = Vec::new();
+            r.sweep_active(16, true, &mut |items: &[Item], _: &[u8]| {
+                later.extend_from_slice(items);
+            });
+            assert_eq!(later, vec![Item(2, 99)]);
+        }
+    }
+
+    #[test]
+    fn finding2_paused_offer_cannot_ack_after_try_seal() {
+        // 1. Deterministic Finding #2 witness: pause an offer strictly after
+        //    entering the striped gate and before `claim_or_grow`.
+        {
+            let (p, mut r) = pool::<Item>(Config::fixed(1, 4, 0));
+            let entered = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+
+            let p2 = p.clone();
+            let e2 = entered.clone();
+            let r2 = release.clone();
+            let emitter = thread::spawn(move || {
+                let mut c = Cursor::default();
+                let first = p2.offer_inner(&mut c, Item(0, 99), &[], || {
+                    e2.wait();
+                    r2.wait();
+                });
+                let second = p2.offer(&mut c, Item(0, 100), &[]);
+                (first, second)
+            });
+
+            entered.wait();
+            assert!(
+                !r.try_seal(),
+                "try_seal must return false while an offer holds a gate stripe"
+            );
+            assert!(p.is_closed());
+
+            release.wait();
+            let (first, second) = emitter.join().unwrap();
+            assert_eq!(first, Ok(Admission::Granted(0)));
+            assert_eq!(second, Err((Refusal::Closed, Item(0, 100))));
+
+            assert!(r.try_seal());
+            let mut drained = Vec::new();
+            r.sweep_active(16, true, &mut |items: &[Item], _: &[u8]| {
+                drained.extend_from_slice(items);
+            });
+            assert_eq!(drained, vec![Item(0, 99)]);
+        }
+
+        // 2. Verify ShardedPool::close_all closes every shard.
+        {
+            let (sp, mut readers) = ShardedPool::<Item>::new(4, Config::fixed(2, 4, 0));
+            sp.close_all();
+            for (idx, reader) in readers.iter_mut().enumerate() {
+                assert!(sp.shard(idx).is_closed());
+                assert!(reader.try_seal());
+            }
+        }
+
+        // 3. 20,000-round multi-threaded stress test with 4 concurrent producer
+        //    threads racing offer() against Cut + close() / try_seal().
+        const ROUNDS: usize = 20_000;
+        const PRODUCERS: usize = 4;
+
+        struct RoundState {
+            pool: Arc<Pool<Item>>,
+            sealed: AtomicBool,
+            acked: AtomicUsize,
+            acked_after_seal: AtomicUsize,
+        }
+
+        let prep_barrier = Arc::new(Barrier::new(PRODUCERS + 1));
+        let go_barrier = Arc::new(Barrier::new(PRODUCERS + 1));
+        let end_barrier = Arc::new(Barrier::new(PRODUCERS + 1));
+        let stop_workers = Arc::new(AtomicBool::new(false));
+        let current_round: Arc<Mutex<Option<Arc<RoundState>>>> = Arc::new(Mutex::new(None));
+        let mut failure: Option<String> = None;
+
+        thread::scope(|s| {
+            for tid in 0..PRODUCERS {
+                let prep = prep_barrier.clone();
+                let go = go_barrier.clone();
+                let end = end_barrier.clone();
+                let stop = stop_workers.clone();
+                let slot = current_round.clone();
+                s.spawn(move || {
+                    loop {
+                        prep.wait();
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let state = slot.lock().unwrap().as_ref().unwrap().clone();
+                        let mut cursor = Cursor::default();
+                        let mut seq = 0usize;
+                        go.wait();
+                        loop {
+                            let already_sealed = state.sealed.load(Ordering::SeqCst);
+                            match state.pool.offer(&mut cursor, Item(tid, seq), &[]) {
+                                Ok(_) => {
+                                    if already_sealed {
+                                        state.acked_after_seal.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    state.acked.fetch_add(1, Ordering::Relaxed);
+                                    seq += 1;
+                                }
+                                Err((Refusal::Closed, _)) => break,
+                                Err((Refusal::NoGrant | Refusal::Busy, _)) => {
+                                    thread::yield_now();
+                                }
+                                Err((other, _)) => panic!("unexpected refusal: {other:?}"),
+                            }
+                        }
+                        end.wait();
+                    }
+                });
+            }
+
+            let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+            let mut next_rand = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+
+            for round in 0..ROUNDS {
+                let rseed = next_rand();
+                let init_blocks = ((rseed & 3) as usize) + 2;
+                let depth = (((rseed >> 2) & 3) as usize) + 1;
+                let (p, mut r) = pool::<Item>(Config::growable(
+                    init_blocks,
+                    init_blocks + 4,
+                    depth,
+                    0,
+                ));
+                let state = Arc::new(RoundState {
+                    pool: p.clone(),
+                    sealed: AtomicBool::new(false),
+                    acked: AtomicUsize::new(0),
+                    acked_after_seal: AtomicUsize::new(0),
+                });
+                *current_round.lock().unwrap() = Some(state.clone());
+                prep_barrier.wait();
+                go_barrier.wait();
+
+                let mut drained = 0usize;
+                if (rseed & 16) != 0 {
+                    let mut cut = r.cut();
+                    drained += cut.drain_all(depth, &mut |_: &[Item], _: &[u8]| {});
+                } else if (rseed & 32) != 0 {
+                    drained += r.sweep_active(depth.max(4), false, &mut |_: &[Item], _: &[u8]| {});
+                }
+
+                if round % 2 == 0 {
+                    p.close();
+                }
+                while !r.try_seal() {
+                    thread::yield_now();
+                }
+                state.sealed.store(true, Ordering::SeqCst);
+
+                loop {
+                    let got = r.sweep_active(16, true, &mut |_: &[Item], _: &[u8]| {});
+                    drained += got;
+                    if got == 0 && p.free_blocks() == p.allocated_blocks() {
+                        break;
+                    }
+                }
+
+                end_barrier.wait();
+
+                let acked = state.acked.load(Ordering::Acquire);
+                let after = state.acked_after_seal.load(Ordering::Acquire);
+                if after != 0 {
+                    failure = Some(format!(
+                        "round {round}: {after} offers acknowledged after try_seal() returned true"
+                    ));
+                    break;
+                }
+                if drained != acked {
+                    failure = Some(format!(
+                        "round {round}: drained ({drained}) != acknowledged ({acked})"
+                    ));
+                    break;
+                }
+                if r.has_pending_data() {
+                    failure = Some(format!("round {round}: pending data remained after final drain"));
+                    break;
+                }
+            }
+
+            stop_workers.store(true, Ordering::Release);
+            prep_barrier.wait();
+        });
+
+        if let Some(msg) = failure {
+            panic!("{msg}");
+        }
+    }
+
+    #[test]
+    fn capped_mode_enforces_limit_and_backpressure() {
+        let fixed = Config::fixed(2, 4, 0);
+        assert_eq!(fixed.capacity_limit(), CapacityLimit::Capped(2));
+
+        let cfg = Config::growable(2, 4, 4, 0);
+        assert_eq!(cfg.capacity_limit(), CapacityLimit::Capped(4));
+
+        let (p, mut r) = pool::<Item>(cfg);
+        let mut c = Cursor::default();
+
+        // Fill all 4 blocks * depth 4 = 16 slots.
+        for seq in 0..16 {
+            p.try_emit(&mut c, Item(0, seq), &[]).unwrap();
+        }
+        assert_eq!(p.allocated_blocks(), 4);
+        assert_eq!(p.free_blocks(), 0);
+
+        // 17th non-blocking emit must refuse with NoGrant without growing.
+        assert_eq!(p.try_emit(&mut c, Item(0, 16), &[]), Err(Refusal::NoGrant));
+        assert_eq!(p.allocated_blocks(), 4);
+
+        // Blocking emit must block on credit_cv until reader drains & frees a block.
+        let completed = Arc::new(AtomicBool::new(false));
+        let p2 = p.clone();
+        let done2 = completed.clone();
+        let waiter = thread::spawn(move || {
+            let res = p2.emit_blocking(&mut c, Item(0, 16), &[]);
+            done2.store(true, Ordering::Release);
+            (res, c)
+        });
+
+        thread::sleep(Duration::from_millis(15));
+        assert!(
+            !completed.load(Ordering::Acquire),
+            "emit_blocking should remain blocked while pool is at max_blocks"
+        );
+
+        let mut delivered = Vec::new();
+        r.sweep_active(16, true, &mut |items: &[Item], _: &[u8]| {
+            delivered.extend_from_slice(items);
+        });
+        assert_eq!(delivered.len(), 16);
+
+        let (res, mut c) = waiter.join().unwrap();
+        assert!(res.is_ok());
+
+        r.sweep_active(16, true, &mut |items: &[Item], _: &[u8]| {
+            delivered.extend_from_slice(items);
+        });
+        assert_eq!(
+            delivered,
+            (0..17).map(|seq| Item(0, seq)).collect::<Vec<_>>()
+        );
+
+        // Blocking emit also wakes immediately with Closed when pool.close() is called.
+        for seq in 0..16 {
+            p.try_emit(&mut c, Item(0, 100 + seq), &[]).unwrap();
+        }
+        assert_eq!(p.free_blocks(), 0);
+        let p3 = p.clone();
+        let close_waiter = thread::spawn(move || p3.emit_blocking(&mut c, Item(0, 999), &[]));
+        thread::sleep(Duration::from_millis(10));
+        p.close();
+        assert_eq!(close_waiter.join().unwrap(), Err(Refusal::Closed));
+    }
+
+    #[test]
+    fn uncapped_mode_grows_past_1024_blocks_with_spill_and_reuses() {
+        const TOTAL: usize = 20_000;
+        const DEPTH: usize = 16;
+        const SPILL_PER_BLOCK: usize = 1024;
+        const EXPECTED_BLOCKS: usize = TOTAL / DEPTH; // 1,250 > 1,024
+
+        let cfg = Config::growable(4, 4, DEPTH, SPILL_PER_BLOCK).with_uncapped_blocks();
+        assert_eq!(cfg.max_blocks, UNBOUNDED_BLOCKS);
+        assert_eq!(cfg.capacity_limit(), CapacityLimit::Uncapped);
+
+        let (p, mut r) = pool::<SpilledItem>(cfg);
+        assert_eq!(p.allocated_blocks(), 4);
+        assert_eq!(p.directory_segments(), 1);
+
+        let mut cursor = Cursor::default();
+
+        // Wave 1: reader completely stopped; emit 20,000 rows + unique spill strings.
+        for seq in 0..TOTAL {
+            let payload = format!("wave1-row-{seq:06}");
+            let item = SpilledItem {
+                seq,
+                spill_len: payload.len(),
+            };
+            p.try_emit(&mut cursor, item, payload.as_bytes())
+                .expect("uncapped pool must absorb all 20,000 rows with zero drops");
+        }
+
+        assert_eq!(p.allocated_blocks(), EXPECTED_BLOCKS);
+        assert!(p.allocated_blocks() > 1_024);
+        assert_eq!(p.directory_segments(), 2);
+        assert_eq!(p.free_blocks(), 0);
+
+        // Resume reader and drain all 20,000 rows + verify exact FIFO and spill bytes.
+        let mut seen = 0usize;
+        loop {
+            let got = r.sweep_active(64, true, &mut |items: &[SpilledItem], spill: &[u8]| {
+                let mut off = 0;
+                for it in items {
+                    assert_eq!(it.seq, seen);
+                    let expected = format!("wave1-row-{seen:06}");
+                    assert_eq!(&spill[off..off + it.spill_len], expected.as_bytes());
+                    off += it.spill_len;
+                    seen += 1;
+                }
+                assert_eq!(off, spill.len());
+            });
+            if got == 0 && p.free_blocks() == p.allocated_blocks() {
+                break;
+            }
+        }
+        assert_eq!(seen, TOTAL);
+        assert_eq!(p.free_blocks(), EXPECTED_BLOCKS);
+
+        let peak_blocks = p.allocated_blocks();
+        let peak_segments = p.directory_segments();
+
+        // Wave 2: reader stopped again; emit another 20,000 rows + spill strings
+        // and verify freed blocks across both directory segments are reused with
+        // ZERO additional block or segment allocations!
+        for seq in 0..TOTAL {
+            let payload = format!("wave2-row-{seq:06}");
+            let item = SpilledItem {
+                seq,
+                spill_len: payload.len(),
+            };
+            p.try_emit(&mut cursor, item, payload.as_bytes())
+                .expect("second wave must reuse freed blocks with zero drops");
+        }
+
+        assert_eq!(
+            p.allocated_blocks(),
+            peak_blocks,
+            "second wave must reuse existing freed blocks instead of growing"
+        );
+        assert_eq!(
+            p.directory_segments(),
+            peak_segments,
+            "second wave must not allocate additional directory segments"
+        );
+
+        let mut seen2 = 0usize;
+        loop {
+            let got = r.sweep_active(64, true, &mut |items: &[SpilledItem], spill: &[u8]| {
+                let mut off = 0;
+                for it in items {
+                    assert_eq!(it.seq, seen2);
+                    let expected = format!("wave2-row-{seen2:06}");
+                    assert_eq!(&spill[off..off + it.spill_len], expected.as_bytes());
+                    off += it.spill_len;
+                    seen2 += 1;
+                }
+                assert_eq!(off, spill.len());
+            });
+            if got == 0 && p.free_blocks() == p.allocated_blocks() {
+                break;
+            }
+        }
+        assert_eq!(seen2, TOTAL);
+        assert_eq!(p.free_blocks(), peak_blocks);
     }
 }
