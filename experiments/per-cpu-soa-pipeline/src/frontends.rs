@@ -340,9 +340,9 @@ impl Visit for SoaFieldVisitor<'_, '_, '_> {
         match self.target_for(field) {
             FieldTarget::Status => self.writer.set_status(value),
             FieldTarget::LatencyUs => self.writer.set_latency_us(value),
-            FieldTarget::Ok => self.writer.set_ok(value != 0),
-            FieldTarget::Route => self.writer.set_route_fmt(format_args!("{value}")),
-            FieldTarget::User => self.writer.set_user_fmt(format_args!("{value}")),
+            FieldTarget::Ok | FieldTarget::Route | FieldTarget::User => {
+                self.writer.push_extra_u64(field.name(), value);
+            }
             FieldTarget::Extra(name) => self.writer.push_extra_u64(name, value),
         }
     }
@@ -350,11 +350,23 @@ impl Visit for SoaFieldVisitor<'_, '_, '_> {
     #[inline]
     fn record_i64(&mut self, field: &Field, value: i64) {
         match self.target_for(field) {
-            FieldTarget::Status => self.writer.set_status(value.max(0) as u64),
-            FieldTarget::LatencyUs => self.writer.set_latency_us(value.max(0) as u64),
-            FieldTarget::Ok => self.writer.set_ok(value != 0),
-            FieldTarget::Route => self.writer.set_route_fmt(format_args!("{value}")),
-            FieldTarget::User => self.writer.set_user_fmt(format_args!("{value}")),
+            FieldTarget::Status => {
+                if let Ok(u) = u64::try_from(value) {
+                    self.writer.set_status(u);
+                } else {
+                    self.writer.push_extra_i64(field.name(), value);
+                }
+            }
+            FieldTarget::LatencyUs => {
+                if let Ok(u) = u64::try_from(value) {
+                    self.writer.set_latency_us(u);
+                } else {
+                    self.writer.push_extra_i64(field.name(), value);
+                }
+            }
+            FieldTarget::Ok | FieldTarget::Route | FieldTarget::User => {
+                self.writer.push_extra_i64(field.name(), value);
+            }
             FieldTarget::Extra(name) => self.writer.push_extra_i64(name, value),
         }
     }
@@ -362,11 +374,23 @@ impl Visit for SoaFieldVisitor<'_, '_, '_> {
     #[inline]
     fn record_u128(&mut self, field: &Field, value: u128) {
         match self.target_for(field) {
-            FieldTarget::Status => self.writer.set_status(value as u64),
-            FieldTarget::LatencyUs => self.writer.set_latency_us(value as u64),
-            FieldTarget::Ok => self.writer.set_ok(value != 0),
-            FieldTarget::Route => self.writer.set_route_fmt(format_args!("{value}")),
-            FieldTarget::User => self.writer.set_user_fmt(format_args!("{value}")),
+            FieldTarget::Status => {
+                if let Ok(u) = u64::try_from(value) {
+                    self.writer.set_status(u);
+                } else {
+                    self.writer.push_extra_display(field.name(), &value);
+                }
+            }
+            FieldTarget::LatencyUs => {
+                if let Ok(u) = u64::try_from(value) {
+                    self.writer.set_latency_us(u);
+                } else {
+                    self.writer.push_extra_display(field.name(), &value);
+                }
+            }
+            FieldTarget::Ok | FieldTarget::Route | FieldTarget::User => {
+                self.writer.push_extra_display(field.name(), &value);
+            }
             FieldTarget::Extra(name) => self.writer.push_extra_display(name, &value),
         }
     }
@@ -374,11 +398,23 @@ impl Visit for SoaFieldVisitor<'_, '_, '_> {
     #[inline]
     fn record_i128(&mut self, field: &Field, value: i128) {
         match self.target_for(field) {
-            FieldTarget::Status => self.writer.set_status(value.max(0) as u64),
-            FieldTarget::LatencyUs => self.writer.set_latency_us(value.max(0) as u64),
-            FieldTarget::Ok => self.writer.set_ok(value != 0),
-            FieldTarget::Route => self.writer.set_route_fmt(format_args!("{value}")),
-            FieldTarget::User => self.writer.set_user_fmt(format_args!("{value}")),
+            FieldTarget::Status => {
+                if let Ok(u) = u64::try_from(value) {
+                    self.writer.set_status(u);
+                } else {
+                    self.writer.push_extra_display(field.name(), &value);
+                }
+            }
+            FieldTarget::LatencyUs => {
+                if let Ok(u) = u64::try_from(value) {
+                    self.writer.set_latency_us(u);
+                } else {
+                    self.writer.push_extra_display(field.name(), &value);
+                }
+            }
+            FieldTarget::Ok | FieldTarget::Route | FieldTarget::User => {
+                self.writer.push_extra_display(field.name(), &value);
+            }
             FieldTarget::Extra(name) => self.writer.push_extra_display(name, &value),
         }
     }
@@ -386,11 +422,11 @@ impl Visit for SoaFieldVisitor<'_, '_, '_> {
     #[inline]
     fn record_f64(&mut self, field: &Field, value: f64) {
         match self.target_for(field) {
-            FieldTarget::Status => self.writer.set_status(value.max(0.0) as u64),
-            FieldTarget::LatencyUs => self.writer.set_latency_us(value.max(0.0) as u64),
-            FieldTarget::Ok => self.writer.set_ok(value != 0.0),
-            FieldTarget::Route => self.writer.set_route_fmt(format_args!("{value}")),
-            FieldTarget::User => self.writer.set_user_fmt(format_args!("{value}")),
+            FieldTarget::Status
+            | FieldTarget::LatencyUs
+            | FieldTarget::Ok
+            | FieldTarget::Route
+            | FieldTarget::User => self.writer.push_extra_f64(field.name(), value),
             FieldTarget::Extra(name) => self.writer.push_extra_f64(name, value),
         }
     }
@@ -399,10 +435,10 @@ impl Visit for SoaFieldVisitor<'_, '_, '_> {
     fn record_bool(&mut self, field: &Field, value: bool) {
         match self.target_for(field) {
             FieldTarget::Ok => self.writer.set_ok(value),
-            FieldTarget::Status => self.writer.set_status(u64::from(value)),
-            FieldTarget::LatencyUs => self.writer.set_latency_us(u64::from(value)),
-            FieldTarget::Route => self.writer.set_route(if value { "true" } else { "false" }),
-            FieldTarget::User => self.writer.set_user(if value { "true" } else { "false" }),
+            FieldTarget::Status
+            | FieldTarget::LatencyUs
+            | FieldTarget::Route
+            | FieldTarget::User => self.writer.push_extra_bool(field.name(), value),
             FieldTarget::Extra(name) => self.writer.push_extra_bool(name, value),
         }
     }

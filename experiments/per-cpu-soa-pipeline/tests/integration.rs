@@ -854,3 +854,146 @@ fn uncapped_mode_grows_without_upfront_cap_and_reuses_tiles() {
     assert_eq!(pool.free_tiles(), peak_after_wave1);
     assert_eq!(pool.recycled_tiles(), recycled_after_wave1 * 2);
 }
+
+fn emit_typed_mismatch_and_valid_workload() {
+    // Row 0: Every known-key typed column receives an incompatible or out-of-range value.
+    tracing::info!(
+        status = -3_i64,
+        latency_us = -7.5_f64,
+        ok = 42_u64,
+        route = -99_i64,
+        custom_neg = -99_i64,
+    );
+
+    // Row 1: Valid typed values (including untyped integer literal `status = 200` -> `i64 >= 0`).
+    tracing::info!(
+        status = 200,
+        latency_us = 42_u64,
+        ok = true,
+        route = "/checkout",
+        custom_neg = -99_i64,
+    );
+
+    // Row 2: Additional incompatible types and non-finite / whole-number floats.
+    tracing::info!(
+        status = "timeout",
+        latency_us = f64::NAN,
+        ok = f64::INFINITY,
+        route = true,
+        user = -5_i64,
+        neg_inf = f64::NEG_INFINITY,
+        whole_f = 2.0_f64,
+    );
+
+    // Row 3: Out-of-range u128/i128 and zero i64 on boolean `ok`.
+    tracing::info!(
+        status = u128::MAX,
+        latency_us = -1_i128,
+        ok = 0_i64,
+    );
+}
+
+fn verify_typed_mismatch_and_valid_rows(rows: &[DecodedRow]) {
+    assert_eq!(rows.len(), 4, "expected 4 event rows, got {rows:#?}");
+
+    // Row 0: All mismatched typed columns must stay NULL; exact values preserved in `extra`.
+    let mismatch = &rows[0];
+    assert_eq!(mismatch.kind, Kind::Event as u8);
+    assert_eq!(mismatch.status, None, "negative i64 must not coerce to status=0");
+    assert_eq!(mismatch.latency_us, None, "f64 must not coerce to latency_us");
+    assert_eq!(mismatch.ok, None, "u64 must not coerce to ok bool");
+    assert_eq!(mismatch.route, None, "i64 must not coerce to route utf8");
+    assert_eq!(mismatch.user, None);
+    assert_eq!(
+        mismatch.extra.as_deref(),
+        Some(r#"{"status":-3,"latency_us":-7.5,"ok":42,"route":-99,"custom_neg":-99}"#)
+    );
+
+    // Row 1: Normal valid values populate typed columns cleanly while `custom_neg` goes to `extra`.
+    let valid = &rows[1];
+    assert_eq!(valid.kind, Kind::Event as u8);
+    assert_eq!(valid.status, Some(200));
+    assert_eq!(valid.latency_us, Some(42));
+    assert_eq!(valid.ok, Some(true));
+    assert_eq!(valid.route.as_deref(), Some("/checkout"));
+    assert_eq!(valid.user, None);
+    assert_eq!(valid.extra.as_deref(), Some(r#"{"custom_neg":-99}"#));
+
+    // Row 2: String/bool/non-finite f64 mismatches stay NULL in typed columns and valid JSON in `extra`.
+    let edge = &rows[2];
+    assert_eq!(edge.status, None);
+    assert_eq!(edge.latency_us, None);
+    assert_eq!(edge.ok, None);
+    assert_eq!(edge.route, None);
+    assert_eq!(edge.user, None);
+    assert_eq!(
+        edge.extra.as_deref(),
+        Some(
+            r#"{"status":"timeout","latency_us":"NaN","ok":"inf","route":true,"user":-5,"neg_inf":"-inf","whole_f":2.0}"#
+        )
+    );
+
+    // Row 3: u128 overflow and negative i128 stay NULL in typed columns and lossless in `extra`.
+    let wide = &rows[3];
+    assert_eq!(wide.status, None);
+    assert_eq!(wide.latency_us, None);
+    assert_eq!(wide.ok, None);
+    assert_eq!(
+        wide.extra.as_deref(),
+        Some(r#"{"status":"340282366920938463463374607431768211455","latency_us":"-1","ok":0}"#)
+    );
+}
+
+#[test]
+fn lossless_typed_field_mismatches_preserve_exact_values_in_extra() {
+    // 1. Front-End A: SoaTracingSubscriber (zero-Registry)
+    {
+        reset_thread_state();
+        let clock = RdtscClock::new();
+        let pool = SoaTilePool::new(1, 8, 16, DeliveryPolicy::Authoritative);
+        let collected = Arc::new(Mutex::new(Vec::<RecordBatch>::new()));
+        let collected_bg = Arc::clone(&collected);
+
+        let consumer = spawn_arrow_consumer(Arc::clone(&pool), clock.calibration(), move |batch| {
+            collected_bg.lock().unwrap().push(batch);
+        });
+
+        let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool), clock, true);
+        let dispatch = dispatcher::Dispatch::new(subscriber);
+        dispatcher::with_default(&dispatch, emit_typed_mismatch_and_valid_workload);
+
+        pool.flush_and_close();
+        let stats = consumer.join().unwrap();
+        assert_eq!(stats.total_rows, 4);
+
+        let batches = collected.lock().unwrap();
+        let rows = decode_batches(&batches);
+        verify_typed_mismatch_and_valid_rows(&rows);
+    }
+
+    // 2. Front-End B: SoaTracingLayer + tracing_subscriber::Registry
+    {
+        reset_thread_state();
+        let clock = RdtscClock::new();
+        let pool = SoaTilePool::new(1, 8, 16, DeliveryPolicy::Authoritative);
+        let collected = Arc::new(Mutex::new(Vec::<RecordBatch>::new()));
+        let collected_bg = Arc::clone(&collected);
+
+        let consumer = spawn_arrow_consumer(Arc::clone(&pool), clock.calibration(), move |batch| {
+            collected_bg.lock().unwrap().push(batch);
+        });
+
+        let subscriber = tracing_subscriber::registry()
+            .with(SoaTracingLayer::new(Arc::clone(&pool), clock, true));
+        let dispatch = dispatcher::Dispatch::new(subscriber);
+        dispatcher::with_default(&dispatch, emit_typed_mismatch_and_valid_workload);
+
+        pool.flush_and_close();
+        let stats = consumer.join().unwrap();
+        assert_eq!(stats.total_rows, 4);
+
+        let batches = collected.lock().unwrap();
+        let rows = decode_batches(&batches);
+        verify_typed_mismatch_and_valid_rows(&rows);
+    }
+}

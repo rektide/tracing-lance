@@ -725,9 +725,12 @@ impl<'a> RowWriter<'a> {
         self.begin_extra_kv(key);
         if value.is_finite() {
             let mut w = Utf8VecWriter(&mut self.tile.extra.bytes);
-            let _ = write!(w, "{value}");
+            let _ = write!(w, "{value:?}");
         } else {
-            self.tile.extra.bytes.extend_from_slice(b"null");
+            self.tile.extra.bytes.push(b'"');
+            let mut w = Utf8VecWriter(&mut self.tile.extra.bytes);
+            let _ = write!(w, "{value}");
+            self.tile.extra.bytes.push(b'"');
         }
     }
 
