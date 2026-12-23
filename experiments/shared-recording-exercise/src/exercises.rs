@@ -1,18 +1,26 @@
-//! The four shared adversarial recording exercises from
-//! `design/architecture/crossroads0.gpt63a.md#the-next-comparison-i-would-run`
-//! and `design/architecture/quiet-lane0.gpt63a.md`, executed identically against
-//! both the unmodified Row (`crates/*`) and Column (`experiments/per-cpu-soa-pipeline`)
+//! The five shared adversarial recording exercises from
+//! `design/architecture/crossroads0.gpt63a.md#the-next-comparison-i-would-run`,
+//! `design/architecture/quiet-lane0.gpt63a.md`, and
+//! `design/architecture/toolkit-review0.gpt63a.md`, executed identically against
+//! both the Row (`crates/*`) and Column (`experiments/per-cpu-soa-pipeline`)
 //! embedded assemblies.
 
 use crate::{
     AffinityGuard,
     model::{
-        CompletenessReport, ExpectedObservation, NormalizedKind, NormalizedObservation, TypedValue,
-        count_broken_parent_links, normalize_column_batches, normalize_row_batches,
-        verify_completeness,
+        CompletenessReport, DecodeError, ExpectedLink, ExpectedObservation, NormalizedKind,
+        NormalizedObservation, SymbolicExpected, TypedValue, count_broken_parent_links,
+        normalize_column_batches, normalize_row_batches, try_normalize_row_batches,
+        verify_completeness, verify_symbolic_completeness,
     },
 };
-use arrow_array::{Array, ArrayRef, RecordBatch};
+use arrow_array::{
+    Array, ArrayRef, DictionaryArray, RecordBatch, StringArray, UInt8Array, UInt16Array,
+    UInt64Array,
+    builder::{ListBuilder, StringBuilder, StructBuilder, UInt8Builder, UInt16Builder},
+    types::UInt16Type,
+};
+use arrow_schema::{DataType, Field, Fields, Schema};
 use per_cpu_soa_pipeline::{
     CapacityMode, DeliveryPolicy as ColPolicy, LEVEL_ERROR, SoaFlightRecorder,
     SoaFlightRecorderConfig, SoaTileArrowConverter, SoaTileData, SoaTilePool,
@@ -21,7 +29,7 @@ use per_cpu_soa_pipeline::{
     spawn_arrow_consumer,
 };
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     sync::{
         Arc, Barrier, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -63,10 +71,10 @@ fn row_known_keys_standard() -> Vec<KnownKey> {
 fn make_seq_expected(count: usize, extra_fields: &[(&str, TypedValue)]) -> Vec<ExpectedObservation> {
     (0..count)
         .map(|i| {
-            let mut fields = BTreeMap::new();
-            fields.insert("seq".to_owned(), TypedValue::U64(i as u64));
+            let mut fields = Vec::with_capacity(1 + extra_fields.len());
+            fields.push(("seq".to_owned(), TypedValue::U64(i as u64)));
             for (k, v) in extra_fields {
-                fields.insert((*k).to_owned(), v.clone());
+                fields.push(((*k).to_owned(), v.clone()));
             }
             ExpectedObservation {
                 match_key: Some(("seq".to_owned(), TypedValue::U64(i as u64))),
@@ -211,7 +219,8 @@ fn run_row_burst(spread_cpus: &[usize], concentrated: bool) -> BurstSubcaseResul
         b_out.lock().unwrap().push(b);
     });
     drain_row_reader_to_end(&mut r_stop, &mut arrow_stop, 64);
-    let obs_stop = normalize_row_batches(&batches_stop.lock().unwrap(), arrow_stop.extra_keys());
+    drop(arrow_stop);
+    let obs_stop = normalize_row_batches(&batches_stop.lock().unwrap());
     let stopped_report = verify_completeness(&expected, &obs_stop, stopped_drops);
     let first_attempt_admitted = obs_stop.len();
 
@@ -262,8 +271,9 @@ fn run_row_burst(spread_cpus: &[usize], concentrated: bool) -> BurstSubcaseResul
     }
 
     let arrow_done = drv.shutdown();
+    drop(arrow_done);
     let ev_drops = drops_ev.total_dropped();
-    let obs_ev = normalize_row_batches(&batches_ev.lock().unwrap(), arrow_done.extra_keys());
+    let obs_ev = normalize_row_batches(&batches_ev.lock().unwrap());
     let eventual_report = verify_completeness(&expected, &obs_ev, ev_drops);
 
     BurstSubcaseResult {
@@ -450,7 +460,10 @@ pub struct RowSlowOptionalResult {
     pub total_emitted: usize,
     pub required_rows_during_stall: usize,
     pub worst_emitter_delay_ms: f64,
+    /// Design inference corroborated by `free_blocks_while_array_held == total_blocks`
+    /// while the barrier-gated optional thread actively holds cloned `ArrayRef`s.
     pub pinned_pool_bytes_by_array_ref: usize,
+    pub optional_lease_held_at_sample: bool,
     pub free_blocks_while_array_held: usize,
     pub total_blocks: usize,
     pub completeness: CompletenessReport,
@@ -481,7 +494,10 @@ pub struct RowNonBlockingTapResult {
     pub total_emitted: usize,
     pub required_rows_during_stall: usize,
     pub worst_emitter_delay_ms: f64,
+    /// Design inference corroborated by `free_blocks_while_stalled == total_blocks`
+    /// while the barrier-gated optional tap worker actively holds its batch slice.
     pub pinned_pool_bytes: usize,
+    pub optional_lease_held_at_sample: bool,
     pub free_blocks_while_stalled: usize,
     pub total_blocks: usize,
     pub required_drops: u64,
@@ -499,7 +515,10 @@ pub struct RowBatchTapResult {
     pub required_batches_during_stall: usize,
     pub required_rows_during_stall: usize,
     pub worst_emitter_delay_ms: f64,
+    /// Design inference corroborated by `free_blocks_while_stalled == total_blocks`
+    /// while the barrier-gated optional worker actively holds `BatchTapLease`.
     pub pinned_pool_bytes: usize,
+    pub optional_lease_held_at_sample: bool,
     pub free_blocks_while_stalled: usize,
     pub total_blocks: usize,
     pub required_drops: u64,
@@ -513,6 +532,8 @@ pub struct RowBatchTapResult {
 pub struct ColHeadroomBatchTapResult {
     pub label: &'static str,
     pub policy: &'static str,
+    /// Whether the producer performed a cooperative 20 ms yield at tile boundaries.
+    pub paced_yield: bool,
     pub pool_tiles: usize,
     pub tap_capacity: usize,
     pub min_write_headroom: usize,
@@ -522,6 +543,11 @@ pub struct ColHeadroomBatchTapResult {
     pub required_rows_during_stall: usize,
     pub worst_emitter_delay_ms: f64,
     pub dropped_events: u64,
+    /// Barrier-verified proof that the optional worker actively held `BatchTapLease`
+    /// at the exact instant pool availability was sampled.
+    pub optional_lease_held_at_sample: bool,
+    pub available_write_tiles_while_held: usize,
+    pub in_flight_tiles_while_held: usize,
     pub free_tiles_after_join: usize,
     pub allocated_tiles_after_join: usize,
     pub recycled_all_after_join: bool,
@@ -541,7 +567,8 @@ pub struct Exercise2Report {
     pub row_tap1: RowNonBlockingTapResult,
     pub row_tap2: RowBatchTapResult,
     pub col_tap2_auth: ColHeadroomBatchTapResult,
-    pub col_tap2_obs: ColHeadroomBatchTapResult,
+    pub col_tap2_obs_paced: ColHeadroomBatchTapResult,
+    pub col_tap2_obs_unpaced: ColHeadroomBatchTapResult,
 }
 
 struct CountingArrowProcessor<F> {
@@ -592,17 +619,40 @@ fn run_row_slow_optional() -> RowSlowOptionalResult {
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
 
     let batches: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
-    let held_optional_refs: Arc<Mutex<Vec<ArrayRef>>> = Arc::new(Mutex::new(Vec::new()));
     let b_out = batches.clone();
-    let refs_out = held_optional_refs.clone();
     let known = row_known_keys_standard();
 
     let required_ack = Arc::new(AtomicUsize::new(0));
     let progress_during_stall = Arc::new(AtomicUsize::new(0));
 
+    // Dedicated optional ArrayRef holder thread synchronized via explicit Barriers so
+    // `p.free_blocks()` is sampled while the optional thread is provably holding live `ArrayRef`s.
+    let (ref_tx, ref_rx) = std::sync::mpsc::channel::<ArrayRef>();
+    let sample_barrier = Arc::new(Barrier::new(2));
+    let release_barrier = Arc::new(Barrier::new(2));
+    let opt_holding = Arc::new(AtomicBool::new(false));
+    let sb_opt = sample_barrier.clone();
+    let rb_opt = release_barrier.clone();
+    let hold_opt = opt_holding.clone();
+    let ref_holder = thread::spawn(move || {
+        let mut held = Vec::new();
+        if let Ok(first) = ref_rx.recv() {
+            held.push(first);
+            while let Ok(more) = ref_rx.try_recv() {
+                held.push(more);
+            }
+        }
+        if !held.is_empty() {
+            hold_opt.store(true, Ordering::Release);
+        }
+        sb_opt.wait();
+        rb_opt.wait();
+        hold_opt.store(false, Ordering::Release);
+        drop(held);
+    });
+
     let arrow = ArrowProcessor::new(&known, 64, move |b| {
-        // Optional Arrow consumer clones an ArrayRef and holds it past shutdown.
-        refs_out.lock().unwrap().push(b.column(0).clone());
+        let _ = ref_tx.send(b.column(0).clone());
         b_out.lock().unwrap().push(b);
     });
 
@@ -641,19 +691,23 @@ fn run_row_slow_optional() -> RowSlowOptionalResult {
     reset_thread_cursor();
 
     let fanout_done = drv.shutdown();
-    // Held optional ArrayRefs are STILL alive right here: check pool block reclamation!
+    drop(fanout_done);
+
+    // Synchronize at barrier: optional thread is provably holding cloned ArrayRefs right now.
+    sample_barrier.wait();
+    let optional_lease_held_at_sample = opt_holding.load(Ordering::Acquire);
     let free_while_held = p.free_blocks();
     let total_blocks = p.allocated_blocks();
-    assert!(!held_optional_refs.lock().unwrap().is_empty());
+    release_barrier.wait();
+    ref_holder.join().unwrap();
 
     let extra_fields = [
         ("latency_us", TypedValue::U64(10)),
         ("route", TypedValue::Str("/checkout".to_owned())),
     ];
     let expected = make_seq_expected(TOTAL, &extra_fields);
-    let obs = normalize_row_batches(&batches.lock().unwrap(), fanout_done.first.inner.extra_keys());
+    let obs = normalize_row_batches(&batches.lock().unwrap());
     let completeness = verify_completeness(&expected, &obs, drops.total_dropped());
-    drop(held_optional_refs);
 
     RowSlowOptionalResult {
         stall_ms: STALL_MS,
@@ -661,6 +715,7 @@ fn run_row_slow_optional() -> RowSlowOptionalResult {
         required_rows_during_stall: progress_during_stall.load(Ordering::Acquire),
         worst_emitter_delay_ms: worst_delay.as_secs_f64() * 1000.0,
         pinned_pool_bytes_by_array_ref: 0,
+        optional_lease_held_at_sample,
         free_blocks_while_array_held: free_while_held,
         total_blocks,
         completeness,
@@ -945,6 +1000,9 @@ struct SlowOptionalTapProcessor {
     stall: Duration,
     stalled_once: bool,
     stalled_tx: Option<std::sync::mpsc::Sender<()>>,
+    sample_barrier: Arc<Barrier>,
+    release_barrier: Arc<Barrier>,
+    opt_holding: Arc<AtomicBool>,
     required_ack: Arc<AtomicUsize>,
     required_progress_during_stall: Arc<AtomicUsize>,
     received_rows: u64,
@@ -962,6 +1020,13 @@ impl Processor<EventSlot<TracingSite>> for SlowOptionalTapProcessor {
             let after = self.required_ack.load(Ordering::Acquire);
             self.required_progress_during_stall
                 .store(after.saturating_sub(before), Ordering::Release);
+
+            // Hold this borrowed tap slice across the barrier so the caller can
+            // deterministically sample `pool.free_blocks()` while our lease is active.
+            self.opt_holding.store(true, Ordering::Release);
+            self.sample_barrier.wait();
+            self.release_barrier.wait();
+            self.opt_holding.store(false, Ordering::Release);
         }
         self.received_rows += items.len() as u64;
     }
@@ -987,6 +1052,9 @@ fn run_row_non_blocking_tap() -> RowNonBlockingTapResult {
     let required_ack = Arc::new(AtomicUsize::new(0));
     let progress_during_stall = Arc::new(AtomicUsize::new(0));
     let (stalled_tx, stalled_rx) = std::sync::mpsc::channel::<()>();
+    let sample_barrier = Arc::new(Barrier::new(2));
+    let release_barrier = Arc::new(Barrier::new(2));
+    let opt_holding = Arc::new(AtomicBool::new(false));
 
     let arrow = ArrowProcessor::new(&known, 64, move |b| {
         b_out.lock().unwrap().push(b);
@@ -1002,6 +1070,9 @@ fn run_row_non_blocking_tap() -> RowNonBlockingTapResult {
         stall: Duration::from_millis(STALL_MS),
         stalled_once: false,
         stalled_tx: Some(stalled_tx),
+        sample_barrier: sample_barrier.clone(),
+        release_barrier: release_barrier.clone(),
+        opt_holding: opt_holding.clone(),
         required_ack: required_ack.clone(),
         required_progress_during_stall: progress_during_stall.clone(),
         received_rows: 0,
@@ -1041,10 +1112,15 @@ fn run_row_non_blocking_tap() -> RowNonBlockingTapResult {
     reset_thread_cursor();
 
     let tap_done = drv.shutdown();
-    // Optional worker is still stalled holding its TapLease: verify 0 pool blocks pinned.
+    // Barrier-synchronized sample: optional worker is provably still inside `on_batch` holding its lease!
+    sample_barrier.wait();
+    let optional_lease_held_at_sample = opt_holding.load(Ordering::Acquire);
     let free_while_stalled = p.free_blocks();
     let total_blocks = p.allocated_blocks();
+    release_barrier.wait();
+
     let req_done = tap_done.into_inner();
+    drop(req_done);
     let opt_done = opt_handle.join();
     let stats_snap = tap_stats.snapshot();
 
@@ -1053,7 +1129,7 @@ fn run_row_non_blocking_tap() -> RowNonBlockingTapResult {
         ("route", TypedValue::Str("/checkout".to_owned())),
     ];
     let expected = make_seq_expected(TOTAL, &extra_fields);
-    let obs = normalize_row_batches(&batches.lock().unwrap(), req_done.inner.extra_keys());
+    let obs = normalize_row_batches(&batches.lock().unwrap());
     let req_drops = drops.total_dropped();
     let completeness = verify_completeness(&expected, &obs, req_drops);
 
@@ -1064,6 +1140,7 @@ fn run_row_non_blocking_tap() -> RowNonBlockingTapResult {
         required_rows_during_stall: progress_during_stall.load(Ordering::Acquire),
         worst_emitter_delay_ms: worst_delay.as_secs_f64() * 1000.0,
         pinned_pool_bytes: 0,
+        optional_lease_held_at_sample,
         free_blocks_while_stalled: free_while_stalled,
         total_blocks,
         required_drops: req_drops,
@@ -1098,6 +1175,9 @@ fn run_row_batch_tap() -> RowBatchTapResult {
     let opt_batches = Arc::new(AtomicU64::new(0));
     let opt_rows = Arc::new(AtomicU64::new(0));
     let (stalled_tx, stalled_rx) = std::sync::mpsc::channel::<()>();
+    let sample_barrier = Arc::new(Barrier::new(2));
+    let release_barrier = Arc::new(Barrier::new(2));
+    let opt_holding = Arc::new(AtomicBool::new(false));
 
     let (tap_tx, tap_rx) = batch_tap(TAP_CAP);
     let tap_stats = tap_tx.stats();
@@ -1108,6 +1188,9 @@ fn run_row_batch_tap() -> RowBatchTapResult {
     let prog_r_opt = progress_rows.clone();
     let opt_b_bg = opt_batches.clone();
     let opt_r_bg = opt_rows.clone();
+    let sb_opt = sample_barrier.clone();
+    let rb_opt = release_barrier.clone();
+    let hold_opt = opt_holding.clone();
     let mut stalled_tx = Some(stalled_tx);
     let mut stalled_once = false;
     let opt_handle = tap_rx.spawn(move |lease: BatchTapLease| {
@@ -1123,6 +1206,12 @@ fn run_row_batch_tap() -> RowBatchTapResult {
             let after_r = req_r_opt.load(Ordering::Acquire);
             prog_b_opt.store(after_b.saturating_sub(before_b), Ordering::Release);
             prog_r_opt.store(after_r.saturating_sub(before_r), Ordering::Release);
+
+            // Keep `lease: BatchTapLease` actively alive across the sampling barrier.
+            hold_opt.store(true, Ordering::Release);
+            sb_opt.wait();
+            rb_opt.wait();
+            hold_opt.store(false, Ordering::Release);
         }
         opt_b_bg.fetch_add(1, Ordering::Relaxed);
         opt_r_bg.fetch_add(lease.num_rows() as u64, Ordering::Relaxed);
@@ -1173,14 +1262,16 @@ fn run_row_batch_tap() -> RowBatchTapResult {
     reset_thread_cursor();
 
     let arrow_done = drv.shutdown();
-    // Optional worker is still stalled holding BatchTapLease: verify 0 pool blocks pinned.
+    let total_batches = arrow_done.total_batches();
+    // Barrier-synchronized sample: optional worker is provably holding `BatchTapLease` right now!
+    sample_barrier.wait();
+    let optional_lease_held_at_sample = opt_holding.load(Ordering::Acquire);
     let free_while_stalled = p.free_blocks();
     let total_blocks = p.allocated_blocks();
-    let total_batches = arrow_done.total_batches();
-    let obs = normalize_row_batches(&batches.lock().unwrap(), arrow_done.extra_keys());
+    release_barrier.wait();
+
     // Drop ArrowProcessor to close tap_tx before joining the optional worker thread.
     drop(arrow_done);
-
     let _ = opt_handle.join();
     let stats_snap = tap_stats.snapshot();
 
@@ -1189,6 +1280,7 @@ fn run_row_batch_tap() -> RowBatchTapResult {
         ("route", TypedValue::Str("/checkout".to_owned())),
     ];
     let expected = make_seq_expected(TOTAL, &extra_fields);
+    let obs = normalize_row_batches(&batches.lock().unwrap());
     let req_drops = drops.total_dropped();
     let completeness = verify_completeness(&expected, &obs, req_drops);
 
@@ -1201,6 +1293,7 @@ fn run_row_batch_tap() -> RowBatchTapResult {
         required_rows_during_stall: progress_rows.load(Ordering::Acquire),
         worst_emitter_delay_ms: worst_delay.as_secs_f64() * 1000.0,
         pinned_pool_bytes: 0,
+        optional_lease_held_at_sample,
         free_blocks_while_stalled: free_while_stalled,
         total_blocks,
         required_drops: req_drops,
@@ -1214,6 +1307,7 @@ fn run_row_batch_tap() -> RowBatchTapResult {
 fn run_col_headroom_batch_tap(
     label: &'static str,
     policy: ColPolicy,
+    paced_yield: bool,
 ) -> ColHeadroomBatchTapResult {
     const TOTAL_BATCHES: usize = 6;
     const TOTAL: usize = TOTAL_BATCHES * TILE_ROWS; // 6,144 rows (matches capped Ex2 cases)
@@ -1235,6 +1329,9 @@ fn run_col_headroom_batch_tap(
     let opt_batches = Arc::new(AtomicU64::new(0));
     let opt_rows = Arc::new(AtomicU64::new(0));
     let (stalled_tx, stalled_rx) = std::sync::mpsc::channel::<()>();
+    let sample_barrier = Arc::new(Barrier::new(2));
+    let release_barrier = Arc::new(Barrier::new(2));
+    let opt_holding = Arc::new(AtomicBool::new(false));
 
     // Deliberately set tap capacity == full pool size (4) so ONLY `min_write_headroom = 2`
     // prevents the stalled optional consumer from pinning all 4 tiles.
@@ -1245,6 +1342,9 @@ fn run_col_headroom_batch_tap(
     let prog_for_opt = progress_during_stall.clone();
     let opt_b_bg = opt_batches.clone();
     let opt_r_bg = opt_rows.clone();
+    let sb_opt = sample_barrier.clone();
+    let rb_opt = release_barrier.clone();
+    let hold_opt = opt_holding.clone();
     let mut stalled_tx = Some(stalled_tx);
     let mut stalled_once = false;
     let opt_handle = tap_rx.spawn(move |lease: BatchTapLease| {
@@ -1257,6 +1357,13 @@ fn run_col_headroom_batch_tap(
             thread::sleep(Duration::from_millis(STALL_MS));
             let after = req_for_opt.load(Ordering::Acquire);
             prog_for_opt.store(after.saturating_sub(before), Ordering::Release);
+
+            // Keep `lease: BatchTapLease` actively alive across the sampling barrier
+            // so `soa_pool.available_write_tiles()` & `in_flight_batches()` are sampled live.
+            hold_opt.store(true, Ordering::Release);
+            sb_opt.wait();
+            rb_opt.wait();
+            hold_opt.store(false, Ordering::Release);
         }
         opt_b_bg.fetch_add(1, Ordering::Relaxed);
         opt_r_bg.fetch_add(lease.num_rows() as u64, Ordering::Relaxed);
@@ -1303,9 +1410,9 @@ fn run_col_headroom_batch_tap(
             for r in 0..TILE_ROWS {
                 let i = batch_idx * TILE_ROWS + r;
                 let t0 = Instant::now();
-                if r == 0 && policy == ColPolicy::Observability {
-                    // Brief bounded yield (< stall duration) if the required consumer is still
-                    // decoding the previous tile; cannot hide a 50 ms pool exhaustion stall.
+                if paced_yield && r == 0 && policy == ColPolicy::Observability {
+                    // Explicit cooperative pacing control (< stall duration): yields briefly at
+                    // tile boundaries when the required consumer is still decoding the prior tile.
                     let deadline = Instant::now() + Duration::from_millis(20);
                     while soa_pool.free_tiles() == 0 && Instant::now() < deadline {
                         thread::yield_now();
@@ -1328,6 +1435,14 @@ fn run_col_headroom_batch_tap(
 
     soa_pool.flush_and_close();
     let consumer_stats = consumer.join().unwrap();
+
+    // Barrier-synchronized sample: optional worker is provably STILL holding its `BatchTapLease`!
+    sample_barrier.wait();
+    let optional_lease_held_at_sample = opt_holding.load(Ordering::Acquire);
+    let available_write_tiles_while_held = soa_pool.available_write_tiles();
+    let in_flight_tiles_while_held = soa_pool.in_flight_batches();
+    release_barrier.wait();
+
     let _ = opt_handle.join();
     drop(guard);
 
@@ -1351,6 +1466,7 @@ fn run_col_headroom_batch_tap(
             ColPolicy::Authoritative => "Authoritative",
             ColPolicy::Observability => "Observability",
         },
+        paced_yield,
         pool_tiles: POOL_TILES,
         tap_capacity: TAP_CAP,
         min_write_headroom: MIN_WRITE_HEADROOM,
@@ -1360,6 +1476,9 @@ fn run_col_headroom_batch_tap(
         required_rows_during_stall: progress_during_stall.load(Ordering::Acquire),
         worst_emitter_delay_ms: worst_delay.as_secs_f64() * 1000.0,
         dropped_events: drops,
+        optional_lease_held_at_sample,
+        available_write_tiles_while_held,
+        in_flight_tiles_while_held,
         free_tiles_after_join: free_after,
         allocated_tiles_after_join: alloc_after,
         recycled_all_after_join: recycled_all,
@@ -1394,12 +1513,19 @@ pub fn run_exercise_2() -> Exercise2Report {
     let row_tap1 = run_row_non_blocking_tap();
     let row_tap2 = run_row_batch_tap();
     let col_tap2_auth = run_col_headroom_batch_tap(
-        "Column Capped(4) + headroom_batch_tap(2)",
+        "Column Capped(4) + headroom_batch_tap(2) [Authoritative]",
         ColPolicy::Authoritative,
+        false,
     );
-    let col_tap2_obs = run_col_headroom_batch_tap(
-        "Column Capped(4) + headroom_batch_tap(2)",
+    let col_tap2_obs_paced = run_col_headroom_batch_tap(
+        "Column Capped(4) + headroom_batch_tap(2) [Observability, paced 20ms yield]",
         ColPolicy::Observability,
+        true,
+    );
+    let col_tap2_obs_unpaced = run_col_headroom_batch_tap(
+        "Column Capped(4) + headroom_batch_tap(2) [Observability, unpaced tight loop]",
+        ColPolicy::Observability,
+        false,
     );
 
     Exercise2Report {
@@ -1411,7 +1537,8 @@ pub fn run_exercise_2() -> Exercise2Report {
         row_tap1,
         row_tap2,
         col_tap2_auth,
-        col_tap2_obs,
+        col_tap2_obs_paced,
+        col_tap2_obs_unpaced,
     }
 }
 
@@ -1450,11 +1577,20 @@ pub struct UncappedGrowthResult {
 #[derive(Clone, Debug)]
 pub struct ValueFidelityResult {
     pub assembly: &'static str,
-    pub observed_fields: BTreeMap<String, TypedValue>,
-    /// For Column assembly: confirms the typed `UInt64` `status` column stayed NULL
-    /// when a negative `i64` was preserved losslessly in `extra` JSON.
+    pub observed_fields: Vec<(String, TypedValue)>,
+    /// Confirms the typed `UInt64` `status` column stayed NULL when a negative
+    /// `i64` was preserved losslessly in `extra`.
     pub typed_status_col_null: Option<bool>,
     pub completeness: CompletenessReport,
+}
+
+impl ValueFidelityResult {
+    pub fn field(&self, name: &str) -> Option<&TypedValue> {
+        self.observed_fields
+            .iter()
+            .rev()
+            .find_map(|(k, v)| (k == name).then_some(v))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1513,9 +1649,10 @@ fn run_exercise_3a_row() -> CappedBackpressureResult {
     done_producing.store(true, Ordering::Release);
 
     let arrow = consumer.join().unwrap();
+    drop(arrow);
     let drop_count = drops.total_dropped();
     let expected = make_seq_expected(TOTAL, &[("route", TypedValue::Str("/orders".to_owned()))]);
-    let obs = normalize_row_batches(&batches.lock().unwrap(), arrow.extra_keys());
+    let obs = normalize_row_batches(&batches.lock().unwrap());
     let completeness = verify_completeness(&expected, &obs, drop_count);
 
     CappedBackpressureResult {
@@ -1630,8 +1767,9 @@ fn run_exercise_3b_row_capped() -> UncappedGrowthResult {
     drain_row_reader_to_end(&mut r, &mut arrow, 64);
 
     let recycled_all = p.free_blocks() == p.allocated_blocks();
+    drop(arrow);
     let expected = make_seq_expected(TOTAL, &[("route", TypedValue::Str(route_val.to_owned()))]);
-    let obs = normalize_row_batches(&batches.lock().unwrap(), arrow.extra_keys());
+    let obs = normalize_row_batches(&batches.lock().unwrap());
     let completeness = verify_completeness(&expected, &obs, drop_count);
 
     UncappedGrowthResult {
@@ -1696,8 +1834,9 @@ fn run_exercise_3b_row_uncapped() -> UncappedGrowthResult {
     arrow_w1.flush();
 
     let w1_recycled = p.free_blocks() == p.allocated_blocks();
+    drop(arrow_w1);
     let expected = make_seq_expected(TOTAL, &[("route", TypedValue::Str(route_val.to_owned()))]);
-    let obs_w1 = normalize_row_batches(&batches_w1.lock().unwrap(), arrow_w1.extra_keys());
+    let obs_w1 = normalize_row_batches(&batches_w1.lock().unwrap());
     let completeness_w1 = verify_completeness(&expected, &obs_w1, drop_count);
 
     // Wave 2: reader stopped again on the same pool; emit another 20,000 rows + spill strings
@@ -1722,7 +1861,8 @@ fn run_exercise_3b_row_uncapped() -> UncappedGrowthResult {
     drain_row_reader_to_end(&mut r, &mut arrow_w2, 64);
 
     let recycled_all = w1_recycled && p.free_blocks() == p.allocated_blocks();
-    let obs_w2 = normalize_row_batches(&batches_w2.lock().unwrap(), arrow_w2.extra_keys());
+    drop(arrow_w2);
+    let obs_w2 = normalize_row_batches(&batches_w2.lock().unwrap());
     let completeness_w2 = verify_completeness(&expected, &obs_w2, wave2_drops);
     let second_wave_reused_cleanly = wave2_blocks == peak_blocks
         && wave2_segments == peak_segments
@@ -1890,17 +2030,17 @@ fn run_exercise_3b_col_uncapped() -> UncappedGrowthResult {
 }
 
 fn fidelity_expected() -> Vec<ExpectedObservation> {
-    let mut fields = BTreeMap::new();
-    fields.insert("status".to_owned(), TypedValue::I64(-3));
-    fields.insert("latency_us".to_owned(), TypedValue::U64(42));
-    fields.insert("ok".to_owned(), TypedValue::Bool(true));
-    fields.insert("custom_neg".to_owned(), TypedValue::I64(-99));
-    fields.insert("route".to_owned(), TypedValue::Str("/checkout".to_owned()));
     vec![ExpectedObservation {
         match_key: None,
         kind: NormalizedKind::Event,
         level: LEVEL_INFO_U8,
-        fields,
+        fields: vec![
+            ("status".to_owned(), TypedValue::I64(-3)),
+            ("latency_us".to_owned(), TypedValue::U64(42)),
+            ("ok".to_owned(), TypedValue::Bool(true)),
+            ("custom_neg".to_owned(), TypedValue::I64(-99)),
+            ("route".to_owned(), TypedValue::Str("/checkout".to_owned())),
+        ],
     }]
 }
 
@@ -1962,15 +2102,22 @@ fn run_exercise_3c_row(label: &'static str, known: &[KnownKey]) -> ValueFidelity
         b_out.lock().unwrap().push(b);
     });
     drain_row_reader_to_end(&mut r, &mut arrow, 16);
+    drop(arrow);
+    drop(dispatch);
 
-    let obs = normalize_row_batches(&batches.lock().unwrap(), arrow.extra_keys());
+    let locked_batches = batches.lock().unwrap();
+    let typed_status_col_null = locked_batches
+        .first()
+        .and_then(|b| b.column_by_name("status"))
+        .map(|col| col.is_null(0));
+    let obs = normalize_row_batches(&locked_batches);
     let observed_fields = obs.first().map(|o| o.fields.clone()).unwrap_or_default();
     let completeness = verify_completeness(&fidelity_expected(), &obs, drops.total_dropped());
 
     ValueFidelityResult {
         assembly: label,
         observed_fields,
-        typed_status_col_null: None,
+        typed_status_col_null,
         completeness,
     }
 }
@@ -2029,6 +2176,8 @@ pub struct QuietLaneMigrationResult {
     pub total_ingested: usize,
     pub exported_rows: usize,
     pub drops: u64,
+    pub quiet_sweep_tiles: u64,
+    pub resolved_late_parent_tiles: u64,
     pub has_open: bool,
     pub has_error: bool,
     pub has_close: bool,
@@ -2072,6 +2221,21 @@ pub struct WriteHeadroomResult {
     pub recycled_all: bool,
 }
 
+/// Result for Astra's combined 3-tile headroom control (`toolkit-review0` §2):
+/// `Capped(3)`, `pre_window = 8`, `post = 0`, `headroom = 1` on BOTH recorder and tap.
+#[derive(Clone, Debug)]
+pub struct CombinedHeadroomCaseResult {
+    pub mode: &'static str,
+    pub tap_leases_held_before_second_error: usize,
+    pub in_flight_tiles_before_second_error: usize,
+    pub available_write_tiles_before_second_error: usize,
+    pub triggers_fired: u64,
+    pub dropped_events: u64,
+    pub headroom_evictions: u64,
+    pub required_errors_received: usize,
+    pub recycled_all: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Exercise4Report {
     pub cpu_a: usize,
@@ -2081,13 +2245,18 @@ pub struct Exercise4Report {
     pub col_complete: QuietLaneMigrationResult,
     pub col_triggered_no_flush: QuietLaneMigrationResult,
     pub col_triggered_flush_on_move: QuietLaneMigrationResult,
-    pub col_triggered_sweep: QuietLaneMigrationResult,
+    pub col_triggered_sweep_process_before_close: QuietLaneMigrationResult,
+    pub col_triggered_sweep_close_first: QuietLaneMigrationResult,
+    pub col_triggered_sweep_rotate_zero_age_first: QuietLaneMigrationResult,
     pub lone_error_row: LoneErrorVisibilityResult,
     pub lone_error_row_max_age: LoneErrorVisibilityResult,
     pub lone_error_col: LoneErrorVisibilityResult,
     pub lone_error_col_max_age: LoneErrorVisibilityResult,
     pub col_headroom_default: WriteHeadroomResult,
     pub col_headroom_protected: WriteHeadroomResult,
+    pub col_combined_headroom_nothing: CombinedHeadroomCaseResult,
+    pub col_combined_headroom_first_lease: CombinedHeadroomCaseResult,
+    pub col_combined_headroom_cloned_column: CombinedHeadroomCaseResult,
     pub forced_gap_row: ForcedGapResult,
     pub forced_gap_col: ForcedGapResult,
 }
@@ -2102,12 +2271,15 @@ fn select_two_distinct_mod2_cpus(avail: &[usize]) -> (usize, usize) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn summarize_migration(
     assembly: &'static str,
     mode: &'static str,
     batch_row_sizes: Vec<usize>,
     total_ingested: usize,
     drops: u64,
+    quiet_sweep_tiles: u64,
+    resolved_late_parent_tiles: u64,
     exported_obs: &[NormalizedObservation],
 ) -> QuietLaneMigrationResult {
     let open_stamps: HashSet<u64> = exported_obs
@@ -2135,6 +2307,8 @@ fn summarize_migration(
         total_ingested,
         exported_rows: exported_obs.len(),
         drops,
+        quiet_sweep_tiles,
+        resolved_late_parent_tiles,
         has_open: !open_stamps.is_empty(),
         has_error: !error_obs.is_empty(),
         has_close,
@@ -2280,15 +2454,18 @@ fn run_exercise_4a_row(cpu_a: usize, cpu_b: usize) -> (QuietLaneMigrationResult,
         b_out.lock().unwrap().push(b);
     });
     drain_row_reader_to_end(&mut r_full, &mut arrow_full, 64);
+    drop(arrow_full);
     let locked_full = batches_full.lock().unwrap();
     let sizes_full: Vec<usize> = locked_full.iter().map(RecordBatch::num_rows).collect();
-    let obs_full = normalize_row_batches(&locked_full, arrow_full.extra_keys());
+    let obs_full = normalize_row_batches(&locked_full);
     let row_complete = summarize_migration(
         "Row",
         "Complete recording",
         sizes_full,
         obs_full.len(),
         drops_full.total_dropped(),
+        0,
+        0,
         &obs_full,
     );
 
@@ -2310,23 +2487,37 @@ fn run_exercise_4a_row(cpu_a: usize, cpu_b: usize) -> (QuietLaneMigrationResult,
     let batches_trig: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
     let mut rec = RowRollingFlightRecorder::new(&known, batches_trig.clone());
     drain_row_reader_to_end(&mut r_trig, &mut rec, 64);
-    let obs_trig = normalize_row_batches(&batches_trig.lock().unwrap(), rec.arrow.extra_keys());
+    let batch_sizes = rec.batch_sizes.clone();
+    let ingested_rows = rec.ingested_rows;
+    drop(rec);
+    let obs_trig = normalize_row_batches(&batches_trig.lock().unwrap());
     let row_triggered = summarize_migration(
         "Row",
         "Triggered flight recorder",
-        rec.batch_sizes.clone(),
-        rec.ingested_rows,
+        batch_sizes,
+        ingested_rows,
         drops_trig.total_dropped(),
+        0,
+        0,
         &obs_trig,
     );
 
     (row_complete, row_triggered)
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SweepPublicationOrder {
+    ProcessBeforeClose,
+    CloseFirst,
+    RotateZeroAgeFirst,
+}
+
 fn run_exercise_4a_col(
     cpu_a: usize,
     cpu_b: usize,
 ) -> (
+    QuietLaneMigrationResult,
+    QuietLaneMigrationResult,
     QuietLaneMigrationResult,
     QuietLaneMigrationResult,
     QuietLaneMigrationResult,
@@ -2360,6 +2551,8 @@ fn run_exercise_4a_col(
         sizes_full,
         obs_full.len(),
         pool_full.dropped_events(),
+        0,
+        0,
         &obs_full,
     );
 
@@ -2410,6 +2603,8 @@ fn run_exercise_4a_col(
             tile_sizes,
             stats.total_rows_ingested as usize,
             soa_pool.dropped_events(),
+            stats.quiet_sweep_tiles,
+            stats.resolved_late_parent_tiles,
             &obs,
         )
     };
@@ -2419,10 +2614,9 @@ fn run_exercise_4a_col(
     let col_triggered_flush_on_move =
         run_col_triggered(true, "Triggered flight recorder (flush on move control)");
 
-    // 3. Opt-in `with_trigger_pool_sweep(pool)`: exact `quiet-lane0` schedule with ZERO manual
-    //    flushes; sealed tiles from CPU A are ingested while CPU B's quiet partial tile still sits
-    //    in slot B, so the anomaly trigger sweeps CPU B directly into the incident export!
-    let col_triggered_sweep = {
+    // 3. Opt-in `with_pool_trigger_sweep()` across ALL 3 publication-order controls
+    //    (`toolkit-review0` §4): `process_before_close`, `close_first`, `rotate_zero_age_first`.
+    let run_col_sweep_order = |order: SweepPublicationOrder, mode_label: &'static str| {
         let soa_pool = SoaTilePool::new(2, 16, 16, ColPolicy::Observability);
         let sub = SoaTracingSubscriber::new(Arc::clone(&soa_pool), NoClock, false);
         let dispatch = tracing::Dispatch::new(sub);
@@ -2449,16 +2643,34 @@ fn run_exercise_4a_col(
                 exp_out.lock().unwrap().push(batch);
             },
         )
-        .with_trigger_pool_sweep(Arc::clone(&soa_pool));
+        .with_pool_trigger_sweep();
 
-        // Process sealed tiles BEFORE `flush_and_close()` so CPU B's quiet partial tile
-        // is captured by the trigger-time quiet-lane sweep (zero manual flushes!).
-        while let Some(tile) = soa_pool.try_recv_tile() {
-            recorder.on_tile(tile);
-        }
-        soa_pool.flush_and_close();
-        while let Some(tile) = soa_pool.try_recv_tile() {
-            recorder.on_tile(tile);
+        match order {
+            SweepPublicationOrder::ProcessBeforeClose => {
+                while let Some(tile) = soa_pool.try_recv_tile() {
+                    recorder.on_tile(tile);
+                }
+                soa_pool.flush_and_close();
+                while let Some(tile) = soa_pool.try_recv_tile() {
+                    recorder.on_tile(tile);
+                }
+            }
+            SweepPublicationOrder::CloseFirst => {
+                soa_pool.flush_and_close();
+                while let Some(tile) = soa_pool.try_recv_tile() {
+                    recorder.on_tile(tile);
+                }
+            }
+            SweepPublicationOrder::RotateZeroAgeFirst => {
+                soa_pool.rotate_aged_tiles(Duration::ZERO);
+                while let Some(tile) = soa_pool.try_recv_tile() {
+                    recorder.on_tile(tile);
+                }
+                soa_pool.flush_and_close();
+                while let Some(tile) = soa_pool.try_recv_tile() {
+                    recorder.on_tile(tile);
+                }
+            }
         }
         let stats = recorder.finish();
         let locked = exported_batches.lock().unwrap();
@@ -2466,19 +2678,36 @@ fn run_exercise_4a_col(
         let obs = normalize_column_batches(&locked);
         summarize_migration(
             "Column",
-            "Triggered flight recorder (trigger_pool_sweep)",
+            mode_label,
             batch_sizes,
             stats.total_rows_ingested as usize,
             soa_pool.dropped_events(),
+            stats.quiet_sweep_tiles,
+            stats.resolved_late_parent_tiles,
             &obs,
         )
     };
+
+    let col_triggered_sweep_process_before_close = run_col_sweep_order(
+        SweepPublicationOrder::ProcessBeforeClose,
+        "Triggered flight recorder (sweep: process_before_close)",
+    );
+    let col_triggered_sweep_close_first = run_col_sweep_order(
+        SweepPublicationOrder::CloseFirst,
+        "Triggered flight recorder (sweep: close_first)",
+    );
+    let col_triggered_sweep_rotate_zero_age_first = run_col_sweep_order(
+        SweepPublicationOrder::RotateZeroAgeFirst,
+        "Triggered flight recorder (sweep: rotate_zero_age_first)",
+    );
 
     (
         col_complete,
         col_triggered_no_flush,
         col_triggered_flush_on_move,
-        col_triggered_sweep,
+        col_triggered_sweep_process_before_close,
+        col_triggered_sweep_close_first,
+        col_triggered_sweep_rotate_zero_age_first,
     )
 }
 
@@ -2785,7 +3014,7 @@ fn run_exercise_4d_headroom_case(
         move |b| exp_out.lock().unwrap().push(b),
     );
     if let Some(min_headroom) = write_headroom {
-        recorder = recorder.with_write_headroom(Arc::clone(&soa_pool), min_headroom);
+        recorder = recorder.with_pool_write_headroom(min_headroom);
     }
     let effective_pre_window = recorder.effective_pre_trigger_tiles();
 
@@ -2841,8 +3070,161 @@ fn run_exercise_4d_headroom() -> (WriteHeadroomResult, WriteHeadroomResult) {
     let col_headroom_default =
         run_exercise_4d_headroom_case("Default (no write headroom, pre_window=8)", None);
     let col_headroom_protected =
-        run_exercise_4d_headroom_case("Opt-in with_write_headroom(pool, 1)", Some(1));
+        run_exercise_4d_headroom_case("Opt-in with_pool_write_headroom(1)", Some(1));
     (col_headroom_default, col_headroom_protected)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CombinedRetentionMode {
+    Nothing,
+    FirstLease,
+    ClonedColumnLeaseDropped,
+}
+
+fn run_combined_3tile_headroom_case(
+    mode: CombinedRetentionMode,
+    label: &'static str,
+) -> CombinedHeadroomCaseResult {
+    let guard = AffinityGuard::capture();
+    let cpu0 = guard.available_cpus().first().copied().unwrap_or(0);
+    guard.pin_to(cpu0);
+
+    let soa_pool = SoaTilePool::new(1, 3, 3, ColPolicy::Observability);
+    let cfg = SoaFlightRecorderConfig {
+        pre_trigger_tiles: 8,
+        post_trigger_tiles: 0,
+        error_level_threshold: LEVEL_ERROR,
+        latency_threshold: None,
+    };
+
+    let (tap_tx, tap_rx) = batch_tap(4);
+    let required_errors = Arc::new(AtomicUsize::new(0));
+    let req_err_bg = Arc::clone(&required_errors);
+
+    let mut recorder = SoaFlightRecorder::new(
+        Arc::clone(&soa_pool),
+        ClockCalibration::identity(0),
+        cfg,
+        headroom_batch_tap(
+            Arc::clone(&soa_pool),
+            1,
+            move |batch: Arc<RecordBatch>| {
+                let obs = normalize_column_batches(&[(*batch).clone()]);
+                let errs = obs
+                    .iter()
+                    .filter(|o| o.kind == NormalizedKind::Event && o.level == LEVEL_ERROR_U8)
+                    .count();
+                req_err_bg.fetch_add(errs, Ordering::Relaxed);
+                // Required callback immediately releases `batch`.
+            },
+            tap_tx,
+        ),
+    )
+    .with_pool_write_headroom(1);
+
+    let sub = SoaTracingSubscriber::new(Arc::clone(&soa_pool), NoClock, false);
+    let dispatch = tracing::Dispatch::new(sub);
+    reset_thread_state();
+
+    // 1. Flush first error into the tap.
+    tracing::dispatcher::with_default(&dispatch, || {
+        tracing::error!(parent: None, status = 500_u64, route = "/err1");
+    });
+    soa_pool.flush_all();
+    while let Some(tile) = soa_pool.try_recv_tile() {
+        recorder.on_tile(tile);
+    }
+
+    let first_lease = tap_rx
+        .try_recv()
+        .expect("first error batch must be tapped while writable tiles remain");
+
+    let mut held_lease: Option<BatchTapLease> = None;
+    let mut held_col: Option<ArrayRef> = None;
+    let tap_leases_held_before_second_error = match mode {
+        CombinedRetentionMode::Nothing => {
+            drop(first_lease);
+            0
+        }
+        CombinedRetentionMode::FirstLease => {
+            held_lease = Some(first_lease);
+            1
+        }
+        CombinedRetentionMode::ClonedColumnLeaseDropped => {
+            let col = Arc::clone(first_lease.column_by_name("stamp").unwrap());
+            drop(first_lease);
+            held_col = Some(col);
+            0
+        }
+    };
+
+    // 2. Emit and consume two full healthy tiles.
+    let mut in_flight_before_second = 0usize;
+    let mut avail_before_second = 0usize;
+    tracing::dispatcher::with_default(&dispatch, || {
+        for _tile_idx in 0..2 {
+            for _ in 0..TILE_ROWS {
+                tracing::info!(parent: None, status = 200_u64);
+            }
+            while let Some(tile) = soa_pool.try_recv_tile() {
+                recorder.on_tile(tile);
+            }
+        }
+        in_flight_before_second = soa_pool.in_flight_batches();
+        avail_before_second = soa_pool.available_write_tiles();
+
+        // 3. Emit second error.
+        tracing::error!(parent: None, status = 503_u64, route = "/err2");
+    });
+    reset_thread_state();
+    drop(guard);
+
+    soa_pool.flush_all();
+    while let Some(tile) = soa_pool.try_recv_tile() {
+        recorder.on_tile(tile);
+    }
+    let stats = recorder.finish();
+
+    while tap_rx.try_recv().is_ok() {}
+    drop(held_lease);
+    drop(held_col);
+    drop(tap_rx);
+
+    let recycled_all =
+        soa_pool.in_flight_batches() == 0 && soa_pool.free_tiles() == soa_pool.allocated_tiles();
+
+    CombinedHeadroomCaseResult {
+        mode: label,
+        tap_leases_held_before_second_error,
+        in_flight_tiles_before_second_error: in_flight_before_second,
+        available_write_tiles_before_second_error: avail_before_second,
+        triggers_fired: stats.triggers_fired,
+        dropped_events: soa_pool.dropped_events(),
+        headroom_evictions: stats.history_headroom_evictions,
+        required_errors_received: required_errors.load(Ordering::Relaxed),
+        recycled_all,
+    }
+}
+
+fn run_exercise_4d_combined_headroom() -> (
+    CombinedHeadroomCaseResult,
+    CombinedHeadroomCaseResult,
+    CombinedHeadroomCaseResult,
+) {
+    (
+        run_combined_3tile_headroom_case(
+            CombinedRetentionMode::Nothing,
+            "Holding nothing (tap lease dropped)",
+        ),
+        run_combined_3tile_headroom_case(
+            CombinedRetentionMode::FirstLease,
+            "Holding first BatchTapLease",
+        ),
+        run_combined_3tile_headroom_case(
+            CombinedRetentionMode::ClonedColumnLeaseDropped,
+            "Holding cloned column ArrayRef (lease dropped)",
+        ),
+    )
 }
 
 fn run_forced_gap_on_observations(
@@ -2857,7 +3239,7 @@ fn run_forced_gap_on_observations(
     let mut dropped_mid = full_obs.to_vec();
     let pos = dropped_mid
         .iter()
-        .position(|o| o.fields.get("seq") == Some(&TypedValue::U64(32)))
+        .position(|o| o.field("seq") == Some(&TypedValue::U64(32)))
         .expect("seq=32 present in baseline");
     dropped_mid.remove(pos);
     let missing_middle_report = verify_completeness(expected_seq, &dropped_mid, 0);
@@ -2908,7 +3290,8 @@ fn run_exercise_4c_forced_gap() -> (ForcedGapResult, ForcedGapResult) {
     let b1_out = b1.clone();
     let mut a1 = ArrowProcessor::new(&known, 64, move |b| b1_out.lock().unwrap().push(b));
     drain_row_reader_to_end(&mut r1, &mut a1, 64);
-    let row_seq_obs = normalize_row_batches(&b1.lock().unwrap(), a1.extra_keys());
+    drop(a1);
+    let row_seq_obs = normalize_row_batches(&b1.lock().unwrap());
 
     let (p2, mut r2) = pool(Config::fixed(4, 64, 512));
     let l2 = TracingLayer::single(p2, NoClock, RowPolicy::Authoritative, false);
@@ -2923,7 +3306,8 @@ fn run_exercise_4c_forced_gap() -> (ForcedGapResult, ForcedGapResult) {
     let b2_out = b2.clone();
     let mut a2 = ArrowProcessor::new(&known, 64, move |b| b2_out.lock().unwrap().push(b));
     drain_row_reader_to_end(&mut r2, &mut a2, 64);
-    let row_span_obs = normalize_row_batches(&b2.lock().unwrap(), a2.extra_keys());
+    drop(a2);
+    let row_span_obs = normalize_row_batches(&b2.lock().unwrap());
 
     let forced_gap_row =
         run_forced_gap_on_observations("Row", &row_seq_obs, &row_span_obs, &expected_seq);
@@ -2978,7 +3362,9 @@ pub fn run_exercise_4() -> Exercise4Report {
         col_complete,
         col_triggered_no_flush,
         col_triggered_flush_on_move,
-        col_triggered_sweep,
+        col_triggered_sweep_process_before_close,
+        col_triggered_sweep_close_first,
+        col_triggered_sweep_rotate_zero_age_first,
     ) = run_exercise_4a_col(cpu_a, cpu_b);
     let (
         lone_error_row,
@@ -2987,6 +3373,11 @@ pub fn run_exercise_4() -> Exercise4Report {
         lone_error_col_max_age,
     ) = run_exercise_4b_lone_error();
     let (col_headroom_default, col_headroom_protected) = run_exercise_4d_headroom();
+    let (
+        col_combined_headroom_nothing,
+        col_combined_headroom_first_lease,
+        col_combined_headroom_cloned_column,
+    ) = run_exercise_4d_combined_headroom();
     let (forced_gap_row, forced_gap_col) = run_exercise_4c_forced_gap();
 
     Exercise4Report {
@@ -2997,25 +3388,606 @@ pub fn run_exercise_4() -> Exercise4Report {
         col_complete,
         col_triggered_no_flush,
         col_triggered_flush_on_move,
-        col_triggered_sweep,
+        col_triggered_sweep_process_before_close,
+        col_triggered_sweep_close_first,
+        col_triggered_sweep_rotate_zero_age_first,
         lone_error_row,
         lone_error_row_max_age,
         lone_error_col,
         lone_error_col_max_age,
         col_headroom_default,
         col_headroom_protected,
+        col_combined_headroom_nothing,
+        col_combined_headroom_first_lease,
+        col_combined_headroom_cloned_column,
         forced_gap_row,
         forced_gap_col,
     }
 }
 
-/// Complete suite report combining all four exercises.
+// =============================================================================
+// Exercise 5: Independent Post-Producer-Death Reader (`toolkit-review0` §Next)
+// =============================================================================
+
+#[derive(Clone, Debug)]
+pub struct PostProducerDeathAssemblyResult {
+    pub assembly: &'static str,
+    pub batches_exported: usize,
+    pub observations_decoded: usize,
+    pub producer_dropped_before_decode: bool,
+    /// Hardened symbolic verdict against the full 8-observation contract
+    /// (including `req_b.follows_from(&req_a)`).
+    pub full_contract_report: CompletenessReport,
+    /// Hardened symbolic verdict against the 7-observation core contract
+    /// (excluding `follows_from` so cross-worker migration, repeated updates,
+    /// control-char escaping, signed negative recovery, and producer-free
+    /// decoding are verified separately from the `follows_from` gap).
+    pub core_contract_report: CompletenessReport,
+    pub follows_from_observed: bool,
+    pub stage_updates_observed: Vec<String>,
+    pub error_status_observed: Option<TypedValue>,
+    pub error_payload_observed: Option<TypedValue>,
+    pub native_gap_note: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub struct NegativeVerifierProofs {
+    /// Proof 1a: Rewrite `req_a`'s error `related` to `req_b`'s `stamp`.
+    pub substituted_parent_row: CompletenessReport,
+    pub substituted_parent_col: CompletenessReport,
+    /// Proof 1b: Clear `req_a`'s error `related` to `0`.
+    pub cleared_parent_row: CompletenessReport,
+    pub cleared_parent_col: CompletenessReport,
+    /// Proof 2a: Omit one expected field occurrence (`payload` on `req_a`'s error).
+    pub omitted_field_row: CompletenessReport,
+    pub omitted_field_col: CompletenessReport,
+    /// Proof 2b: Inject an unexpected field occurrence (`injected = 999`).
+    pub unexpected_field_row: CompletenessReport,
+    pub unexpected_field_col: CompletenessReport,
+    /// Proof 3: Craft a `RecordBatch` whose `extra.key_sym` is bare `UInt16`
+    /// (missing self-contained `Dictionary(UInt16, Utf8)`).
+    pub missing_dictionary_rejected: bool,
+    pub missing_dictionary_error: String,
+    /// Cross-producer independence check (`toolkit-review0` §3): two independent
+    /// `ArrowProcessor`s intern key symbol 0 as `cost` vs `count`, both dropped
+    /// before decoding; decoded batches retain distinct field names.
+    pub cross_producer_symbol_isolation_ok: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Exercise5Report {
+    pub cpu_origin: usize,
+    pub cpu_worker: usize,
+    pub row: PostProducerDeathAssemblyResult,
+    pub col: PostProducerDeathAssemblyResult,
+    pub negative_proofs: NegativeVerifierProofs,
+}
+
+fn ex5_expected_observations(include_follows_from: bool) -> Vec<SymbolicExpected> {
+    let mut expected = vec![
+        SymbolicExpected {
+            sym_id: Some("req_a"),
+            kind: NormalizedKind::Open,
+            level: LEVEL_INFO_U8,
+            name: Some("request"),
+            match_key: Some(("req_id".to_owned(), TypedValue::Str("req_a".to_owned()))),
+            parent_or_subject: ExpectedLink::None,
+            follows_from: None,
+            fields: vec![("req_id".to_owned(), TypedValue::Str("req_a".to_owned()))],
+            reject_unexpected_fields: true,
+        },
+        SymbolicExpected {
+            sym_id: Some("req_b"),
+            kind: NormalizedKind::Open,
+            level: LEVEL_INFO_U8,
+            name: Some("request"),
+            match_key: Some(("req_id".to_owned(), TypedValue::Str("req_b".to_owned()))),
+            parent_or_subject: ExpectedLink::None,
+            follows_from: None,
+            fields: vec![("req_id".to_owned(), TypedValue::Str("req_b".to_owned()))],
+            reject_unexpected_fields: true,
+        },
+    ];
+
+    if include_follows_from {
+        expected.push(SymbolicExpected {
+            sym_id: None,
+            kind: NormalizedKind::Record,
+            level: LEVEL_INFO_U8,
+            name: None,
+            match_key: None,
+            parent_or_subject: ExpectedLink::Span("req_b"),
+            follows_from: Some("req_a"),
+            fields: Vec::new(),
+            reject_unexpected_fields: true,
+        });
+    }
+
+    expected.extend([
+        SymbolicExpected {
+            sym_id: None,
+            kind: NormalizedKind::Record,
+            level: LEVEL_INFO_U8,
+            name: None,
+            match_key: Some(("stage".to_owned(), TypedValue::Str("parsed".to_owned()))),
+            parent_or_subject: ExpectedLink::Span("req_a"),
+            follows_from: None,
+            fields: vec![("stage".to_owned(), TypedValue::Str("parsed".to_owned()))],
+            reject_unexpected_fields: true,
+        },
+        SymbolicExpected {
+            sym_id: None,
+            kind: NormalizedKind::Record,
+            level: LEVEL_INFO_U8,
+            name: None,
+            match_key: Some(("stage".to_owned(), TypedValue::Str("routed".to_owned()))),
+            parent_or_subject: ExpectedLink::Span("req_a"),
+            follows_from: None,
+            fields: vec![("stage".to_owned(), TypedValue::Str("routed".to_owned()))],
+            reject_unexpected_fields: true,
+        },
+        SymbolicExpected {
+            sym_id: None,
+            kind: NormalizedKind::Event,
+            level: LEVEL_ERROR_U8,
+            name: None,
+            match_key: None,
+            parent_or_subject: ExpectedLink::Span("req_a"),
+            follows_from: None,
+            fields: vec![
+                ("status".to_owned(), TypedValue::I64(-3)),
+                (
+                    "payload".to_owned(),
+                    TypedValue::Str("a\u{0001}b".to_owned()),
+                ),
+            ],
+            reject_unexpected_fields: true,
+        },
+        SymbolicExpected {
+            sym_id: None,
+            kind: NormalizedKind::Close,
+            level: LEVEL_INFO_U8,
+            name: None,
+            match_key: None,
+            parent_or_subject: ExpectedLink::Span("req_a"),
+            follows_from: None,
+            fields: Vec::new(),
+            reject_unexpected_fields: true,
+        },
+        SymbolicExpected {
+            sym_id: None,
+            kind: NormalizedKind::Close,
+            level: LEVEL_INFO_U8,
+            name: None,
+            match_key: None,
+            parent_or_subject: ExpectedLink::Span("req_b"),
+            follows_from: None,
+            fields: Vec::new(),
+            reject_unexpected_fields: true,
+        },
+    ]);
+
+    expected
+}
+
+fn emit_exercise_5_workload(
+    dispatch: &tracing::Dispatch,
+    cpu_origin: usize,
+    cpu_worker: usize,
+    reset_tls: fn(),
+) {
+    let guard = AffinityGuard::capture();
+    guard.pin_to(cpu_origin);
+    let _ = current_cpu_id();
+    reset_tls();
+
+    let (req_a, req_b) = tracing::dispatcher::with_default(dispatch, || {
+        let req_a = tracing::info_span!(
+            parent: None,
+            "request",
+            req_id = "req_a",
+            stage = tracing::field::Empty,
+        );
+        let req_b = tracing::info_span!(
+            parent: None,
+            "request",
+            req_id = "req_b",
+        );
+        req_b.follows_from(&req_a);
+        (req_a, req_b)
+    });
+
+    // Move `req_a` to another OS worker thread pinned to `cpu_worker`.
+    let d_worker = dispatch.clone();
+    let worker = thread::spawn(move || {
+        let w_guard = AffinityGuard::capture();
+        w_guard.pin_to(cpu_worker);
+        let _ = current_cpu_id();
+        reset_tls();
+        tracing::dispatcher::with_default(&d_worker, || {
+            req_a.record("stage", "parsed");
+            req_a.record("stage", "routed");
+            tracing::error!(
+                parent: &req_a,
+                status = -3_i64,
+                payload = "a\u{0001}b"
+            );
+            drop(req_a);
+        });
+        reset_tls();
+        drop(w_guard);
+    });
+    worker.join().expect("exercise 5 worker thread panicked");
+
+    // Close `req_b` on the origin thread/CPU.
+    tracing::dispatcher::with_default(dispatch, || {
+        drop(req_b);
+    });
+    reset_tls();
+    drop(guard);
+}
+
+fn craft_unbound_extra_dictionary_batch() -> RecordBatch {
+    // Deliberately construct the legacy schema where `extra.key_sym` is bare `UInt16`
+    // (no self-contained `Dictionary(UInt16, Utf8)`).
+    let extra_struct_fields = Fields::from(vec![
+        Field::new("key_sym", DataType::UInt16, false),
+        Field::new("val", DataType::Utf8, false),
+        Field::new("tag", DataType::UInt8, false),
+    ]);
+    let extra_item_field = Arc::new(Field::new(
+        "item",
+        DataType::Struct(extra_struct_fields.clone()),
+        true,
+    ));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("timestamp", DataType::UInt64, false),
+        Field::new("stamp", DataType::UInt64, false),
+        Field::new("related", DataType::UInt64, false),
+        Field::new("origin_thread", DataType::UInt16, false),
+        Field::new("kind", DataType::UInt8, false),
+        Field::new(
+            "callsite",
+            DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8)),
+            false,
+        ),
+        Field::new("level", DataType::UInt8, false),
+        Field::new("extra", DataType::List(extra_item_field.clone()), true),
+    ]));
+
+    let callsite = DictionaryArray::<UInt16Type>::try_new(
+        UInt16Array::from(vec![0u16]),
+        Arc::new(StringArray::from(vec!["acme::update"])),
+    )
+    .expect("valid callsite dict");
+    let struct_builder = StructBuilder::new(
+        extra_struct_fields.clone(),
+        vec![
+            Box::new(UInt16Builder::new()),
+            Box::new(StringBuilder::new()),
+            Box::new(UInt8Builder::new()),
+        ],
+    );
+    let mut list_builder = ListBuilder::new(struct_builder).with_field(extra_item_field.clone());
+    {
+        let sb = list_builder.values();
+        sb.field_builder::<UInt16Builder>(0)
+            .unwrap()
+            .append_value(0u16);
+        sb.field_builder::<StringBuilder>(1)
+            .unwrap()
+            .append_value("7");
+        sb.field_builder::<UInt8Builder>(2)
+            .unwrap()
+            .append_value(1u8);
+        sb.append(true);
+    }
+    list_builder.append(true);
+    let extra_list = list_builder.finish();
+
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(UInt64Array::from(vec![1u64])),
+            Arc::new(UInt64Array::from(vec![10u64])),
+            Arc::new(UInt64Array::from(vec![0u64])),
+            Arc::new(UInt16Array::from(vec![0u16])),
+            Arc::new(UInt8Array::from(vec![4u8])),
+            Arc::new(callsite),
+            Arc::new(UInt8Array::from(vec![2u8])),
+            Arc::new(extra_list),
+        ],
+    )
+    .expect("valid legacy batch")
+}
+
+fn verify_cross_producer_symbol_isolation() -> bool {
+    // Reproduce `toolkit-review0` §3: two independent `ArrowProcessor`s each intern
+    // symbol 0 under a different unknown field name (`cost` vs `count`), both are
+    // dropped BEFORE decoding, and the independent reader recovers distinct names.
+    let batch_cost: Vec<RecordBatch> = {
+        let (p, mut r) = pool(Config::fixed(2, 16, 512));
+        let layer = TracingLayer::single(p, NoClock, RowPolicy::Authoritative, false);
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
+        reset_thread_cursor();
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::info!(parent: None, cost = 7_u64);
+        });
+        reset_thread_cursor();
+        let out: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
+        let out_cb = out.clone();
+        let mut arrow = ArrowProcessor::new(&[], 16, move |b| out_cb.lock().unwrap().push(b));
+        drain_row_reader_to_end(&mut r, &mut arrow, 16);
+        drop(dispatch);
+        drop(arrow);
+        Arc::try_unwrap(out).unwrap().into_inner().unwrap()
+    };
+
+    let batch_count: Vec<RecordBatch> = {
+        let (p, mut r) = pool(Config::fixed(2, 16, 512));
+        let layer = TracingLayer::single(p, NoClock, RowPolicy::Authoritative, false);
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
+        reset_thread_cursor();
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::info!(parent: None, count = 7_u64);
+        });
+        reset_thread_cursor();
+        let out: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
+        let out_cb = out.clone();
+        let mut arrow = ArrowProcessor::new(&[], 16, move |b| out_cb.lock().unwrap().push(b));
+        drain_row_reader_to_end(&mut r, &mut arrow, 16);
+        drop(dispatch);
+        drop(arrow);
+        Arc::try_unwrap(out).unwrap().into_inner().unwrap()
+    };
+
+    let obs_cost = try_normalize_row_batches(&batch_cost).expect("decode cost batch");
+    let obs_count = try_normalize_row_batches(&batch_count).expect("decode count batch");
+    obs_cost.len() == 1
+        && obs_count.len() == 1
+        && obs_cost[0].fields == vec![("cost".to_owned(), TypedValue::U64(7))]
+        && obs_count[0].fields == vec![("count".to_owned(), TypedValue::U64(7))]
+}
+
+fn summarize_ex5_assembly(
+    assembly: &'static str,
+    batches_exported: usize,
+    obs: &[NormalizedObservation],
+    full_expected: &[SymbolicExpected],
+    core_expected: &[SymbolicExpected],
+    native_gap_note: &'static str,
+) -> PostProducerDeathAssemblyResult {
+    let full_contract_report = verify_symbolic_completeness(full_expected, obs, 0);
+    let core_contract_report = verify_symbolic_completeness(core_expected, obs, 0);
+    let follows_from_observed = obs
+        .iter()
+        .any(|o| o.field("follows_from").is_some());
+    let stage_updates_observed: Vec<String> = obs
+        .iter()
+        .filter(|o| o.kind == NormalizedKind::Record)
+        .filter_map(|o| match o.field("stage") {
+            Some(TypedValue::Str(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    let error_obs = obs
+        .iter()
+        .find(|o| o.kind == NormalizedKind::Event && o.level == LEVEL_ERROR_U8);
+    let error_status_observed = error_obs.and_then(|o| o.field("status").cloned());
+    let error_payload_observed = error_obs.and_then(|o| o.field("payload").cloned());
+
+    PostProducerDeathAssemblyResult {
+        assembly,
+        batches_exported,
+        observations_decoded: obs.len(),
+        producer_dropped_before_decode: true,
+        full_contract_report,
+        core_contract_report,
+        follows_from_observed,
+        stage_updates_observed,
+        error_status_observed,
+        error_payload_observed,
+        native_gap_note,
+    }
+}
+
+fn run_negative_mutations(
+    obs: &[NormalizedObservation],
+    expected: &[SymbolicExpected],
+) -> (
+    CompletenessReport,
+    CompletenessReport,
+    CompletenessReport,
+    CompletenessReport,
+) {
+    let req_b_stamp = obs
+        .iter()
+        .find(|o| {
+            o.kind == NormalizedKind::Open
+                && o.field("req_id") == Some(&TypedValue::Str("req_b".to_owned()))
+        })
+        .expect("req_b Open present")
+        .stamp;
+
+    // 1a. Substituted parent: rewrite `req_a`'s ERROR `related` to `req_b`'s stamp.
+    let mut sub_parent = obs.to_vec();
+    let err_idx = sub_parent
+        .iter()
+        .position(|o| o.kind == NormalizedKind::Event && o.level == LEVEL_ERROR_U8)
+        .expect("ERROR event present");
+    sub_parent[err_idx].related = req_b_stamp;
+    let substituted_parent = verify_symbolic_completeness(expected, &sub_parent, 0);
+
+    // 1b. Cleared parent: rewrite `req_a`'s ERROR `related` to `0`.
+    let mut clr_parent = obs.to_vec();
+    clr_parent[err_idx].related = 0;
+    let cleared_parent = verify_symbolic_completeness(expected, &clr_parent, 0);
+
+    // 2a. Omitted field: remove `payload` occurrence from `req_a`'s ERROR event.
+    let mut omit_field = obs.to_vec();
+    omit_field[err_idx].fields.retain(|(k, _)| k != "payload");
+    let omitted_field = verify_symbolic_completeness(expected, &omit_field, 0);
+
+    // 2b. Unexpected field: inject an extra field occurrence on `req_a`'s ERROR event.
+    let mut extra_field = obs.to_vec();
+    extra_field[err_idx]
+        .fields
+        .push(("injected".to_owned(), TypedValue::U64(999)));
+    let unexpected_field = verify_symbolic_completeness(expected, &extra_field, 0);
+
+    (
+        substituted_parent,
+        cleared_parent,
+        omitted_field,
+        unexpected_field,
+    )
+}
+
+pub fn run_exercise_5() -> Exercise5Report {
+    let guard = AffinityGuard::capture();
+    let (cpu_worker, cpu_origin) = select_two_distinct_mod2_cpus(guard.available_cpus());
+    drop(guard);
+
+    let full_expected = ex5_expected_observations(true);
+    let core_expected = ex5_expected_observations(false);
+
+    // --- Row Assembly: drop ALL producers, pools, drivers, subscribers, ArrowProcessors BEFORE decode ---
+    let row_batches: Vec<RecordBatch> = {
+        let (p, r) = pool(Config::fixed(8, 64, 2048));
+        let layer = TracingLayer::single(p.clone(), NoClock, RowPolicy::Authoritative, false);
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
+        let out: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
+        let out_cb = out.clone();
+        let known = row_known_keys_standard();
+        let arrow = ArrowProcessor::new(&known, 64, move |b| {
+            out_cb.lock().unwrap().push(b);
+        });
+        let drv = DriverHandle::spawn(r, arrow, ParkedWake::default(), 64);
+
+        emit_exercise_5_workload(&dispatch, cpu_origin, cpu_worker, reset_thread_cursor);
+
+        let arrow_done = drv.shutdown();
+        drop(dispatch);
+        drop(arrow_done);
+        drop(p);
+        Arc::try_unwrap(out)
+            .expect("sole owner of exported Row batches")
+            .into_inner()
+            .unwrap()
+    };
+    let row_batches_exported = row_batches.len();
+    let row_obs = try_normalize_row_batches(&row_batches)
+        .expect("producer-free Row decode must succeed");
+    drop(row_batches);
+
+    // --- Column Assembly: drop ALL producers, pools, subscribers, recorders BEFORE decode ---
+    let col_batches: Vec<RecordBatch> = {
+        let soa_pool = SoaTilePool::new(2, 8, 8, ColPolicy::Authoritative);
+        let sub = SoaTracingSubscriber::new(Arc::clone(&soa_pool), NoClock, false);
+        let dispatch = tracing::Dispatch::new(sub);
+        let out: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
+        let out_cb = out.clone();
+        let recorder = SoaFlightRecorder::new(
+            Arc::clone(&soa_pool),
+            ClockCalibration::identity(0),
+            SoaFlightRecorderConfig {
+                pre_trigger_tiles: 8,
+                post_trigger_tiles: 2,
+                error_level_threshold: LEVEL_ERROR,
+                latency_threshold: None,
+            },
+            move |b| {
+                out_cb.lock().unwrap().push(b);
+            },
+        )
+        .with_pool_trigger_sweep();
+        let handle = recorder.spawn();
+
+        emit_exercise_5_workload(&dispatch, cpu_origin, cpu_worker, reset_thread_state);
+
+        soa_pool.flush_and_close();
+        let _stats = handle.join().unwrap();
+        drop(dispatch);
+        drop(soa_pool);
+        Arc::try_unwrap(out)
+            .expect("sole owner of exported Column batches")
+            .into_inner()
+            .unwrap()
+    };
+    let col_batches_exported = col_batches.len();
+    let col_obs = normalize_column_batches(&col_batches);
+    drop(col_batches);
+
+    let row = summarize_ex5_assembly(
+        "Row (crates/*)",
+        row_batches_exported,
+        &row_obs,
+        &full_expected,
+        &core_expected,
+        "Native gap: trace_capture::TracingLayer does not override Layer::on_follows_from (7/8 full, 7/7 core PASS)",
+    );
+    let col = summarize_ex5_assembly(
+        "Column (per-cpu-soa-pipeline)",
+        col_batches_exported,
+        &col_obs,
+        &full_expected,
+        &core_expected,
+        "Complete 8/8 including follows_from, cross-worker record updates, control-char \\u0001, and signed -3_i64",
+    );
+
+    // Negative verifier proofs against both Row (core 7-obs baseline) and Column (full 8-obs baseline).
+    let (
+        substituted_parent_row,
+        cleared_parent_row,
+        omitted_field_row,
+        unexpected_field_row,
+    ) = run_negative_mutations(&row_obs, &core_expected);
+    let (
+        substituted_parent_col,
+        cleared_parent_col,
+        omitted_field_col,
+        unexpected_field_col,
+    ) = run_negative_mutations(&col_obs, &full_expected);
+
+    let bad_batch = craft_unbound_extra_dictionary_batch();
+    let dict_res = try_normalize_row_batches(&[bad_batch]);
+    let (missing_dictionary_rejected, missing_dictionary_error) = match dict_res {
+        Err(err @ DecodeError::MissingExtraDictionary { .. }) => (true, err.to_string()),
+        Err(other) => (false, format!("unexpected error: {other}")),
+        Ok(_) => (false, "unexpectedly succeeded without extra dictionary".to_owned()),
+    };
+
+    let cross_producer_symbol_isolation_ok = verify_cross_producer_symbol_isolation();
+
+    Exercise5Report {
+        cpu_origin,
+        cpu_worker,
+        row,
+        col,
+        negative_proofs: NegativeVerifierProofs {
+            substituted_parent_row,
+            substituted_parent_col,
+            cleared_parent_row,
+            cleared_parent_col,
+            omitted_field_row,
+            omitted_field_col,
+            unexpected_field_row,
+            unexpected_field_col,
+            missing_dictionary_rejected,
+            missing_dictionary_error,
+            cross_producer_symbol_isolation_ok,
+        },
+    }
+}
+
+/// Complete suite report combining all five exercises.
 #[derive(Clone, Debug)]
 pub struct FullScorecard {
     pub ex1: Exercise1Report,
     pub ex2: Exercise2Report,
     pub ex3: Exercise3Report,
     pub ex4: Exercise4Report,
+    pub ex5: Exercise5Report,
 }
 
 pub fn run_all_exercises() -> FullScorecard {
@@ -3024,5 +3996,6 @@ pub fn run_all_exercises() -> FullScorecard {
         ex2: run_exercise_2(),
         ex3: run_exercise_3(),
         ex4: run_exercise_4(),
+        ex5: run_exercise_5(),
     }
 }

@@ -1,16 +1,29 @@
 //! Deterministic verification tests for the shared adversarial recording harness.
 //!
 //! These tests verify BOTH:
-//! 1. Harness soundness (normalizers, strict typed fidelity checks, forced-gap rejection).
-//! 2. Exact baseline behavioral contracts and exposed gaps on the unmodified Row (`crates/*`)
-//!    and Column (`experiments/per-cpu-soa-pipeline`) assemblies, with zero panics and zero hangs.
+//! 1. Harness soundness (producer-free normalizers, strict typed occurrence fidelity,
+//!    hardened symbolic edge verification, negative proofs).
+//! 2. Exact behavioral contracts and exposed gaps on the Row (`crates/*`) and Column
+//!    (`experiments/per-cpu-soa-pipeline`) assemblies across Exercises 1–5, with zero
+//!    panics and zero hangs.
 
 #![deny(unsafe_code)]
 
-use shared_recording_exercise::{
-    exercises::{run_exercise_1, run_exercise_2, run_exercise_3, run_exercise_4},
-    model::TypedValue,
+use arrow_array::{
+    ArrayRef, BooleanArray, DictionaryArray, RecordBatch, StringArray, UInt8Array, UInt16Array,
+    UInt64Array, types::UInt16Type,
 };
+use per_cpu_soa_pipeline::soa_schema;
+use shared_recording_exercise::{
+    exercises::{
+        run_exercise_1, run_exercise_2, run_exercise_3, run_exercise_4, run_exercise_5,
+    },
+    model::{
+        ExpectedLink, NormalizedKind, SymbolicExpected, TypedValue, normalize_column_batches,
+        verify_symbolic_completeness,
+    },
+};
+use std::sync::Arc;
 
 #[test]
 fn exercise_1_burst_spread_vs_single_cpu() {
@@ -30,7 +43,7 @@ fn exercise_1_burst_spread_vs_single_cpu() {
     assert!(r.row_concentrated.eventual_report.complete);
 
     // Column `SoaTilePool::new(4, 4, 4, ...)` enforces exact `Capped(4)` = 4,096 slots
-    // (no silent clamp to `P + 2 = 6`) with lazy per-CPU slots stranding 0 idle tiles.
+    // with lazy per-CPU slots stranding 0 idle tiles.
     assert_eq!(r.col_spread.actual_slots, 4_096);
     if r.cpus_used
         .iter()
@@ -46,15 +59,13 @@ fn exercise_1_burst_spread_vs_single_cpu() {
     }
     assert!(r.col_spread.eventual_report.complete);
 
-    // Concentrated on 1 pinned CPU: lazy CPU slots strand 0 idle tiles, so CPU 0 uses
-    // all 4 tiles (4,096 slots) and admits all 4,080/4,080 rows with 0 drops!
+    // Concentrated on 1 pinned CPU: lazy CPU slots strand 0 idle tiles -> 4,080/4,080, 0 drops.
     assert_eq!(r.col_concentrated.actual_slots, 4_096);
     assert_eq!(r.col_concentrated.first_attempt_admitted, 4_080);
     assert_eq!(r.col_concentrated.stopped_reader_drops, 0);
     assert_eq!(r.col_concentrated.idle_tiles_stranded, 0);
     assert!(r.col_concentrated.stopped_reader_report.complete);
     assert_eq!(r.col_concentrated.stopped_reader_report.missing_events, 0);
-    // With an active reader + Authoritative policy, eventual delivery is 100% lossless.
     assert_eq!(r.col_concentrated.eventual_admitted, 4_080);
     assert_eq!(r.col_concentrated.eventual_drops, 0);
     assert!(r.col_concentrated.eventual_report.complete);
@@ -65,13 +76,14 @@ fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
     let r = run_exercise_2();
 
     // Row assembly: synchronous FanOut blocks required consumer completely during the 50 ms stall
-    // and backpressures the emitter, while holding an Arrow ArrayRef pins 0 pool blocks.
+    // and backpressures the emitter, while barrier-held Arrow ArrayRefs pin 0 pool blocks.
     assert_eq!(r.row_fanout.required_rows_during_stall, 0);
     assert!(
         r.row_fanout.worst_emitter_delay_ms >= 35.0,
         "expected FanOut stall >= 35 ms, got {:.2} ms",
         r.row_fanout.worst_emitter_delay_ms
     );
+    assert!(r.row_fanout.optional_lease_held_at_sample);
     assert_eq!(r.row_fanout.pinned_pool_bytes_by_array_ref, 0);
     assert_eq!(
         r.row_fanout.free_blocks_while_array_held,
@@ -112,9 +124,8 @@ fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
     assert!(!r.col_exhaust_obs.completeness.complete);
     assert!(r.col_exhaust_obs.recycled_all_after_release);
 
-    // Column assembly opt-in uncapped mode (`new_uncapped`): holding 4 cloned ArrayRefs
-    // still pins 4 whole tiles (~759 KiB, 22.9x amplification), but dynamically grows so the
-    // required recorder makes full progress with 0 drops and recycles every tile once released.
+    // Column assembly opt-in uncapped mode (`new_uncapped`): pins 4 whole tiles but grows
+    // dynamically so required recording makes full progress with 0 drops.
     assert_eq!(r.col_exhaust_uncapped.optional_pinned_tiles, 4);
     assert!(r.col_exhaust_uncapped.peak_in_flight_tiles >= 4);
     assert!(r.col_exhaust_uncapped.pool_tiles > 4);
@@ -131,9 +142,7 @@ fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
     assert!(r.col_exhaust_uncapped.completeness.complete);
     assert!(r.col_exhaust_uncapped.recycled_all_after_release);
 
-    // Ex2-Row-Tap1: Row + NonBlockingTap (Seam #1, crates/lease, capacity=2).
-    // Required path completes all remaining rows during the 50 ms optional stall with 0 drops,
-    // worst emitter delay << 50 ms, 0 B pinned, and exact forwarded + dropped row accounting.
+    // Ex2-Row-Tap1: Row + NonBlockingTap (Seam #1, crates/lease, capacity=2) with barrier proof.
     assert!(
         r.row_tap1.required_rows_during_stall >= 1_900,
         "expected NonBlockingTap required progress >= 1900 rows during 50 ms stall, got {}",
@@ -145,6 +154,7 @@ fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
         r.row_tap1.worst_emitter_delay_ms
     );
     assert_eq!(r.row_tap1.required_drops, 0);
+    assert!(r.row_tap1.optional_lease_held_at_sample);
     assert_eq!(r.row_tap1.pinned_pool_bytes, 0);
     assert_eq!(r.row_tap1.free_blocks_while_stalled, r.row_tap1.total_blocks);
     assert!(r.row_tap1.tap_stats.forwarded_rows > 0);
@@ -160,9 +170,8 @@ fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
     assert!(r.row_tap1.tap_stats.queue_high_water <= r.row_tap1.tap_capacity as u64);
     assert!(r.row_tap1.completeness.complete);
 
-    // Ex2-Row-Tap2: Row + ArrowProcessor + wrap_batch_tap (Seam #2, crates/arrow, capacity=2).
-    // Required sink completes all 31 remaining batches (1,984 rows) during the 50 ms stall,
-    // pins 0 B of transport ring, and maintains exact batch/row accounting.
+    // Ex2-Row-Tap2: Row + ArrowProcessor + wrap_batch_tap (Seam #2, crates/arrow, capacity=2)
+    // with barrier proof.
     assert_eq!(r.row_tap2.total_batches, 32);
     assert_eq!(r.row_tap2.required_batches_during_stall, 31);
     assert_eq!(r.row_tap2.required_rows_during_stall, 1_984);
@@ -172,6 +181,7 @@ fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
         r.row_tap2.worst_emitter_delay_ms
     );
     assert_eq!(r.row_tap2.required_drops, 0);
+    assert!(r.row_tap2.optional_lease_held_at_sample);
     assert_eq!(r.row_tap2.pinned_pool_bytes, 0);
     assert_eq!(r.row_tap2.free_blocks_while_stalled, r.row_tap2.total_blocks);
     assert!(r.row_tap2.tap_stats.forwarded_batches > 0);
@@ -195,25 +205,44 @@ fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
     assert!(r.row_tap2.tap_stats.queue_high_water <= r.row_tap2.tap_capacity as u64);
     assert!(r.row_tap2.completeness.complete);
 
-    // Ex2-Column-Tap2: Column Capped(4) + headroom_batch_tap(min_write_headroom=2) under BOTH
-    // Authoritative and Observability policies. Prevents tile-pool exhaustion during the 50 ms
-    // optional stall via headroom drops, delivers 5,120 required rows during the stall with 0 drops,
-    // keeps emitter delay << 50 ms, and recycles all 4/4 tiles after join().
-    for c in [&r.col_tap2_auth, &r.col_tap2_obs] {
+    // Ex2-Column-Tap2 (Authoritative & Observability paced 20ms yield):
+    // Both prove via barrier that optional worker held BatchTapLease while >=2 write tiles
+    // remained available, deliver 5,120 required rows during the stall with 0 drops, and recycle 4/4.
+    assert!(!r.col_tap2_auth.paced_yield);
+    assert!(r.col_tap2_obs_paced.paced_yield);
+    for c in [&r.col_tap2_auth, &r.col_tap2_obs_paced] {
         assert_eq!(c.pool_tiles, 4);
         assert_eq!(c.total_batches, 6);
         assert_eq!(c.required_rows_during_stall, 5_120);
         assert!(
             c.worst_emitter_delay_ms < 25.0,
-            "policy={}: expected headroom_batch_tap worst emit delay << 50 ms, got {:.2} ms",
-            c.policy,
+            "{}: expected headroom_batch_tap worst emit delay << 50 ms, got {:.2} ms",
+            c.label,
             c.worst_emitter_delay_ms
         );
-        assert_eq!(c.dropped_events, 0, "policy={}: expected 0 pool drops", c.policy);
+        assert_eq!(c.dropped_events, 0, "{}: expected 0 pool drops", c.label);
+        assert!(
+            c.optional_lease_held_at_sample,
+            "{}: barrier must confirm optional lease was actively held at sample",
+            c.label
+        );
+        assert!(
+            c.in_flight_tiles_while_held >= 1,
+            "{}: expected >=1 pinned in-flight tile while lease held, got {}",
+            c.label,
+            c.in_flight_tiles_while_held
+        );
+        assert!(
+            c.available_write_tiles_while_held >= c.min_write_headroom,
+            "{}: expected >= {} writable tiles while lease held, got {}",
+            c.label,
+            c.min_write_headroom,
+            c.available_write_tiles_while_held
+        );
         assert!(
             c.tap_stats.headroom_drops > 0,
-            "policy={}: expected headroom_drops > 0, got {:?}",
-            c.policy,
+            "{}: expected headroom_drops > 0, got {:?}",
+            c.label,
             c.tap_stats
         );
         assert_eq!(
@@ -231,6 +260,35 @@ fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
         assert!(c.recycled_all_after_join);
         assert!(c.completeness.complete);
     }
+
+    // Ex2-Column-Tap2 (Observability unpaced tight loop — honest scheduling-sensitive control):
+    // Does not assert 0 drops (unpaced tight-loop drops depend on scheduling), but enforces
+    // barrier lease verification, headroom preservation, emitter non-blocking, exact accounting,
+    // and full 4/4 tile recycling.
+    let u = &r.col_tap2_obs_unpaced;
+    assert!(!u.paced_yield);
+    assert_eq!(u.pool_tiles, 4);
+    assert!(
+        u.worst_emitter_delay_ms < 25.0,
+        "unpaced Observability must never block emitter for 50 ms stall, got {:.2} ms",
+        u.worst_emitter_delay_ms
+    );
+    assert!(u.optional_lease_held_at_sample);
+    assert!(u.in_flight_tiles_while_held >= 1);
+    assert!(u.available_write_tiles_while_held >= u.min_write_headroom);
+    assert_eq!(
+        u.tap_stats.forwarded_batches + u.tap_stats.dropped_batches,
+        u.total_batches as u64
+    );
+    assert_eq!(
+        u.completeness.observed_count as u64 + u.dropped_events,
+        u.total_emitted as u64
+    );
+    assert_eq!(u.optional_received_batches, u.tap_stats.forwarded_batches);
+    assert_eq!(u.optional_received_rows, u.tap_stats.forwarded_rows);
+    assert_eq!(u.free_tiles_after_join, 4);
+    assert_eq!(u.allocated_tiles_after_join, 4);
+    assert!(u.recycled_all_after_join);
 }
 
 #[test]
@@ -255,9 +313,6 @@ fn exercise_3_stalled_required_consumer_and_value_fidelity() {
     assert!(r.capped_col.completeness.complete);
 
     // 3b: >1,024-block growth stress with spill strings.
-    // Bounded control: `max_blocks = 1,024` still enforces its configured cap cleanly
-    // (16,384/20,000 rows, 3,616 drops, 1 segment, all blocks recycled after drain),
-    // while >1,024 blocks no longer panics.
     assert!(!r.capped_1024_row.rejected_above_1024_blocks);
     assert_eq!(r.capped_1024_row.peak_units_allocated, 1_024);
     assert_eq!(r.capped_1024_row.directory_segments, 1);
@@ -266,9 +321,6 @@ fn exercise_3_stalled_required_consumer_and_value_fidelity() {
     assert!(r.capped_1024_row.recycled_all_after_drain);
     assert!(!r.capped_1024_row.completeness.complete);
 
-    // Parallel Row uncapped mode (`Config::with_uncapped_blocks`): absorbs all 20,000 rows +
-    // exact spill bytes across >1,024 blocks (1,250 blocks / 2 directory segments) with 0 drops,
-    // recycles all blocks after drain, and reuses both segments cleanly on wave 2 without growth.
     assert!(!r.uncapped_row.rejected_above_1024_blocks);
     assert!(r.uncapped_row.peak_units_allocated > 1_024);
     assert_eq!(r.uncapped_row.peak_units_allocated, 1_250);
@@ -279,16 +331,11 @@ fn exercise_3_stalled_required_consumer_and_value_fidelity() {
     assert_eq!(r.uncapped_row.second_wave_reused_cleanly, Some(true));
     assert!(r.uncapped_row.completeness.complete);
 
-    // Column capped control (`max=2048`) absorbs all 20,000 events with spill strings
-    // without reader credit (in ~20 tiles) and recycles every tile after drain.
     assert_eq!(r.capped_2048_col.admitted_before_resume, 20_000);
     assert_eq!(r.capped_2048_col.drops, 0);
     assert!(r.capped_2048_col.recycled_all_after_drain);
     assert!(r.capped_2048_col.completeness.complete);
 
-    // Column opt-in uncapped mode (`new_uncapped(4, 2)`): starts from just 2 initial tiles
-    // with zero upfront `max_tiles`, absorbs all 20,000 rows + spill strings with 0 drops,
-    // recycles all tiles after drain, and reuses them cleanly on wave 2 with zero growth.
     assert_eq!(r.uncapped_col.admitted_before_resume, 20_000);
     assert_eq!(r.uncapped_col.drops, 0);
     assert!(r.uncapped_col.peak_units_allocated >= 20);
@@ -297,57 +344,53 @@ fn exercise_3_stalled_required_consumer_and_value_fidelity() {
     assert!(r.uncapped_col.completeness.complete);
 
     // 3c: Strict typed value fidelity!
-    // Column now preserves negative `status = -3_i64` losslessly in `extra` JSON
-    // while leaving the typed `UInt64` `status` column NULL (0 mismatches, zero clamping!).
+    // Column preserves negative `status = -3_i64` losslessly in `extra` JSON
+    // while leaving the typed `UInt64` `status` column NULL.
     assert!(r.fidelity_col.completeness.complete);
     assert_eq!(r.fidelity_col.completeness.field_mismatches, 0);
     assert_eq!(r.fidelity_col.typed_status_col_null, Some(true));
+    assert_eq!(r.fidelity_col.field("status"), Some(&TypedValue::I64(-3)));
     assert_eq!(
-        r.fidelity_col.observed_fields.get("status"),
-        Some(&TypedValue::I64(-3))
-    );
-    assert_eq!(
-        r.fidelity_col.observed_fields.get("custom_neg"),
+        r.fidelity_col.field("custom_neg"),
         Some(&TypedValue::I64(-99))
     );
 
-    // Row with `status: u64` schema routes mismatched `status = -3_i64` and unknown
-    // `custom_neg = -99_i64` into untyped `Utf8` `extra` — now properly decoded as
-    // `Str("-3")` and `Str("-99")` (fixing the old raw-bits `18446744073709551613` bug,
-    // while still failing strict typed `I64` comparison vs the `i64`-typed schema).
-    assert!(!r.fidelity_row_matching_soa_schema.completeness.complete);
-    assert_eq!(
-        r.fidelity_row_matching_soa_schema.completeness.field_mismatches,
-        2
-    );
+    // Row with `status: u64` schema now ALSO passes with 0 mismatches!
+    // Mismatched `status = -3_i64` and unknown `custom_neg = -99_i64` route into
+    // self-contained `extra` with `ExtraValueTag::I64` and decode losslessly without
+    // any `SymbolDict` while keeping the typed `UInt64` `status` column NULL.
+    assert!(r.fidelity_row_matching_soa_schema.completeness.complete);
     assert_eq!(
         r.fidelity_row_matching_soa_schema
-            .observed_fields
-            .get("status"),
-        Some(&TypedValue::Str("-3".to_owned()))
+            .completeness
+            .field_mismatches,
+        0
     );
     assert_eq!(
-        r.fidelity_row_matching_soa_schema
-            .observed_fields
-            .get("custom_neg"),
-        Some(&TypedValue::Str("-99".to_owned()))
+        r.fidelity_row_matching_soa_schema.typed_status_col_null,
+        Some(true)
+    );
+    assert_eq!(
+        r.fidelity_row_matching_soa_schema.field("status"),
+        Some(&TypedValue::I64(-3))
+    );
+    assert_eq!(
+        r.fidelity_row_matching_soa_schema.field("custom_neg"),
+        Some(&TypedValue::I64(-99))
     );
 
-    // Row with `i64`-typed schema recovers all 5 fields losslessly (proving `trace-capture`
-    // does not coerce at collection time).
+    // Row with `i64`-typed schema also recovers all 5 fields losslessly.
     assert!(r.fidelity_row_lossless_schema.completeness.complete);
     assert_eq!(
         r.fidelity_row_lossless_schema.completeness.field_mismatches,
         0
     );
     assert_eq!(
-        r.fidelity_row_lossless_schema.observed_fields.get("status"),
+        r.fidelity_row_lossless_schema.field("status"),
         Some(&TypedValue::I64(-3))
     );
     assert_eq!(
-        r.fidelity_row_lossless_schema
-            .observed_fields
-            .get("custom_neg"),
+        r.fidelity_row_lossless_schema.field("custom_neg"),
         Some(&TypedValue::I64(-99))
     );
 }
@@ -368,42 +411,49 @@ fn exercise_4_quiet_lane_migration_lone_error_and_forced_gap() {
     assert_eq!(r.col_complete.broken_parent_links, 0);
 
     // 4a: Triggered flight recorder comparison.
-    // Row follows thread cursor FIFO order -> Open arrives with Error!
     assert!(r.row_triggered.error_parent_found);
     assert_eq!(r.row_triggered.broken_parent_links, 0);
 
-    // Column reproduces `quiet-lane0.gpt63a.md` when two distinct mod-2 CPUs are available:
-    // ordinary rotation strands Open on CPU B's partial tile, exporting 3,072 rows without Open!
     if r.cpu_a % 2 != r.cpu_b % 2 {
+        // Post Step 4 (`0a00c866`): even default `SoaFlightRecorder` tracks unresolved incident
+        // parents across queued tiles on `flush_and_close()`, so CPU B's late tile is resolved
+        // (`quiet_sweep_tiles == 0`, `resolved_late_parent_tiles >= 1`, `0` broken links).
         assert_eq!(r.col_triggered_no_flush.total_ingested, 3_074);
-        assert_eq!(r.col_triggered_no_flush.exported_rows, 3_072);
-        assert!(!r.col_triggered_no_flush.error_parent_found);
-        assert_eq!(r.col_triggered_no_flush.broken_parent_links, 1);
+        assert_eq!(r.col_triggered_no_flush.exported_rows, 3_074);
+        assert!(r.col_triggered_no_flush.error_parent_found);
+        assert_eq!(r.col_triggered_no_flush.broken_parent_links, 0);
+        assert_eq!(r.col_triggered_no_flush.quiet_sweep_tiles, 0);
+        assert!(r.col_triggered_no_flush.resolved_late_parent_tiles >= 1);
 
-        // Flush-on-move control restores the parent join (3,073 exported, broken=0).
         assert_eq!(r.col_triggered_flush_on_move.total_ingested, 3_074);
         assert_eq!(r.col_triggered_flush_on_move.exported_rows, 3_073);
         assert!(r.col_triggered_flush_on_move.error_parent_found);
         assert_eq!(r.col_triggered_flush_on_move.broken_parent_links, 0);
 
-        // Opt-in `with_trigger_pool_sweep(pool)` recovers the parent join with ZERO manual flushes!
-        assert_eq!(r.col_triggered_sweep.total_ingested, 3_074);
-        assert_eq!(r.col_triggered_sweep.exported_rows, 3_074);
-        assert!(r.col_triggered_sweep.has_open && r.col_triggered_sweep.has_error);
-        assert!(r.col_triggered_sweep.error_parent_found);
-        assert_eq!(r.col_triggered_sweep.broken_parent_links, 0);
+        // ALL 3 publication-order controls with `with_pool_trigger_sweep()` MUST export the
+        // parent `Open` with 0 broken links!
+        for sweep in [
+            &r.col_triggered_sweep_process_before_close,
+            &r.col_triggered_sweep_close_first,
+            &r.col_triggered_sweep_rotate_zero_age_first,
+        ] {
+            assert_eq!(sweep.total_ingested, 3_074, "{}: ingested", sweep.mode);
+            assert_eq!(sweep.exported_rows, 3_074, "{}: exported", sweep.mode);
+            assert!(sweep.has_open && sweep.has_error, "{}: open/err", sweep.mode);
+            assert!(sweep.error_parent_found, "{}: error_parent_found", sweep.mode);
+            assert_eq!(sweep.broken_parent_links, 0, "{}: broken links", sweep.mode);
+        }
+        assert!(r.col_triggered_sweep_process_before_close.quiet_sweep_tiles >= 1);
+        assert!(r.col_triggered_sweep_close_first.resolved_late_parent_tiles >= 1);
+        assert!(r.col_triggered_sweep_rotate_zero_age_first.resolved_late_parent_tiles >= 1);
     }
 
     // 4b: Lone ERROR visibility without explicit flush.
-    // Row default (`max_batch_age = None`): transport wakes immediately and delivers the row
-    // to Processor::on_batch without flush, while ArrowProcessor[64] waits for on_flush.
     assert!(r.lone_error_row.transport_visible_without_flush);
     assert!(!r.lone_error_row.arrow_batch_visible_without_flush);
     assert_eq!(r.lone_error_row.rows_before_flush, 0);
     assert!(r.lone_error_row.visible_after_explicit_flush);
 
-    // Row opt-in (`max_batch_age = 10ms` driven via DriverHandle / on_idle):
-    // materializes the lone ERROR into a 1-row Arrow RecordBatch automatically with zero flush().
     assert!(r.lone_error_row_max_age.transport_visible_without_flush);
     assert!(r.lone_error_row_max_age.arrow_batch_visible_without_flush);
     assert_eq!(r.lone_error_row_max_age.rows_before_flush, 1);
@@ -417,14 +467,11 @@ fn exercise_4_quiet_lane_migration_lone_error_and_forced_gap() {
         "expected lone ERROR Arrow batch latency in [10ms, 50ms], got {max_age_us} us"
     );
 
-    // Column default (no `max_tile_age`) leaves the lone ERROR invisible until `flush_all()`.
     assert!(!r.lone_error_col.transport_visible_without_flush);
     assert!(!r.lone_error_col.arrow_batch_visible_without_flush);
     assert_eq!(r.lone_error_col.rows_before_flush, 0);
     assert!(r.lone_error_col.visible_after_explicit_flush);
 
-    // Column opt-in (`SoaFlightRecorder::with_max_tile_age(10ms).spawn()`):
-    // materializes the lone ERROR into a 1-row Arrow RecordBatch automatically with zero flush_all().
     assert!(r.lone_error_col_max_age.transport_visible_without_flush);
     assert!(r.lone_error_col_max_age.arrow_batch_visible_without_flush);
     assert_eq!(r.lone_error_col_max_age.rows_before_flush, 1);
@@ -439,7 +486,6 @@ fn exercise_4_quiet_lane_migration_lone_error_and_forced_gap() {
     );
 
     // 4d: `quiet-lane0` Control #3 — Capped(3), pre_window=8 write-headroom protection.
-    // Unmodified default starves the last tile and drops the trailing ERROR.
     assert_eq!(r.col_headroom_default.effective_pre_window, 8);
     assert_eq!(r.col_headroom_default.total_ingested, 3_072);
     assert_eq!(r.col_headroom_default.dropped_events, 1);
@@ -447,8 +493,6 @@ fn exercise_4_quiet_lane_migration_lone_error_and_forced_gap() {
     assert!(!r.col_headroom_default.error_exported);
     assert!(r.col_headroom_default.recycled_all);
 
-    // Opt-in `with_write_headroom(pool, 1)` reserves 1 writable tile -> 3,073 ingested, 0 drops,
-    // 1 trigger, trailing ERROR exported cleanly!
     assert_eq!(r.col_headroom_protected.effective_pre_window, 2);
     assert_eq!(r.col_headroom_protected.total_ingested, 3_073);
     assert_eq!(r.col_headroom_protected.dropped_events, 0);
@@ -457,6 +501,62 @@ fn exercise_4_quiet_lane_migration_lone_error_and_forced_gap() {
     assert_eq!(r.col_headroom_protected.exported_rows, 2_049);
     assert!(r.col_headroom_protected.error_exported);
     assert!(r.col_headroom_protected.recycled_all);
+
+    // 4d (combined): Astra's 3-tile combined headroom control (`toolkit-review0` §2):
+    // Capped(3), pre_window=8, post=0, headroom=1 on BOTH recorder & tap.
+    // All 3 retention modes MUST achieve 2 triggers and 0 drops!
+    assert_eq!(
+        r.col_combined_headroom_nothing
+            .tap_leases_held_before_second_error,
+        0
+    );
+    assert_eq!(
+        r.col_combined_headroom_nothing
+            .in_flight_tiles_before_second_error,
+        0
+    );
+
+    assert_eq!(
+        r.col_combined_headroom_first_lease
+            .tap_leases_held_before_second_error,
+        1
+    );
+    assert_eq!(
+        r.col_combined_headroom_first_lease
+            .in_flight_tiles_before_second_error,
+        1
+    );
+
+    assert_eq!(
+        r.col_combined_headroom_cloned_column
+            .tap_leases_held_before_second_error,
+        0
+    );
+    assert_eq!(
+        r.col_combined_headroom_cloned_column
+            .in_flight_tiles_before_second_error,
+        1
+    );
+
+    for comb in [
+        &r.col_combined_headroom_nothing,
+        &r.col_combined_headroom_first_lease,
+        &r.col_combined_headroom_cloned_column,
+    ] {
+        assert!(
+            comb.available_write_tiles_before_second_error >= 1,
+            "{}: expected >=1 writable tile before 2nd error",
+            comb.mode
+        );
+        assert_eq!(comb.triggers_fired, 2, "{}: expected 2 triggers", comb.mode);
+        assert_eq!(comb.dropped_events, 0, "{}: expected 0 drops", comb.mode);
+        assert_eq!(
+            comb.required_errors_received, 2,
+            "{}: expected 2 required errors",
+            comb.mode
+        );
+        assert!(comb.recycled_all, "{}: expected all tiles recycled", comb.mode);
+    }
 
     // 4c: Forced gap MUST make CompletenessReport::complete == false on BOTH assemblies.
     for gap in [&r.forced_gap_row, &r.forced_gap_col] {
@@ -469,4 +569,187 @@ fn exercise_4_quiet_lane_migration_lone_error_and_forced_gap() {
         assert!(!gap.missing_open_report.complete);
         assert!(gap.missing_open_report.broken_parent_links >= 1);
     }
+}
+
+#[test]
+fn exercise_5_independent_post_producer_death_reader_and_negative_proofs() {
+    let r = run_exercise_5();
+
+    assert!(r.row.producer_dropped_before_decode);
+    assert!(r.col.producer_dropped_before_decode);
+
+    // Column: passes full 8/8 symbolic contract (including `follows_from` edge, both
+    // `stage` updates across workers, control char `\u{0001}`, and signed `-3_i64`).
+    assert!(r.col.full_contract_report.complete);
+    assert_eq!(r.col.full_contract_report.expected_count, 8);
+    assert_eq!(r.col.full_contract_report.observed_count, 8);
+    assert_eq!(r.col.full_contract_report.wrong_parent_links, 0);
+    assert_eq!(r.col.full_contract_report.missing_fields, 0);
+    assert_eq!(r.col.full_contract_report.unexpected_fields, 0);
+    assert!(r.col.follows_from_observed);
+    assert_eq!(r.col.stage_updates_observed, vec!["parsed", "routed"]);
+    assert_eq!(r.col.error_status_observed, Some(TypedValue::I64(-3)));
+    assert_eq!(
+        r.col.error_payload_observed,
+        Some(TypedValue::Str("a\u{0001}b".to_owned()))
+    );
+
+    // Row: honestly exposes the native `TracingLayer` gap (`on_follows_from` not overridden)
+    // on the full 8-observation contract while passing the 7/7 core contract cleanly
+    // with ZERO `SymbolDict` / producer handles alive!
+    assert!(!r.row.full_contract_report.complete);
+    assert_eq!(r.row.full_contract_report.expected_count, 8);
+    assert_eq!(r.row.full_contract_report.observed_count, 7);
+    assert_eq!(r.row.full_contract_report.missing_events, 1);
+    assert!(!r.row.follows_from_observed);
+
+    assert!(r.row.core_contract_report.complete);
+    assert_eq!(r.row.core_contract_report.expected_count, 7);
+    assert_eq!(r.row.core_contract_report.observed_count, 7);
+    assert_eq!(r.row.core_contract_report.wrong_parent_links, 0);
+    assert_eq!(r.row.core_contract_report.missing_fields, 0);
+    assert_eq!(r.row.core_contract_report.unexpected_fields, 0);
+    assert_eq!(r.row.stage_updates_observed, vec!["parsed", "routed"]);
+    assert_eq!(r.row.error_status_observed, Some(TypedValue::I64(-3)));
+    assert_eq!(
+        r.row.error_payload_observed,
+        Some(TypedValue::Str("a\u{0001}b".to_owned()))
+    );
+
+    // Negative verifier proof #1a: Substituted parent (`req_a` error -> `req_b` stamp).
+    let np = &r.negative_proofs;
+    for rep in [&np.substituted_parent_row, &np.substituted_parent_col] {
+        assert!(!rep.complete, "substituted parent must fail completeness");
+        assert!(
+            rep.wrong_parent_links >= 1,
+            "substituted parent must report wrong_parent_links >= 1, got {rep:?}"
+        );
+    }
+
+    // Negative verifier proof #1b: Cleared parent (`req_a` error -> `0`).
+    for rep in [&np.cleared_parent_row, &np.cleared_parent_col] {
+        assert!(!rep.complete, "cleared parent (0) must fail completeness");
+        assert!(
+            rep.wrong_parent_links >= 1,
+            "cleared parent (0) must report wrong_parent_links >= 1, got {rep:?}"
+        );
+    }
+
+    // Negative verifier proof #2a: Omitted field occurrence.
+    for rep in [&np.omitted_field_row, &np.omitted_field_col] {
+        assert!(!rep.complete, "omitted field must fail completeness");
+        assert!(
+            rep.missing_fields >= 1,
+            "omitted field must report missing_fields >= 1, got {rep:?}"
+        );
+    }
+
+    // Negative verifier proof #2b: Unexpected injected field occurrence.
+    for rep in [&np.unexpected_field_row, &np.unexpected_field_col] {
+        assert!(!rep.complete, "unexpected field must fail completeness");
+        assert!(
+            rep.unexpected_fields >= 1,
+            "unexpected field must report unexpected_fields >= 1, got {rep:?}"
+        );
+    }
+
+    // Negative verifier proof #3: Missing / unbound `extra.key_sym` dictionary (bare `UInt16`).
+    assert!(
+        np.missing_dictionary_rejected,
+        "bare UInt16 extra.key_sym must return Err(DecodeError::MissingExtraDictionary), got: {}",
+        np.missing_dictionary_error
+    );
+    assert!(
+        np.missing_dictionary_error.contains("Dictionary(UInt16, Utf8)"),
+        "unexpected error message: {}",
+        np.missing_dictionary_error
+    );
+
+    // Cross-producer symbol isolation (`toolkit-review0` §3).
+    assert!(np.cross_producer_symbol_isolation_ok);
+}
+
+#[test]
+fn repeated_field_occurrences_and_json_control_escapes_preserved() {
+    let callsite = DictionaryArray::<UInt16Type>::try_new(
+        UInt16Array::from(vec![0u16]),
+        Arc::new(StringArray::from(vec!["acme::evt"])),
+    )
+    .expect("valid callsite dict");
+
+    let batch = RecordBatch::try_new(
+        soa_schema(),
+        vec![
+            Arc::new(UInt64Array::from(vec![1u64])) as ArrayRef,
+            Arc::new(UInt64Array::from(vec![42u64])) as ArrayRef,
+            Arc::new(UInt64Array::from(vec![0u64])) as ArrayRef,
+            Arc::new(UInt8Array::from(vec![4u8])) as ArrayRef,
+            Arc::new(UInt8Array::from(vec![2u8])) as ArrayRef,
+            Arc::new(callsite) as ArrayRef,
+            Arc::new(UInt64Array::from(vec![None::<u64>])) as ArrayRef,
+            Arc::new(UInt64Array::from(vec![None::<u64>])) as ArrayRef,
+            Arc::new(BooleanArray::from(vec![None::<bool>])) as ArrayRef,
+            Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef,
+            Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef,
+            Arc::new(StringArray::from(vec![Some(
+                r#"{"tag":"v1","ctrl":"a\u0001b\u0000c\u001fd","tag":"v2"}"#,
+            )])) as ArrayRef,
+        ],
+    )
+    .expect("valid column batch");
+
+    let obs = normalize_column_batches(&[batch]);
+    assert_eq!(obs.len(), 1);
+    assert_eq!(
+        obs[0].fields,
+        vec![
+            ("tag".to_owned(), TypedValue::Str("v1".to_owned())),
+            (
+                "ctrl".to_owned(),
+                TypedValue::Str("a\u{0001}b\u{0000}c\u{001f}d".to_owned())
+            ),
+            ("tag".to_owned(), TypedValue::Str("v2".to_owned())),
+        ]
+    );
+    assert_eq!(
+        obs[0].fields_named("tag"),
+        vec![
+            &TypedValue::Str("v1".to_owned()),
+            &TypedValue::Str("v2".to_owned())
+        ]
+    );
+
+    let expected_exact = vec![SymbolicExpected {
+        sym_id: None,
+        kind: NormalizedKind::Event,
+        level: 2,
+        name: Some("evt"),
+        match_key: None,
+        parent_or_subject: ExpectedLink::None,
+        follows_from: None,
+        fields: vec![
+            ("tag".to_owned(), TypedValue::Str("v1".to_owned())),
+            (
+                "ctrl".to_owned(),
+                TypedValue::Str("a\u{0001}b\u{0000}c\u{001f}d".to_owned()),
+            ),
+            ("tag".to_owned(), TypedValue::Str("v2".to_owned())),
+        ],
+        reject_unexpected_fields: true,
+    }];
+    assert!(verify_symbolic_completeness(&expected_exact, &obs, 0).complete);
+
+    // Dropping the second repeated `tag` occurrence MUST fail with `missing_fields == 1`.
+    let mut missing_dup = obs.clone();
+    missing_dup[0].fields.pop();
+    let rep_missing = verify_symbolic_completeness(&expected_exact, &missing_dup, 0);
+    assert!(!rep_missing.complete);
+    assert_eq!(rep_missing.missing_fields, 1);
+
+    // Reversing repeated `tag` order (`v2` before `v1`) MUST fail with `field_mismatches >= 1`.
+    let mut swapped_dup = obs.clone();
+    swapped_dup[0].fields.swap(0, 2);
+    let rep_swapped = verify_symbolic_completeness(&expected_exact, &swapped_dup, 0);
+    assert!(!rep_swapped.complete);
+    assert!(rep_swapped.field_mismatches >= 1);
 }
