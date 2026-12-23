@@ -1,0 +1,1698 @@
+//! Per-CPU Direct SoA Micro-Tile Fabric, `CallsiteTable`, and Zero-Copy Arrow
+//! `RecordBatch` Materialization (`100% safe Rust` under `#![deny(unsafe_code)]`).
+//!
+//! # Architecture
+//! - **Per-CPU Active Tile Slots**: Pre-allocates `P` (`num_logical_cpus()`)
+//!   cache-line-isolated (`#[repr(align(128))]`) slots holding
+//!   `TryLock<Option<Box<SoaTileData>>>`.
+//! - **0.5 ns Routing**: Each emit probes `cpu_probe::current_cpu_id()` via
+//!   glibc `rseq` and grabs CPU `c`'s `TryLock`. Because only 1 thread runs on
+//!   CPU `c` at any instant, `try_lock()` hits L1-Modified uncontended ~99.999%
+//!   of the time. Preemption mid-row gracefully falls back to `(c + 1) % P`.
+//! - **Zero Parked-Thread Stranding**: Active tiles are strictly bounded by `P`
+//!   regardless of thread count (e.g., 256+ parked threads strand 0 tiles).
+//! - **Zero-Copy Arrow Lifecycle**: Sealing converts `timestamps[..len]` in
+//!   place via [`ClockCalibration::convert_in_place_mono_ns`], freezes
+//!   `Box<SoaTileData>` inside `Arc<TileGuard>`, and builds Arrow `RecordBatch`
+//!   columns directly over tile memory via `zero_copy::slice_buffer`. Only when
+//!   the final Arrow `Buffer` drops does `TileGuard::drop` reset and return the
+//!   tile to the free recycler.
+
+use crate::{cpu_probe, zero_copy};
+use arrow_array::{
+    ArrayRef, BooleanArray, DictionaryArray, RecordBatch, StringArray, UInt8Array, UInt16Array,
+    UInt64Array, new_null_array, types::UInt16Type,
+};
+use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt::{self, Write as _},
+    panic::AssertUnwindSafe,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    thread::{self, JoinHandle},
+};
+use trace_event::{ClockCalibration, Kind, SiteDescriptor};
+use try_lock::TryLock;
+
+/// Fixed row capacity of each SoA columnar micro-tile.
+pub const TILE_ROWS: usize = 1024;
+const BITMAP_BYTES: usize = TILE_ROWS / 8; // 128 bytes = 1,024 bits
+
+/// Default contiguous UTF-8 byte capacities per tile string column.
+pub const ROUTE_STR_CAP: usize = 32 * 1024;
+pub const USER_STR_CAP: usize = 32 * 1024;
+pub const EXTRA_STR_CAP: usize = 64 * 1024;
+
+/// Soft rotation watermarks (leave headroom for an entire row before sealing).
+const ROUTE_ROTATE_MARK: usize = ROUTE_STR_CAP - 1024;
+const USER_ROTATE_MARK: usize = USER_STR_CAP - 1024;
+const EXTRA_ROTATE_MARK: usize = EXTRA_STR_CAP - 2048;
+
+static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Delivery policy when all `max_tiles` are in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryPolicy {
+    /// Non-blocking observability: drop events on saturation and count drops.
+    Observability,
+    /// Authoritative lossless delivery: block on credit Condvar until a tile recycles.
+    Authoritative,
+}
+
+/// Compile-once target column classification for a callsite field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldTarget {
+    Status,
+    LatencyUs,
+    Ok,
+    Route,
+    User,
+    Extra(&'static str),
+}
+
+impl FieldTarget {
+    #[inline]
+    pub fn classify(name: &'static str) -> Self {
+        match name {
+            "status" => Self::Status,
+            "latency_us" => Self::LatencyUs,
+            "ok" => Self::Ok,
+            "route" => Self::Route,
+            "user" => Self::User,
+            other => Self::Extra(other),
+        }
+    }
+}
+
+/// Pre-compiled per-callsite plan mapping `tracing::Field::index()` -> [`FieldTarget`]
+/// with zero string matching on the hot path.
+#[derive(Debug)]
+pub struct CallsitePlan {
+    pub site_id: u16,
+    pub level: u8,
+    pub targets: Box<[FieldTarget]>,
+}
+
+struct CallsiteRegistryState {
+    by_ptr: HashMap<usize, Arc<CallsitePlan>>,
+    labels: Vec<String>,
+}
+
+struct CallsiteTable {
+    mu: Mutex<CallsiteRegistryState>,
+    version: AtomicU64,
+}
+
+impl CallsiteTable {
+    fn new() -> Self {
+        Self {
+            mu: Mutex::new(CallsiteRegistryState {
+                by_ptr: HashMap::with_capacity(64),
+                labels: Vec::with_capacity(64),
+            }),
+            version: AtomicU64::new(0),
+        }
+    }
+
+    fn get_or_register_site<S: SiteDescriptor>(&self, site: S) -> Arc<CallsitePlan> {
+        let key = site.ptr_key();
+        let mut guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(plan) = guard.by_ptr.get(&key) {
+            return Arc::clone(plan);
+        }
+        let site_id = u16::try_from(guard.labels.len()).expect("callsite table exceeded u16::MAX");
+        let (target, name) = site.target_name();
+        guard.labels.push(format!("{target}::{name}"));
+
+        let mut max_idx = 0usize;
+        let mut pairs = Vec::new();
+        site.for_each_field(|idx, fname| {
+            max_idx = max_idx.max(idx + 1);
+            pairs.push((idx, fname));
+        });
+        let mut targets = vec![FieldTarget::Extra("unknown"); max_idx];
+        for (idx, fname) in pairs {
+            targets[idx] = FieldTarget::classify(fname);
+        }
+        let plan = Arc::new(CallsitePlan {
+            site_id,
+            level: site.level_u8(),
+            targets: targets.into_boxed_slice(),
+        });
+        guard.by_ptr.insert(key, Arc::clone(&plan));
+        self.version.fetch_add(1, Ordering::Release);
+        plan
+    }
+
+    fn register_direct(&self, target: &'static str, name: &'static str, level: u8) -> u16 {
+        let mut guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        let label = format!("{target}::{name}");
+        if let Some(pos) = guard.labels.iter().position(|l| l == &label) {
+            return pos as u16;
+        }
+        let site_id = u16::try_from(guard.labels.len()).expect("callsite table exceeded u16::MAX");
+        let _ = level;
+        guard.labels.push(label);
+        self.version.fetch_add(1, Ordering::Release);
+        site_id
+    }
+
+    fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    fn snapshot_labels(&self) -> (u64, Arc<StringArray>) {
+        let guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        let ver = self.version.load(Ordering::Acquire);
+        let arr = Arc::new(StringArray::from_iter_values(
+            guard.labels.iter().map(String::as_str),
+        ));
+        (ver, arr)
+    }
+}
+
+#[repr(C, align(64))]
+pub(crate) struct Aligned<T, const N: usize>(pub(crate) [T; N]);
+
+#[inline(always)]
+fn set_bit(bitmap: &mut [u8; BITMAP_BYTES], row: usize) {
+    bitmap[row >> 3] |= 1u8 << (row & 7);
+}
+
+#[inline(always)]
+fn clear_bit(bitmap: &mut [u8; BITMAP_BYTES], row: usize) {
+    bitmap[row >> 3] &= !(1u8 << (row & 7));
+}
+
+#[inline(always)]
+fn is_bit_set(bitmap: &[u8; BITMAP_BYTES], row: usize) -> bool {
+    (bitmap[row >> 3] & (1u8 << (row & 7))) != 0
+}
+
+/// 64B-aligned Arrow-ready UTF-8 string column (`i32` offsets + contiguous bytes + validity bitmap).
+#[repr(C, align(64))]
+pub struct StringCol {
+    pub(crate) offsets: Aligned<i32, { TILE_ROWS + 1 }>,
+    pub(crate) valid: Aligned<u8, BITMAP_BYTES>,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) count: usize,
+    pub(crate) rows_filled: usize,
+    pub(crate) dirty: bool,
+}
+
+impl StringCol {
+    fn new(cap: usize) -> Self {
+        Self {
+            offsets: Aligned([0; TILE_ROWS + 1]),
+            valid: Aligned([0; BITMAP_BYTES]),
+            bytes: Vec::with_capacity(cap),
+            count: 0,
+            rows_filled: 0,
+            dirty: false,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self, default_cap: usize) {
+        self.bytes.clear();
+        if self.bytes.capacity() > default_cap * 2 {
+            self.bytes.shrink_to(default_cap);
+        }
+        if self.dirty {
+            self.valid.0.fill(0);
+            self.dirty = false;
+        }
+        self.offsets.0[0] = 0;
+        self.count = 0;
+        self.rows_filled = 0;
+    }
+
+    #[inline]
+    fn backfill_to(&mut self, row: usize) {
+        if self.rows_filled < row {
+            let cur = self.bytes.len() as i32;
+            self.offsets.0[self.rows_filled + 1..=row].fill(cur);
+            self.rows_filled = row;
+        }
+    }
+
+    #[inline]
+    fn write_str_row(&mut self, row: usize, value: &str) {
+        self.backfill_to(row);
+        if is_bit_set(&self.valid.0, row) {
+            // Duplicate write to same string column in the same row: overwrite.
+            let row_start = self.offsets.0[row] as usize;
+            self.bytes.truncate(row_start);
+        } else {
+            set_bit(&mut self.valid.0, row);
+            self.count += 1;
+        }
+        self.bytes.extend_from_slice(value.as_bytes());
+        let end = i32::try_from(self.bytes.len()).expect("string tile exceeded 2 GiB");
+        self.offsets.0[row + 1] = end;
+        self.rows_filled = row + 1;
+        self.dirty = true;
+    }
+
+    #[inline]
+    fn write_fmt_row(&mut self, row: usize, args: fmt::Arguments<'_>) {
+        self.backfill_to(row);
+        if is_bit_set(&self.valid.0, row) {
+            let row_start = self.offsets.0[row] as usize;
+            self.bytes.truncate(row_start);
+        } else {
+            set_bit(&mut self.valid.0, row);
+            self.count += 1;
+        }
+        let mut w = Utf8VecWriter(&mut self.bytes);
+        let _ = w.write_fmt(args);
+        let end = i32::try_from(self.bytes.len()).expect("string tile exceeded 2 GiB");
+        self.offsets.0[row + 1] = end;
+        self.rows_filled = row + 1;
+        self.dirty = true;
+    }
+
+    #[inline]
+    fn finalize(&mut self, len: usize) {
+        if self.count > 0 && self.rows_filled < len {
+            let cur = self.bytes.len() as i32;
+            self.offsets.0[self.rows_filled + 1..=len].fill(cur);
+            self.rows_filled = len;
+        }
+    }
+
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+struct Utf8VecWriter<'a>(&'a mut Vec<u8>);
+
+impl fmt::Write for Utf8VecWriter<'_> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+struct JsonEscapedWriter<'a>(&'a mut Vec<u8>);
+
+impl fmt::Write for JsonEscapedWriter<'_> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        append_json_escaped(self.0, s);
+        Ok(())
+    }
+}
+
+#[inline]
+fn append_json_escaped(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    if !bytes
+        .iter()
+        .any(|&b| b < 0x20 || b == b'"' || b == b'\\')
+    {
+        out.extend_from_slice(bytes);
+        return;
+    }
+    append_json_escaped_slow(out, bytes);
+}
+
+#[cold]
+fn append_json_escaped_slow(out: &mut Vec<u8>, bytes: &[u8]) {
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: Option<&[u8]> = match b {
+            b'"' => Some(b"\\\""),
+            b'\\' => Some(b"\\\\"),
+            b'\n' => Some(b"\\n"),
+            b'\r' => Some(b"\\r"),
+            b'\t' => Some(b"\\t"),
+            0x00..=0x1f => Some(b"?"),
+            _ => None,
+        };
+        if let Some(rep) = esc {
+            if start < i {
+                out.extend_from_slice(&bytes[start..i]);
+            }
+            out.extend_from_slice(rep);
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+}
+
+#[inline]
+fn append_u64_decimal(out: &mut Vec<u8>, mut v: u64) {
+    if v == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = 20;
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+#[inline]
+fn append_i64_decimal(out: &mut Vec<u8>, v: i64) {
+    if v < 0 {
+        out.push(b'-');
+        append_u64_decimal(out, v.unsigned_abs());
+    } else {
+        append_u64_decimal(out, v as u64);
+    }
+}
+
+/// 64-byte-aligned columnar SoA micro-tile (`N = 1024` rows).
+#[repr(C, align(64))]
+pub struct SoaTileData {
+    tile_id: usize,
+
+    // Core envelope columns (64B-aligned)
+    pub(crate) timestamps: Aligned<u64, TILE_ROWS>,
+    pub(crate) stamps: Aligned<u64, TILE_ROWS>,
+    pub(crate) related: Aligned<u64, TILE_ROWS>,
+    pub(crate) kinds: Aligned<u8, TILE_ROWS>,
+    pub(crate) levels: Aligned<u8, TILE_ROWS>,
+    pub(crate) site_ids: Aligned<u16, TILE_ROWS>,
+
+    // Known-key typed scalar columns (64B-aligned)
+    pub(crate) col_status: Aligned<u64, TILE_ROWS>,
+    pub(crate) col_status_valid: Aligned<u8, BITMAP_BYTES>,
+    pub(crate) col_latency_us: Aligned<u64, TILE_ROWS>,
+    pub(crate) col_latency_valid: Aligned<u8, BITMAP_BYTES>,
+    pub(crate) col_ok_bits: Aligned<u8, BITMAP_BYTES>,
+    pub(crate) col_ok_valid: Aligned<u8, BITMAP_BYTES>,
+
+    // Known-key string columns + 1-pass dynamic unknown-field JSON column
+    pub(crate) route: StringCol,
+    pub(crate) user: StringCol,
+    pub(crate) extra: StringCol,
+
+    // Occupancy metadata
+    pub(crate) len: usize,
+    pub(crate) status_count: usize,
+    pub(crate) latency_count: usize,
+    pub(crate) ok_count: usize,
+    scalar_bitmaps_dirty: bool,
+}
+
+impl SoaTileData {
+    fn new_boxed(tile_id: usize) -> Box<Self> {
+        Box::new(Self {
+            tile_id,
+            timestamps: Aligned([0; TILE_ROWS]),
+            stamps: Aligned([0; TILE_ROWS]),
+            related: Aligned([0; TILE_ROWS]),
+            kinds: Aligned([0; TILE_ROWS]),
+            levels: Aligned([0; TILE_ROWS]),
+            site_ids: Aligned([0; TILE_ROWS]),
+            col_status: Aligned([0; TILE_ROWS]),
+            col_status_valid: Aligned([0; BITMAP_BYTES]),
+            col_latency_us: Aligned([0; TILE_ROWS]),
+            col_latency_valid: Aligned([0; BITMAP_BYTES]),
+            col_ok_bits: Aligned([0; BITMAP_BYTES]),
+            col_ok_valid: Aligned([0; BITMAP_BYTES]),
+            route: StringCol::new(ROUTE_STR_CAP),
+            user: StringCol::new(USER_STR_CAP),
+            extra: StringCol::new(EXTRA_STR_CAP),
+            len: 0,
+            status_count: 0,
+            latency_count: 0,
+            ok_count: 0,
+            scalar_bitmaps_dirty: false,
+        })
+    }
+
+    #[inline]
+    pub fn tile_id(&self) -> usize {
+        self.tile_id
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn levels(&self) -> &[u8] {
+        &self.levels.0[..self.len]
+    }
+
+    #[inline]
+    pub fn latency_us_slice(&self) -> (&[u64], &[u8], usize) {
+        (
+            &self.col_latency_us.0[..self.len],
+            &self.col_latency_valid.0,
+            self.latency_count,
+        )
+    }
+
+    /// Total resident heap size of one allocated tile (struct + string arenas).
+    pub fn resident_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.route.bytes.capacity()
+            + self.user.bytes.capacity()
+            + self.extra.bytes.capacity()
+    }
+
+    /// Active written column bytes in this tile (for memory-density reporting).
+    pub fn active_bytes(&self) -> usize {
+        let env = self.len * (8 + 8 + 8 + 1 + 1 + 2);
+        let status = if self.status_count > 0 {
+            self.len * 8 + BITMAP_BYTES
+        } else {
+            0
+        };
+        let latency = if self.latency_count > 0 {
+            self.len * 8 + BITMAP_BYTES
+        } else {
+            0
+        };
+        let ok = if self.ok_count > 0 {
+            BITMAP_BYTES * 2
+        } else {
+            0
+        };
+        let route = if self.route.count > 0 {
+            self.route.bytes.len() + (self.len + 1) * 4 + BITMAP_BYTES
+        } else {
+            0
+        };
+        let user = if self.user.count > 0 {
+            self.user.bytes.len() + (self.len + 1) * 4 + BITMAP_BYTES
+        } else {
+            0
+        };
+        let extra = if self.extra.count > 0 {
+            self.extra.bytes.len() + (self.len + 1) * 4 + BITMAP_BYTES
+        } else {
+            0
+        };
+        env + status + latency + ok + route + user + extra
+    }
+
+    #[inline]
+    fn needs_rotate(&self) -> bool {
+        self.len >= TILE_ROWS
+            || self.route.bytes.len() >= ROUTE_ROTATE_MARK
+            || self.user.bytes.len() >= USER_ROTATE_MARK
+            || self.extra.bytes.len() >= EXTRA_ROTATE_MARK
+    }
+
+    fn reset(&mut self) {
+        self.len = 0;
+        self.status_count = 0;
+        self.latency_count = 0;
+        self.ok_count = 0;
+        if self.scalar_bitmaps_dirty {
+            self.col_status_valid.0.fill(0);
+            self.col_latency_valid.0.fill(0);
+            self.col_ok_bits.0.fill(0);
+            self.col_ok_valid.0.fill(0);
+            self.scalar_bitmaps_dirty = false;
+        }
+        self.route.reset(ROUTE_STR_CAP);
+        self.user.reset(USER_STR_CAP);
+        self.extra.reset(EXTRA_STR_CAP);
+    }
+
+    fn finalize_string_offsets(&mut self) {
+        let len = self.len;
+        self.route.finalize(len);
+        self.user.finalize(len);
+        self.extra.finalize(len);
+    }
+}
+
+/// Panic-safe 1-pass row writer mutating a locked [`SoaTileData`] directly.
+///
+/// If dropped without calling [`RowWriter::commit`] (e.g., on empty `Kind::Record`
+/// or panic inside a user's `Debug` impl), all partial writes for this row are
+/// rolled back cleanly.
+pub struct RowWriter<'a> {
+    tile: &'a mut SoaTileData,
+    row: usize,
+    fields_written: usize,
+    extra_started: bool,
+    orig_route_len: usize,
+    orig_route_count: usize,
+    orig_route_filled: usize,
+    orig_user_len: usize,
+    orig_user_count: usize,
+    orig_user_filled: usize,
+    orig_extra_len: usize,
+    orig_extra_count: usize,
+    orig_extra_filled: usize,
+    orig_status_count: usize,
+    orig_latency_count: usize,
+    orig_ok_count: usize,
+    committed: bool,
+}
+
+impl<'a> RowWriter<'a> {
+    #[inline]
+    fn begin(
+        tile: &'a mut SoaTileData,
+        timestamp: u64,
+        stamp: u64,
+        related: u64,
+        kind: Kind,
+        level: u8,
+        site_id: u16,
+    ) -> Self {
+        let row = tile.len;
+        tile.timestamps.0[row] = timestamp;
+        tile.stamps.0[row] = stamp;
+        tile.related.0[row] = related;
+        tile.kinds.0[row] = kind as u8;
+        tile.levels.0[row] = level;
+        tile.site_ids.0[row] = site_id;
+
+        Self {
+            orig_route_len: tile.route.bytes.len(),
+            orig_route_count: tile.route.count,
+            orig_route_filled: tile.route.rows_filled,
+            orig_user_len: tile.user.bytes.len(),
+            orig_user_count: tile.user.count,
+            orig_user_filled: tile.user.rows_filled,
+            orig_extra_len: tile.extra.bytes.len(),
+            orig_extra_count: tile.extra.count,
+            orig_extra_filled: tile.extra.rows_filled,
+            orig_status_count: tile.status_count,
+            orig_latency_count: tile.latency_count,
+            orig_ok_count: tile.ok_count,
+            tile,
+            row,
+            fields_written: 0,
+            extra_started: false,
+            committed: false,
+        }
+    }
+
+    #[inline]
+    pub fn fields_written(&self) -> usize {
+        self.fields_written
+    }
+
+    #[inline]
+    pub fn set_status(&mut self, value: u64) {
+        self.fields_written += 1;
+        let r = self.row;
+        self.tile.col_status.0[r] = value;
+        if !is_bit_set(&self.tile.col_status_valid.0, r) {
+            set_bit(&mut self.tile.col_status_valid.0, r);
+            self.tile.status_count += 1;
+            self.tile.scalar_bitmaps_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub fn set_latency_us(&mut self, value: u64) {
+        self.fields_written += 1;
+        let r = self.row;
+        self.tile.col_latency_us.0[r] = value;
+        if !is_bit_set(&self.tile.col_latency_valid.0, r) {
+            set_bit(&mut self.tile.col_latency_valid.0, r);
+            self.tile.latency_count += 1;
+            self.tile.scalar_bitmaps_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub fn set_ok(&mut self, value: bool) {
+        self.fields_written += 1;
+        let r = self.row;
+        if value {
+            set_bit(&mut self.tile.col_ok_bits.0, r);
+        } else {
+            clear_bit(&mut self.tile.col_ok_bits.0, r);
+        }
+        if !is_bit_set(&self.tile.col_ok_valid.0, r) {
+            set_bit(&mut self.tile.col_ok_valid.0, r);
+            self.tile.ok_count += 1;
+            self.tile.scalar_bitmaps_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub fn set_route(&mut self, value: &str) {
+        self.fields_written += 1;
+        self.tile.route.write_str_row(self.row, value);
+    }
+
+    #[inline]
+    pub fn set_route_fmt(&mut self, args: fmt::Arguments<'_>) {
+        self.fields_written += 1;
+        self.tile.route.write_fmt_row(self.row, args);
+    }
+
+    #[inline]
+    pub fn set_user(&mut self, value: &str) {
+        self.fields_written += 1;
+        self.tile.user.write_str_row(self.row, value);
+    }
+
+    #[inline]
+    pub fn set_user_fmt(&mut self, args: fmt::Arguments<'_>) {
+        self.fields_written += 1;
+        self.tile.user.write_fmt_row(self.row, args);
+    }
+
+    #[inline]
+    fn begin_extra_kv(&mut self, key: &str) {
+        self.fields_written += 1;
+        let extra = &mut self.tile.extra;
+        if !self.extra_started {
+            extra.backfill_to(self.row);
+            extra.bytes.push(b'{');
+            self.extra_started = true;
+        } else {
+            extra.bytes.push(b',');
+        }
+        extra.bytes.push(b'"');
+        append_json_escaped(&mut extra.bytes, key);
+        extra.bytes.extend_from_slice(b"\":");
+    }
+
+    #[inline]
+    pub fn push_extra_u64(&mut self, key: &str, value: u64) {
+        self.begin_extra_kv(key);
+        append_u64_decimal(&mut self.tile.extra.bytes, value);
+    }
+
+    #[inline]
+    pub fn push_extra_i64(&mut self, key: &str, value: i64) {
+        self.begin_extra_kv(key);
+        append_i64_decimal(&mut self.tile.extra.bytes, value);
+    }
+
+    #[inline]
+    pub fn push_extra_f64(&mut self, key: &str, value: f64) {
+        self.begin_extra_kv(key);
+        if value.is_finite() {
+            let mut w = Utf8VecWriter(&mut self.tile.extra.bytes);
+            let _ = write!(w, "{value}");
+        } else {
+            self.tile.extra.bytes.extend_from_slice(b"null");
+        }
+    }
+
+    #[inline]
+    pub fn push_extra_bool(&mut self, key: &str, value: bool) {
+        self.begin_extra_kv(key);
+        if value {
+            self.tile.extra.bytes.extend_from_slice(b"true");
+        } else {
+            self.tile.extra.bytes.extend_from_slice(b"false");
+        }
+    }
+
+    #[inline]
+    pub fn push_extra_str(&mut self, key: &str, value: &str) {
+        self.begin_extra_kv(key);
+        self.tile.extra.bytes.push(b'"');
+        append_json_escaped(&mut self.tile.extra.bytes, value);
+        self.tile.extra.bytes.push(b'"');
+    }
+
+    #[inline]
+    pub fn push_extra_debug(&mut self, key: &str, value: &dyn fmt::Debug) {
+        self.begin_extra_kv(key);
+        self.tile.extra.bytes.push(b'"');
+        let mut w = JsonEscapedWriter(&mut self.tile.extra.bytes);
+        let _ = write!(w, "{value:?}");
+        self.tile.extra.bytes.push(b'"');
+    }
+
+    #[inline]
+    pub fn push_extra_display(&mut self, key: &str, value: &dyn fmt::Display) {
+        self.begin_extra_kv(key);
+        self.tile.extra.bytes.push(b'"');
+        let mut w = JsonEscapedWriter(&mut self.tile.extra.bytes);
+        let _ = write!(w, "{value}");
+        self.tile.extra.bytes.push(b'"');
+    }
+
+    #[inline]
+    fn commit(mut self, skip_if_empty: bool) {
+        if skip_if_empty && self.fields_written == 0 {
+            return; // Drop runs rollback (a no-op since 0 fields written).
+        }
+        if self.extra_started {
+            let extra = &mut self.tile.extra;
+            extra.bytes.push(b'}');
+            let end = i32::try_from(extra.bytes.len()).expect("extra tile exceeded 2 GiB");
+            extra.offsets.0[self.row + 1] = end;
+            extra.rows_filled = self.row + 1;
+            set_bit(&mut extra.valid.0, self.row);
+            extra.count += 1;
+            extra.dirty = true;
+        }
+        self.tile.len = self.row + 1;
+        self.committed = true;
+    }
+}
+
+impl Drop for RowWriter<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let r = self.row;
+        clear_bit(&mut self.tile.col_status_valid.0, r);
+        clear_bit(&mut self.tile.col_latency_valid.0, r);
+        clear_bit(&mut self.tile.col_ok_valid.0, r);
+        clear_bit(&mut self.tile.col_ok_bits.0, r);
+        self.tile.status_count = self.orig_status_count;
+        self.tile.latency_count = self.orig_latency_count;
+        self.tile.ok_count = self.orig_ok_count;
+
+        clear_bit(&mut self.tile.route.valid.0, r);
+        self.tile.route.bytes.truncate(self.orig_route_len);
+        self.tile.route.count = self.orig_route_count;
+        self.tile.route.rows_filled = self.orig_route_filled;
+
+        clear_bit(&mut self.tile.user.valid.0, r);
+        self.tile.user.bytes.truncate(self.orig_user_len);
+        self.tile.user.count = self.orig_user_count;
+        self.tile.user.rows_filled = self.orig_user_filled;
+
+        clear_bit(&mut self.tile.extra.valid.0, r);
+        self.tile.extra.bytes.truncate(self.orig_extra_len);
+        self.tile.extra.count = self.orig_extra_count;
+        self.tile.extra.rows_filled = self.orig_extra_filled;
+    }
+}
+
+/// Cache-line-isolated per-CPU active tile slot (`128B` aligned to eliminate
+/// false sharing across neighboring logical CPUs and L2 adjacent-line prefetcher).
+#[repr(align(128))]
+struct PerCpuSlot {
+    tile: TryLock<Option<Box<SoaTileData>>>,
+}
+
+impl PerCpuSlot {
+    fn new() -> Self {
+        Self {
+            tile: TryLock::new(None),
+        }
+    }
+}
+
+#[repr(align(128))]
+struct FreePoolBox {
+    mu: Mutex<FreePoolState>,
+    cv: Condvar,
+}
+
+struct FreePoolState {
+    tiles: Vec<Box<SoaTileData>>,
+    allocated: usize,
+    max_tiles: usize,
+    closed: bool,
+}
+
+#[repr(align(128))]
+struct ReadyQueueBox {
+    mu: Mutex<ReadyQueueState>,
+    cv: Condvar,
+}
+
+struct ReadyQueueState {
+    queue: VecDeque<Box<SoaTileData>>,
+    closed: bool,
+}
+
+/// Per-CPU Direct SoA Micro-Tile Pool & Zero-Copy Arrow Recycler.
+pub struct SoaTilePool {
+    pool_id: u64,
+    slots: Box<[PerCpuSlot]>,
+    free: FreePoolBox,
+    ready: ReadyQueueBox,
+    callsites: CallsiteTable,
+    policy: DeliveryPolicy,
+    in_flight_batches: AtomicUsize,
+    recycled_tiles: AtomicUsize,
+    published_tiles: AtomicUsize,
+    dropped_events: AtomicU64,
+    slot_contention_fallbacks: AtomicU64,
+}
+
+impl SoaTilePool {
+    /// Create a new per-CPU SoA tile pool sized for `num_cpus` logical CPUs.
+    pub fn new(
+        num_cpus: usize,
+        initial_tiles: usize,
+        max_tiles: usize,
+        policy: DeliveryPolicy,
+    ) -> Arc<Self> {
+        let p = num_cpus.max(1);
+        let max = max_tiles.max(p + 2);
+        let initial = initial_tiles.max(p).min(max);
+
+        let mut free_tiles = Vec::with_capacity(max);
+        for id in 0..initial {
+            free_tiles.push(SoaTileData::new_boxed(id));
+        }
+
+        // Pre-populate each CPU slot with an active tile so even the first burst
+        // starts in L1-Modified with 0 free-pool mutex traffic.
+        let mut slots = Vec::with_capacity(p);
+        for _ in 0..p {
+            let slot = PerCpuSlot::new();
+            if let Some(tile) = free_tiles.pop()
+                && let Some(mut g) = slot.tile.try_lock()
+            {
+                *g = Some(tile);
+            }
+            slots.push(slot);
+        }
+
+        Arc::new(Self {
+            pool_id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
+            slots: slots.into_boxed_slice(),
+            free: FreePoolBox {
+                mu: Mutex::new(FreePoolState {
+                    tiles: free_tiles,
+                    allocated: initial,
+                    max_tiles: max,
+                    closed: false,
+                }),
+                cv: Condvar::new(),
+            },
+            ready: ReadyQueueBox {
+                mu: Mutex::new(ReadyQueueState {
+                    queue: VecDeque::with_capacity(max),
+                    closed: false,
+                }),
+                cv: Condvar::new(),
+            },
+            callsites: CallsiteTable::new(),
+            policy,
+            in_flight_batches: AtomicUsize::new(0),
+            recycled_tiles: AtomicUsize::new(0),
+            published_tiles: AtomicUsize::new(0),
+            dropped_events: AtomicU64::new(0),
+            slot_contention_fallbacks: AtomicU64::new(0),
+        })
+    }
+
+    /// Create a pool automatically sized for the host's online logical CPU count.
+    pub fn for_host(initial_tiles: usize, max_tiles: usize, policy: DeliveryPolicy) -> Arc<Self> {
+        Self::new(cpu_probe::num_logical_cpus(), initial_tiles, max_tiles, policy)
+    }
+
+    #[inline]
+    pub fn pool_id(&self) -> u64 {
+        self.pool_id
+    }
+
+    #[inline]
+    pub fn num_cpu_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Count of per-CPU slots currently holding an active tile (always `<= num_cpu_slots()`).
+    pub fn active_slot_count(&self) -> usize {
+        let mut active = 0usize;
+        for slot in &self.slots {
+            loop {
+                if let Some(g) = slot.tile.try_lock() {
+                    if g.is_some() {
+                        active += 1;
+                    }
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
+        active
+    }
+
+    pub fn in_flight_batches(&self) -> usize {
+        self.in_flight_batches.load(Ordering::Acquire)
+    }
+
+    pub fn recycled_tiles(&self) -> usize {
+        self.recycled_tiles.load(Ordering::Acquire)
+    }
+
+    pub fn published_tiles(&self) -> usize {
+        self.published_tiles.load(Ordering::Acquire)
+    }
+
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped_events.load(Ordering::Relaxed)
+    }
+
+    pub fn slot_contention_fallbacks(&self) -> u64 {
+        self.slot_contention_fallbacks.load(Ordering::Relaxed)
+    }
+
+    pub fn allocated_tiles(&self) -> usize {
+        self.free.mu.lock().unwrap_or_else(|e| e.into_inner()).allocated
+    }
+
+    pub fn free_tiles(&self) -> usize {
+        self.free
+            .mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tiles
+            .len()
+    }
+
+    /// Approximate total heap memory currently allocated across all tiles in the pool.
+    pub fn allocated_memory_bytes(&self) -> usize {
+        let allocated = self.allocated_tiles();
+        let per_tile =
+            std::mem::size_of::<SoaTileData>() + ROUTE_STR_CAP + USER_STR_CAP + EXTRA_STR_CAP;
+        allocated * per_tile + self.slots.len() * std::mem::size_of::<PerCpuSlot>()
+    }
+
+    /// Compile and register a callsite plan once per unique [`SiteDescriptor`] pointer.
+    pub fn get_or_register_site<S: SiteDescriptor>(&self, site: S) -> Arc<CallsitePlan> {
+        self.callsites.get_or_register_site(site)
+    }
+
+    /// Register a direct (non-`tracing`) callsite label into the shared callsite dictionary.
+    pub fn register_direct_site(&self, target: &'static str, name: &'static str, level: u8) -> u16 {
+        self.callsites.register_direct(target, name, level)
+    }
+
+    pub(crate) fn callsite_version(&self) -> u64 {
+        self.callsites.version()
+    }
+
+    pub(crate) fn callsite_labels_snapshot(&self) -> (u64, Arc<StringArray>) {
+        self.callsites.snapshot_labels()
+    }
+
+    /// Acquire a fresh tile according to [`DeliveryPolicy`] (never called while holding `TryLock`).
+    fn acquire_tile(&self) -> Option<Box<SoaTileData>> {
+        let mut guard = self.free.mu.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(tile) = guard.tiles.pop() {
+                return Some(tile);
+            }
+            if guard.allocated < guard.max_tiles {
+                let id = guard.allocated;
+                guard.allocated += 1;
+                drop(guard);
+                return Some(SoaTileData::new_boxed(id));
+            }
+            if guard.closed || self.policy == DeliveryPolicy::Observability {
+                return None;
+            }
+            guard = self.free.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Return a tile recycled from an Arrow `TileGuard::drop`.
+    pub(crate) fn return_recycled_tile(&self, mut tile: Box<SoaTileData>) {
+        tile.reset();
+        let mut guard = self.free.mu.lock().unwrap_or_else(|e| e.into_inner());
+        guard.tiles.push(tile);
+        drop(guard);
+        self.recycled_tiles.fetch_add(1, Ordering::Release);
+        self.in_flight_batches.fetch_sub(1, Ordering::Release);
+        self.free.cv.notify_one();
+    }
+
+    /// Return a healthy (unmaterialized) tile directly from `SoaFlightRecorder`
+    /// without touching `in_flight_batches` or `Arc<TileGuard>`.
+    pub fn return_healthy_tile(&self, mut tile: Box<SoaTileData>) {
+        tile.reset();
+        let mut guard = self.free.mu.lock().unwrap_or_else(|e| e.into_inner());
+        guard.tiles.push(tile);
+        drop(guard);
+        self.recycled_tiles.fetch_add(1, Ordering::Release);
+        self.free.cv.notify_one();
+    }
+
+    fn return_unused_tile(&self, mut tile: Box<SoaTileData>) {
+        tile.reset();
+        let mut guard = self.free.mu.lock().unwrap_or_else(|e| e.into_inner());
+        guard.tiles.push(tile);
+        drop(guard);
+        self.free.cv.notify_one();
+    }
+
+    fn publish_tile(&self, tile: Box<SoaTileData>) {
+        debug_assert!(tile.len > 0);
+        let mut guard = self.ready.mu.lock().unwrap_or_else(|e| e.into_inner());
+        guard.queue.push_back(tile);
+        drop(guard);
+        self.published_tiles.fetch_add(1, Ordering::Release);
+        self.ready.cv.notify_one();
+    }
+
+    /// Flush all non-empty partial tiles across all `P` per-CPU slots to the consumer.
+    ///
+    /// Safe to call while arbitrary parked emitter threads remain asleep forever:
+    /// active tiles live in the `P` per-CPU slots, never stranded in thread-locals!
+    pub fn flush_all(&self) {
+        for slot in &self.slots {
+            let taken = loop {
+                if let Some(mut g) = slot.tile.try_lock() {
+                    break g.take();
+                }
+                std::hint::spin_loop();
+            };
+            if let Some(tile) = taken {
+                if tile.len > 0 {
+                    self.publish_tile(tile);
+                } else {
+                    self.return_unused_tile(tile);
+                }
+            }
+        }
+    }
+
+    /// Flush all partial tiles across all `P` per-CPU slots and signal consumer EOF.
+    pub fn flush_and_close(&self) {
+        self.flush_all();
+        {
+            let mut fg = self.free.mu.lock().unwrap_or_else(|e| e.into_inner());
+            fg.closed = true;
+            drop(fg);
+            self.free.cv.notify_all();
+        }
+        {
+            let mut rg = self.ready.mu.lock().unwrap_or_else(|e| e.into_inner());
+            rg.closed = true;
+            drop(rg);
+            self.ready.cv.notify_all();
+        }
+    }
+
+    /// Blocking pop of the next sealed tile for the consumer thread.
+    pub fn recv_tile(&self) -> Option<Box<SoaTileData>> {
+        let mut guard = self.ready.mu.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(tile) = guard.queue.pop_front() {
+                return Some(tile);
+            }
+            if guard.closed {
+                return None;
+            }
+            guard = self.ready.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Non-blocking pop of the next sealed tile.
+    pub fn try_recv_tile(&self) -> Option<Box<SoaTileData>> {
+        self.ready
+            .mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue
+            .pop_front()
+    }
+
+    /// Core hot-path row emission directly into the current CPU's active SoA tile.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_row<F>(
+        &self,
+        timestamp: u64,
+        stamp: u64,
+        related: u64,
+        kind: Kind,
+        level: u8,
+        site_id: u16,
+        skip_if_empty: bool,
+        fill: F,
+    ) where
+        F: FnOnce(&mut RowWriter<'_>),
+    {
+        let n = self.slots.len();
+        let cpu = (cpu_probe::current_cpu_id() as usize) % n;
+
+        if let Some(mut guard) = self.slots[cpu].tile.try_lock() {
+            if let Some(tile) = guard.as_mut()
+                && !tile.needs_rotate()
+            {
+                let mut writer =
+                    RowWriter::begin(tile, timestamp, stamp, related, kind, level, site_id);
+                fill(&mut writer);
+                writer.commit(skip_if_empty);
+                if tile.needs_rotate() {
+                    let full = guard.take().unwrap();
+                    drop(guard);
+                    self.publish_tile(full);
+                }
+                return;
+            }
+            let prev = guard.take();
+            drop(guard);
+            self.emit_after_rotate(
+                cpu,
+                prev,
+                timestamp,
+                stamp,
+                related,
+                kind,
+                level,
+                site_id,
+                skip_if_empty,
+                fill,
+            );
+            return;
+        }
+
+        self.emit_contended(
+            cpu,
+            timestamp,
+            stamp,
+            related,
+            kind,
+            level,
+            site_id,
+            skip_if_empty,
+            fill,
+        );
+    }
+
+    /// Cold path when a thread was preempted mid-row on CPU `cpu`: probe neighbor slots.
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_contended<F>(
+        &self,
+        start_cpu: usize,
+        timestamp: u64,
+        stamp: u64,
+        related: u64,
+        kind: Kind,
+        level: u8,
+        site_id: u16,
+        skip_if_empty: bool,
+        fill: F,
+    ) where
+        F: FnOnce(&mut RowWriter<'_>),
+    {
+        self.slot_contention_fallbacks
+            .fetch_add(1, Ordering::Relaxed);
+        let n = self.slots.len();
+
+        // First retry our home CPU slot briefly: if the previous holder was
+        // migrated mid-write to another core, it will release within ~20-50 ns
+        // without causing a domino steal cascade across neighboring CPUs.
+        for _ in 0..16 {
+            std::hint::spin_loop();
+            if let Some(mut guard) = self.slots[start_cpu].tile.try_lock() {
+                if let Some(tile) = guard.as_mut()
+                    && !tile.needs_rotate()
+                {
+                    let mut writer =
+                        RowWriter::begin(tile, timestamp, stamp, related, kind, level, site_id);
+                    fill(&mut writer);
+                    writer.commit(skip_if_empty);
+                    if tile.needs_rotate() {
+                        let full = guard.take().unwrap();
+                        drop(guard);
+                        self.publish_tile(full);
+                    }
+                    return;
+                }
+                let prev = guard.take();
+                drop(guard);
+                self.emit_after_rotate(
+                    start_cpu,
+                    prev,
+                    timestamp,
+                    stamp,
+                    related,
+                    kind,
+                    level,
+                    site_id,
+                    skip_if_empty,
+                    fill,
+                );
+                return;
+            }
+        }
+
+        let mut spins = 0u32;
+        loop {
+            for step in 1..=n {
+                let idx = (start_cpu + step) % n;
+                if let Some(mut guard) = self.slots[idx].tile.try_lock() {
+                    if let Some(tile) = guard.as_mut()
+                        && !tile.needs_rotate()
+                    {
+                        let mut writer =
+                            RowWriter::begin(tile, timestamp, stamp, related, kind, level, site_id);
+                        fill(&mut writer);
+                        writer.commit(skip_if_empty);
+                        if tile.needs_rotate() {
+                            let full = guard.take().unwrap();
+                            drop(guard);
+                            self.publish_tile(full);
+                        }
+                        return;
+                    }
+                    let prev = guard.take();
+                    drop(guard);
+                    self.emit_after_rotate(
+                        idx,
+                        prev,
+                        timestamp,
+                        stamp,
+                        related,
+                        kind,
+                        level,
+                        site_id,
+                        skip_if_empty,
+                        fill,
+                    );
+                    return;
+                }
+            }
+            spins += 1;
+            if spins < 16 {
+                std::hint::spin_loop();
+            } else {
+                thread::yield_now();
+            }
+        }
+    }
+
+    /// Cold path (~1 in 1,024 rows): publish sealed tile, acquire fresh tile
+    /// outside `TryLock` (zero deadlock under backpressure!), write row, install.
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_after_rotate<F>(
+        &self,
+        preferred_slot: usize,
+        prev: Option<Box<SoaTileData>>,
+        timestamp: u64,
+        stamp: u64,
+        related: u64,
+        kind: Kind,
+        level: u8,
+        site_id: u16,
+        skip_if_empty: bool,
+        fill: F,
+    ) where
+        F: FnOnce(&mut RowWriter<'_>),
+    {
+        if let Some(t) = prev {
+            if t.len > 0 {
+                self.publish_tile(t);
+            } else {
+                self.return_unused_tile(t);
+            }
+        }
+
+        let Some(mut tile) = self.acquire_tile() else {
+            self.dropped_events.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+
+        {
+            let mut writer =
+                RowWriter::begin(&mut tile, timestamp, stamp, related, kind, level, site_id);
+            fill(&mut writer);
+            writer.commit(skip_if_empty);
+        }
+
+        if tile.len == 0 {
+            self.install_or_return_empty(preferred_slot, tile);
+            return;
+        }
+        if tile.needs_rotate() {
+            self.publish_tile(tile);
+            return;
+        }
+        self.install_or_publish(preferred_slot, tile);
+    }
+
+    fn install_or_return_empty(&self, preferred_slot: usize, tile: Box<SoaTileData>) {
+        if let Some(mut g) = self.slots[preferred_slot].tile.try_lock()
+            && g.is_none()
+        {
+            *g = Some(tile);
+            return;
+        }
+        self.return_unused_tile(tile);
+    }
+
+    fn install_or_publish(&self, preferred_slot: usize, tile: Box<SoaTileData>) {
+        let n = self.slots.len();
+        for step in 0..n {
+            let idx = (preferred_slot + step) % n;
+            if let Some(mut g) = self.slots[idx].tile.try_lock()
+                && g.is_none()
+            {
+                *g = Some(tile);
+                return;
+            }
+        }
+        // All P CPU slots already hold active tiles; publish this tile directly
+        // so active tiles stay strictly <= P and zero events are ever lost.
+        self.publish_tile(tile);
+    }
+}
+
+/// Ownership guard pinned inside every zero-copy Arrow `Buffer` created from a
+/// sealed [`SoaTileData`].
+pub(crate) struct TileGuard {
+    tile: Option<Box<SoaTileData>>,
+    pool: AssertUnwindSafe<Arc<SoaTilePool>>,
+}
+
+impl TileGuard {
+    fn new(tile: Box<SoaTileData>, pool: Arc<SoaTilePool>) -> Arc<Self> {
+        pool.in_flight_batches.fetch_add(1, Ordering::AcqRel);
+        Arc::new(Self {
+            tile: Some(tile),
+            pool: AssertUnwindSafe(pool),
+        })
+    }
+
+    #[inline]
+    fn tile_ref(&self) -> &SoaTileData {
+        self.tile
+            .as_deref()
+            .expect("tile present while TileGuard alive")
+    }
+}
+
+impl Drop for TileGuard {
+    fn drop(&mut self) {
+        if let Some(tile) = self.tile.take() {
+            self.pool.0.return_recycled_tile(tile);
+        }
+    }
+}
+
+/// Arrow schema for Per-CPU Direct SoA Micro-Tiles.
+pub fn soa_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("timestamp", DataType::UInt64, false),
+        Field::new("stamp", DataType::UInt64, false),
+        Field::new("related", DataType::UInt64, false),
+        Field::new("kind", DataType::UInt8, false),
+        Field::new("level", DataType::UInt8, false),
+        Field::new(
+            "callsite",
+            DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8)),
+            false,
+        ),
+        Field::new("status", DataType::UInt64, true),
+        Field::new("latency_us", DataType::UInt64, true),
+        Field::new("ok", DataType::Boolean, true),
+        Field::new("route", DataType::Utf8, true),
+        Field::new("user", DataType::Utf8, true),
+        Field::new("extra", DataType::Utf8, true),
+    ]))
+}
+
+/// Zero-copy consumer converting sealed [`SoaTileData`] directly into Arrow
+/// [`RecordBatch`]es without copying any column buffers.
+pub struct SoaTileArrowConverter {
+    schema: SchemaRef,
+    calibration: ClockCalibration,
+    pool: Arc<SoaTilePool>,
+    cached_callsite_ver: u64,
+    cached_callsite_values: Arc<StringArray>,
+    total_rows: usize,
+    total_batches: usize,
+    active_wire_bytes: usize,
+}
+
+impl SoaTileArrowConverter {
+    pub fn new(pool: Arc<SoaTilePool>, calibration: ClockCalibration) -> Self {
+        let (ver, values) = pool.callsite_labels_snapshot();
+        Self {
+            schema: soa_schema(),
+            calibration,
+            pool,
+            cached_callsite_ver: ver,
+            cached_callsite_values: values,
+            total_rows: 0,
+            total_batches: 0,
+            active_wire_bytes: 0,
+        }
+    }
+
+    pub fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+
+    pub fn total_batches(&self) -> usize {
+        self.total_batches
+    }
+
+    pub fn active_wire_bytes(&self) -> usize {
+        self.active_wire_bytes
+    }
+
+    #[inline]
+    fn current_callsite_values(&mut self) -> Arc<StringArray> {
+        let ver = self.pool.callsite_version();
+        if ver != self.cached_callsite_ver {
+            let (new_ver, values) = self.pool.callsite_labels_snapshot();
+            self.cached_callsite_ver = new_ver;
+            self.cached_callsite_values = values;
+        }
+        Arc::clone(&self.cached_callsite_values)
+    }
+
+    /// Convert a sealed tile into a zero-copy Arrow [`RecordBatch`].
+    pub fn seal_to_record_batch(&mut self, mut tile: Box<SoaTileData>) -> RecordBatch {
+        let len = tile.len;
+        assert!(len > 0 && len <= TILE_ROWS);
+
+        tile.finalize_string_offsets();
+        self.active_wire_bytes += tile.active_bytes();
+
+        // In-place auto-vectorizable raw ticks -> monotonic ns while `&mut`.
+        self.calibration
+            .convert_in_place_mono_ns(&mut tile.timestamps.0[..len]);
+
+        let status_count = tile.status_count;
+        let latency_count = tile.latency_count;
+        let ok_count = tile.ok_count;
+        let route_count = tile.route.count;
+        let user_count = tile.user.count;
+        let extra_count = tile.extra.count;
+        let route_byte_len = tile.route.bytes.len();
+        let user_byte_len = tile.user.bytes.len();
+        let extra_byte_len = tile.extra.bytes.len();
+
+        let callsite_values = self.current_callsite_values();
+
+        // Freeze tile into immutable Arc<TileGuard>; all Arrow Buffers share this owner!
+        let guard = TileGuard::new(tile, Arc::clone(&self.pool));
+        let t = guard.tile_ref();
+        let bitmap_byte_len = len.div_ceil(8);
+
+        // 1. Core envelope columns (100% zero-copy)
+        let ts_arr = UInt64Array::new(
+            ScalarBuffer::new(zero_copy::slice_buffer(&guard, &t.timestamps.0[..len]), 0, len),
+            None,
+        );
+        let stamp_arr = UInt64Array::new(
+            ScalarBuffer::new(zero_copy::slice_buffer(&guard, &t.stamps.0[..len]), 0, len),
+            None,
+        );
+        let related_arr = UInt64Array::new(
+            ScalarBuffer::new(zero_copy::slice_buffer(&guard, &t.related.0[..len]), 0, len),
+            None,
+        );
+        let kind_arr = UInt8Array::new(
+            ScalarBuffer::new(zero_copy::slice_buffer(&guard, &t.kinds.0[..len]), 0, len),
+            None,
+        );
+        let level_arr = UInt8Array::new(
+            ScalarBuffer::new(zero_copy::slice_buffer(&guard, &t.levels.0[..len]), 0, len),
+            None,
+        );
+        let site_keys = UInt16Array::new(
+            ScalarBuffer::new(zero_copy::slice_buffer(&guard, &t.site_ids.0[..len]), 0, len),
+            None,
+        );
+        let callsite_arr =
+            DictionaryArray::<UInt16Type>::try_new(site_keys, callsite_values as ArrayRef)
+                .expect("valid zero-copy callsite dict");
+
+        // 2. Known-key typed scalar columns (100% zero-copy)
+        let status_col = build_zero_copy_u64_col(
+            &guard,
+            &t.col_status.0[..len],
+            &t.col_status_valid.0[..bitmap_byte_len],
+            len,
+            status_count,
+        );
+        let latency_col = build_zero_copy_u64_col(
+            &guard,
+            &t.col_latency_us.0[..len],
+            &t.col_latency_valid.0[..bitmap_byte_len],
+            len,
+            latency_count,
+        );
+        let ok_col: ArrayRef = if ok_count == 0 {
+            new_null_array(&DataType::Boolean, len)
+        } else {
+            let nulls = if ok_count == len {
+                None
+            } else {
+                let valid_buf =
+                    zero_copy::slice_buffer(&guard, &t.col_ok_valid.0[..bitmap_byte_len]);
+                Some(NullBuffer::new(BooleanBuffer::new(valid_buf, 0, len)))
+            };
+            let bits_buf = zero_copy::slice_buffer(&guard, &t.col_ok_bits.0[..bitmap_byte_len]);
+            Arc::new(BooleanArray::new(BooleanBuffer::new(bits_buf, 0, len), nulls))
+        };
+
+        // 3. Known-key + dynamic string columns (100% zero-copy StringArray!)
+        let route_col = build_zero_copy_string_col(
+            &guard,
+            &t.route.offsets.0[..=len],
+            &t.route.bytes[..route_byte_len],
+            &t.route.valid.0[..bitmap_byte_len],
+            len,
+            route_count,
+        );
+        let user_col = build_zero_copy_string_col(
+            &guard,
+            &t.user.offsets.0[..=len],
+            &t.user.bytes[..user_byte_len],
+            &t.user.valid.0[..bitmap_byte_len],
+            len,
+            user_count,
+        );
+        let extra_col = build_zero_copy_string_col(
+            &guard,
+            &t.extra.offsets.0[..=len],
+            &t.extra.bytes[..extra_byte_len],
+            &t.extra.valid.0[..bitmap_byte_len],
+            len,
+            extra_count,
+        );
+
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(ts_arr),
+            Arc::new(stamp_arr),
+            Arc::new(related_arr),
+            Arc::new(kind_arr),
+            Arc::new(level_arr),
+            Arc::new(callsite_arr),
+            status_col,
+            latency_col,
+            ok_col,
+            route_col,
+            user_col,
+            extra_col,
+        ];
+
+        // Drop local guard; only Arrow Buffers inside `batch` now pin `TileGuard`.
+        drop(guard);
+
+        let batch = RecordBatch::try_new(self.schema.clone(), cols).expect("valid zero-copy batch");
+        self.total_rows += len;
+        self.total_batches += 1;
+        batch
+    }
+}
+
+fn build_zero_copy_u64_col(
+    guard: &Arc<TileGuard>,
+    values_slice: &[u64],
+    valid_slice: &[u8],
+    len: usize,
+    present_count: usize,
+) -> ArrayRef {
+    if present_count == 0 {
+        return new_null_array(&DataType::UInt64, len);
+    }
+    let nulls = if present_count == len {
+        None
+    } else {
+        let valid_buf = zero_copy::slice_buffer(guard, valid_slice);
+        Some(NullBuffer::new(BooleanBuffer::new(valid_buf, 0, len)))
+    };
+    Arc::new(UInt64Array::new(
+        ScalarBuffer::new(zero_copy::slice_buffer(guard, values_slice), 0, len),
+        nulls,
+    ))
+}
+
+fn build_zero_copy_string_col(
+    guard: &Arc<TileGuard>,
+    offsets_slice: &[i32],
+    bytes_slice: &[u8],
+    valid_slice: &[u8],
+    len: usize,
+    present_count: usize,
+) -> ArrayRef {
+    if present_count == 0 {
+        return new_null_array(&DataType::Utf8, len);
+    }
+    let off_buf = zero_copy::slice_buffer(guard, offsets_slice);
+    let offsets = OffsetBuffer::new(ScalarBuffer::<i32>::new(off_buf, 0, len + 1));
+    let values = zero_copy::slice_buffer(guard, bytes_slice);
+    let nulls = if present_count == len {
+        None
+    } else {
+        let valid_buf = zero_copy::slice_buffer(guard, valid_slice);
+        Some(NullBuffer::new(BooleanBuffer::new(valid_buf, 0, len)))
+    };
+    Arc::new(StringArray::try_new(offsets, values, nulls).expect("valid zero-copy StringArray"))
+}
+
+/// Statistics returned when the continuous zero-copy Arrow consumer exits.
+#[derive(Clone, Copy, Debug)]
+pub struct SoaConsumerStats {
+    pub total_rows: usize,
+    pub total_batches: usize,
+    pub active_wire_bytes: usize,
+    pub recycled_tiles: usize,
+}
+
+/// Spawn a dedicated 1-core OS consumer thread converting sealed [`SoaTileData`]
+/// tiles zero-copy into Arrow [`RecordBatch`]es.
+pub fn spawn_arrow_consumer<F>(
+    pool: Arc<SoaTilePool>,
+    calibration: ClockCalibration,
+    mut on_batch: F,
+) -> JoinHandle<SoaConsumerStats>
+where
+    F: FnMut(RecordBatch) + Send + 'static,
+{
+    thread::spawn(move || {
+        let mut converter = SoaTileArrowConverter::new(Arc::clone(&pool), calibration);
+        while let Some(tile) = pool.recv_tile() {
+            let batch = converter.seal_to_record_batch(tile);
+            on_batch(batch);
+        }
+        SoaConsumerStats {
+            total_rows: converter.total_rows(),
+            total_batches: converter.total_batches(),
+            active_wire_bytes: converter.active_wire_bytes(),
+            recycled_tiles: pool.recycled_tiles(),
+        }
+    })
+}

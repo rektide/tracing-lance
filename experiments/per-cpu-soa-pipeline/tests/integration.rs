@@ -1,0 +1,669 @@
+#![deny(unsafe_code)]
+
+use arrow_array::{
+    Array, ArrayRef, RecordBatch,
+    cast::AsArray,
+    types::{UInt8Type, UInt16Type, UInt64Type},
+};
+use per_cpu_soa_pipeline::{
+    DeliveryPolicy, LEVEL_ERROR, LEVEL_INFO, LEVEL_TRACE, SoaDirectSink, SoaFlightRecorder,
+    SoaFlightRecorderConfig, SoaTileArrowConverter, SoaTilePool, SoaTracingLayer,
+    SoaTracingSubscriber, SoaWeaveSpan, emit_direct_mixed, num_logical_cpus, probe_rseq,
+    reset_thread_state, spawn_arrow_consumer, spawn_flight_recorder_consumer,
+    with_local_soa_direct,
+};
+use std::{
+    sync::{
+        Arc, Barrier, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+};
+use trace_clock_rdtsc::RdtscClock;
+use trace_event::Kind;
+use tracing::{Event, Subscriber, dispatcher};
+use tracing_subscriber::{
+    Layer, layer::Context, layer::SubscriberExt, registry::LookupSpan,
+};
+
+#[derive(Debug)]
+struct CustomErr {
+    #[allow(dead_code)]
+    code: u32,
+}
+
+fn collect_all_rows(batches: &[RecordBatch]) -> usize {
+    batches.iter().map(RecordBatch::num_rows).sum()
+}
+
+#[derive(Debug)]
+struct DecodedRow {
+    stamp: u64,
+    related: u64,
+    kind: u8,
+    level: u8,
+    callsite: String,
+    status: Option<u64>,
+    latency_us: Option<u64>,
+    ok: Option<bool>,
+    route: Option<String>,
+    user: Option<String>,
+    extra: Option<String>,
+}
+
+fn decode_batches(batches: &[RecordBatch]) -> Vec<DecodedRow> {
+    let mut out = Vec::new();
+    for b in batches {
+        let stamps = b.column_by_name("stamp").unwrap().as_primitive::<UInt64Type>();
+        let relateds = b.column_by_name("related").unwrap().as_primitive::<UInt64Type>();
+        let kinds = b.column_by_name("kind").unwrap().as_primitive::<UInt8Type>();
+        let levels = b.column_by_name("level").unwrap().as_primitive::<UInt8Type>();
+        let callsite_dict = b
+            .column_by_name("callsite")
+            .unwrap()
+            .as_dictionary::<UInt16Type>();
+        let callsite_vals = callsite_dict.values().as_string::<i32>();
+
+        let status = b.column_by_name("status").unwrap().as_primitive::<UInt64Type>();
+        let latency = b
+            .column_by_name("latency_us")
+            .unwrap()
+            .as_primitive::<UInt64Type>();
+        let ok = b.column_by_name("ok").unwrap().as_boolean();
+        let route = b.column_by_name("route").unwrap().as_string::<i32>();
+        let user = b.column_by_name("user").unwrap().as_string::<i32>();
+        let extra = b.column_by_name("extra").unwrap().as_string::<i32>();
+
+        for r in 0..b.num_rows() {
+            let cs_key = callsite_dict.keys().value(r) as usize;
+            out.push(DecodedRow {
+                stamp: stamps.value(r),
+                related: relateds.value(r),
+                kind: kinds.value(r),
+                level: levels.value(r),
+                callsite: callsite_vals.value(cs_key).to_owned(),
+                status: (!status.is_null(r)).then(|| status.value(r)),
+                latency_us: (!latency.is_null(r)).then(|| latency.value(r)),
+                ok: (!ok.is_null(r)).then(|| ok.value(r)),
+                route: (!route.is_null(r)).then(|| route.value(r).to_owned()),
+                user: (!user.is_null(r)).then(|| user.value(r).to_owned()),
+                extra: (!extra.is_null(r)).then(|| extra.value(r).to_owned()),
+            });
+        }
+    }
+    out
+}
+
+fn emit_sample_tracing_workload() {
+    let outer = tracing::info_span!(
+        "http_request",
+        route = "/api/v1/orders",
+        status = tracing::field::Empty,
+        region = "us-east"
+    );
+    let _outer_enter = outer.enter();
+
+    let inner = tracing::info_span!("db_query", user = "alice", shard = 7_u64);
+    let _inner_enter = inner.enter();
+
+    let err = CustomErr { code: 42 };
+    tracing::info!(
+        status = 200_u64,
+        latency_us = 137_u64,
+        ok = true,
+        route = "/api/v1/orders",
+        user = "alice",
+        region = "us-east",
+        retries = 3_u64,
+        msg = "hello",
+        err = ?err,
+    );
+
+    outer.record("status", 201_u64);
+}
+
+fn verify_sample_workload_rows(rows: &[DecodedRow]) {
+    // Expected lifecycle sequence:
+    // 0: Open(http_request)
+    // 1: Enter(http_request)
+    // 2: Open(db_query)  -- related == row[0].stamp
+    // 3: Enter(db_query) -- related == row[2].stamp
+    // 4: Event(info!)    -- related == row[2].stamp
+    // 5: Record(outer.record("status", 201)) -- related == row[0].stamp
+    // 6: Exit(db_query)
+    // 7: Close(db_query)
+    // 8: Exit(http_request)
+    // 9: Close(http_request)
+    assert_eq!(rows.len(), 10, "expected 10 lifecycle/event rows, got {rows:#?}");
+
+    let open_outer = &rows[0];
+    assert_eq!(open_outer.kind, Kind::Open as u8);
+    assert_eq!(open_outer.level, LEVEL_INFO);
+    assert_eq!(open_outer.related, 0);
+    assert_eq!(open_outer.route.as_deref(), Some("/api/v1/orders"));
+    assert_eq!(open_outer.status, None, "Empty field must be null");
+    assert_eq!(open_outer.latency_us, None);
+    assert_eq!(open_outer.ok, None);
+    assert_eq!(open_outer.user, None);
+    assert_eq!(open_outer.extra.as_deref(), Some(r#"{"region":"us-east"}"#));
+    assert!(open_outer.callsite.ends_with("::http_request"));
+
+    let enter_outer = &rows[1];
+    assert_eq!(enter_outer.kind, Kind::Enter as u8);
+    assert_eq!(enter_outer.related, open_outer.stamp);
+    assert_eq!(enter_outer.route, None);
+    assert_eq!(enter_outer.extra, None);
+
+    let open_inner = &rows[2];
+    assert_eq!(open_inner.kind, Kind::Open as u8);
+    assert_eq!(
+        open_inner.related, open_outer.stamp,
+        "nested span must link parent stamp"
+    );
+    assert_eq!(open_inner.user.as_deref(), Some("alice"));
+    assert_eq!(open_inner.route, None);
+    assert_eq!(open_inner.extra.as_deref(), Some(r#"{"shard":7}"#));
+
+    let enter_inner = &rows[3];
+    assert_eq!(enter_inner.kind, Kind::Enter as u8);
+    assert_eq!(enter_inner.related, open_inner.stamp);
+
+    let ev = &rows[4];
+    assert_eq!(ev.kind, Kind::Event as u8);
+    assert_eq!(ev.level, LEVEL_INFO);
+    assert_eq!(
+        ev.related, open_inner.stamp,
+        "event inside nested span must link inner span stamp"
+    );
+    assert_eq!(ev.status, Some(200));
+    assert_eq!(ev.latency_us, Some(137));
+    assert_eq!(ev.ok, Some(true));
+    assert_eq!(ev.route.as_deref(), Some("/api/v1/orders"));
+    assert_eq!(ev.user.as_deref(), Some("alice"));
+    let extra = ev.extra.as_deref().expect("dynamic extra JSON must be populated");
+    assert!(extra.contains(r#""region":"us-east""#), "extra={extra}");
+    assert!(extra.contains(r#""retries":3"#), "extra={extra}");
+    assert!(extra.contains(r#""msg":"hello""#), "extra={extra}");
+    assert!(extra.contains(r#""err":"CustomErr { code: 42 }""#), "extra={extra}");
+
+    let rec = &rows[5];
+    assert_eq!(rec.kind, Kind::Record as u8);
+    assert_eq!(rec.related, open_outer.stamp);
+    assert_eq!(rec.status, Some(201));
+    assert_eq!(rec.latency_us, None);
+    assert_eq!(rec.extra, None);
+
+    assert_eq!(rows[6].kind, Kind::Exit as u8);
+    assert_eq!(rows[6].related, open_inner.stamp);
+    assert_eq!(rows[7].kind, Kind::Close as u8);
+    assert_eq!(rows[7].related, open_inner.stamp);
+    assert_eq!(rows[8].kind, Kind::Exit as u8);
+    assert_eq!(rows[8].related, open_outer.stamp);
+    assert_eq!(rows[9].kind, Kind::Close as u8);
+    assert_eq!(rows[9].related, open_outer.stamp);
+}
+
+#[test]
+fn tracing_subscriber_known_and_unknown_fields_end_to_end() {
+    reset_thread_state();
+    let probe = probe_rseq();
+    assert!(probe.cpu_id < 4096);
+
+    let clock = RdtscClock::new();
+    let pool = SoaTilePool::for_host(32, 64, DeliveryPolicy::Authoritative);
+    let collected = Arc::new(Mutex::new(Vec::<RecordBatch>::new()));
+    let collected_bg = Arc::clone(&collected);
+
+    let consumer = spawn_arrow_consumer(Arc::clone(&pool), clock.calibration(), move |batch| {
+        collected_bg.lock().unwrap().push(batch);
+    });
+
+    let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool), clock, true);
+    let dispatch = dispatcher::Dispatch::new(subscriber);
+    dispatcher::with_default(&dispatch, emit_sample_tracing_workload);
+
+    pool.flush_and_close();
+    let stats = consumer.join().unwrap();
+    assert_eq!(stats.total_rows, 10);
+
+    let batches = collected.lock().unwrap();
+    let rows = decode_batches(&batches);
+    verify_sample_workload_rows(&rows);
+    drop(batches);
+    collected.lock().unwrap().clear();
+    assert_eq!(pool.in_flight_batches(), 0);
+}
+
+struct CountingLayer {
+    spans: Arc<AtomicUsize>,
+    events: Arc<AtomicUsize>,
+}
+
+impl<S> Layer<S> for CountingLayer
+where
+    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+{
+    fn on_new_span(
+        &self,
+        _attrs: &tracing::span::Attributes<'_>,
+        _id: &tracing::span::Id,
+        _ctx: Context<'_, S>,
+    ) {
+        self.spans.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_event(&self, _event: &Event<'_>, _ctx: Context<'_, S>) {
+        self.events.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn tracing_layer_with_registry_composition() {
+    reset_thread_state();
+    let clock = RdtscClock::new();
+    let pool = SoaTilePool::for_host(32, 64, DeliveryPolicy::Authoritative);
+    let collected = Arc::new(Mutex::new(Vec::<RecordBatch>::new()));
+    let collected_bg = Arc::clone(&collected);
+
+    let consumer = spawn_arrow_consumer(Arc::clone(&pool), clock.calibration(), move |batch| {
+        collected_bg.lock().unwrap().push(batch);
+    });
+
+    let span_counter = Arc::new(AtomicUsize::new(0));
+    let event_counter = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry()
+        .with(CountingLayer {
+            spans: Arc::clone(&span_counter),
+            events: Arc::clone(&event_counter),
+        })
+        .with(SoaTracingLayer::new(Arc::clone(&pool), clock, true));
+
+    let dispatch = dispatcher::Dispatch::new(subscriber);
+    dispatcher::with_default(&dispatch, emit_sample_tracing_workload);
+
+    pool.flush_and_close();
+    let stats = consumer.join().unwrap();
+
+    assert_eq!(span_counter.load(Ordering::Relaxed), 2);
+    assert_eq!(event_counter.load(Ordering::Relaxed), 1);
+    assert_eq!(stats.total_rows, 10);
+
+    let batches = collected.lock().unwrap();
+    let rows = decode_batches(&batches);
+    verify_sample_workload_rows(&rows);
+}
+
+#[test]
+fn per_cpu_256_parked_threads_zero_stranding() {
+    const PARKED_THREADS: usize = 240;
+    const ACTIVE_THREADS: usize = 16;
+    const EVENTS_PER_ACTIVE: usize = 100_000;
+    const EXPECTED_TOTAL: usize = PARKED_THREADS + ACTIVE_THREADS * EVENTS_PER_ACTIVE;
+
+    let clock = RdtscClock::new();
+    let cpus = num_logical_cpus();
+    // Deliberately keep max_tiles bounded well below 256 (only P + 32 = 48 tiles!)
+    // to prove 240 parked threads strand ZERO tiles!
+    let pool = SoaTilePool::new(cpus, cpus + 16, cpus + 32, DeliveryPolicy::Authoritative);
+
+    let total_rows_seen = Arc::new(AtomicUsize::new(0));
+    let total_rows_bg = Arc::clone(&total_rows_seen);
+    let consumer = spawn_arrow_consumer(Arc::clone(&pool), clock.calibration(), move |batch| {
+        total_rows_bg.fetch_add(batch.num_rows(), Ordering::Relaxed);
+        // Drop `batch` immediately so tile recycles back to pool!
+    });
+
+    let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool), clock, false);
+    let dispatch = dispatcher::Dispatch::new(subscriber);
+
+    let parked_done = Arc::new(AtomicUsize::new(0));
+    let release_gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+    // 1. Spawn 240 parked threads: each emits 1 tracing::info! and sleeps indefinitely.
+    let mut parked_handles = Vec::with_capacity(PARKED_THREADS);
+    for tid in 0..PARKED_THREADS {
+        let d = dispatch.clone();
+        let done = Arc::clone(&parked_done);
+        let gate = Arc::clone(&release_gate);
+        parked_handles.push(thread::spawn(move || {
+            dispatcher::with_default(&d, || {
+                tracing::info!(
+                    status = 200_u64,
+                    latency_us = tid as u64,
+                    ok = true,
+                    route = "/parked",
+                    user = "sleeper"
+                );
+            });
+            done.fetch_add(1, Ordering::Release);
+            let (mu, cv) = &*gate;
+            let mut released = mu.lock().unwrap();
+            while !*released {
+                released = cv.wait(released).unwrap();
+            }
+        }));
+    }
+
+    // Wait until all 240 parked threads have emitted and entered sleep.
+    while parked_done.load(Ordering::Acquire) < PARKED_THREADS {
+        thread::yield_now();
+    }
+
+    // 2. Spawn 16 active threads emitting 1.6M tracing::info! events while the 240 sleep.
+    let start_barrier = Arc::new(Barrier::new(ACTIVE_THREADS));
+    let mut active_handles = Vec::with_capacity(ACTIVE_THREADS);
+    for tid in 0..ACTIVE_THREADS {
+        let d = dispatch.clone();
+        let b = Arc::clone(&start_barrier);
+        active_handles.push(thread::spawn(move || {
+            b.wait();
+            dispatcher::with_default(&d, || {
+                for i in 0..EVENTS_PER_ACTIVE {
+                    tracing::info!(
+                        status = 200_u64,
+                        latency_us = ((tid * 1000 + (i & 1023)) as u64),
+                        ok = true,
+                        route = "/active/hot",
+                        user = "worker"
+                    );
+                }
+            });
+        }));
+    }
+
+    for h in active_handles {
+        h.join().unwrap();
+    }
+
+    // Active tile slots MUST be strictly <= P even with 240 parked threads still asleep!
+    let active_slots = pool.active_slot_count();
+    assert!(
+        active_slots <= pool.num_cpu_slots(),
+        "active_slots={active_slots} exceeded P={}",
+        pool.num_cpu_slots()
+    );
+    assert!(
+        pool.allocated_tiles() <= cpus + 32,
+        "allocated_tiles={} exceeded bounded pool",
+        pool.allocated_tiles()
+    );
+
+    // Flush & close WHILE all 240 parked threads remain asleep!
+    pool.flush_and_close();
+    let stats = consumer.join().unwrap();
+
+    assert_eq!(pool.dropped_events(), 0, "must be 100% lossless");
+    assert_eq!(
+        stats.total_rows, EXPECTED_TOTAL,
+        "must recover every single active + parked row while 240 threads remain parked"
+    );
+    assert_eq!(total_rows_seen.load(Ordering::Relaxed), EXPECTED_TOTAL);
+    assert_eq!(pool.in_flight_batches(), 0);
+
+    // Now wake and cleanly join the 240 parked threads.
+    {
+        let (mu, cv) = &*release_gate;
+        *mu.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    for h in parked_handles {
+        h.join().unwrap();
+    }
+}
+
+#[test]
+fn soa_flight_recorder_zero_copy_pre_error_recovery() {
+    reset_thread_state();
+    const HEALTHY_EVENTS: usize = 50_000;
+    const PRE_W: usize = 8;
+    const POST_W: usize = 1;
+
+    let clock = RdtscClock::new();
+    // Single CPU slot for strict deterministic ordering of the 50k trace + 1 error sequence.
+    let pool = SoaTilePool::new(1, PRE_W + 16, PRE_W + 32, DeliveryPolicy::Authoritative);
+    let cfg = SoaFlightRecorderConfig {
+        pre_trigger_tiles: PRE_W,
+        post_trigger_tiles: POST_W,
+        error_level_threshold: LEVEL_ERROR,
+        latency_threshold: None,
+    };
+
+    let batches = Arc::new(Mutex::new(Vec::<RecordBatch>::new()));
+    let batches_bg = Arc::clone(&batches);
+    let mut recorder = SoaFlightRecorder::new(
+        Arc::clone(&pool),
+        clock.calibration(),
+        cfg,
+        move |b| batches_bg.lock().unwrap().push(b),
+    );
+
+    let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool), clock, true);
+    let dispatch = dispatcher::Dispatch::new(subscriber);
+
+    // Phase 1: Emit 50,000 healthy tracing::trace! events and pump recorder.
+    dispatcher::with_default(&dispatch, || {
+        for i in 0..HEALTHY_EVENTS {
+            tracing::trace!(
+                status = 200_u64,
+                latency_us = (10 + (i % 40)) as u64,
+                ok = true,
+                route = "/health",
+                seq = i as u64,
+            );
+            if (i + 1) % 1024 == 0 {
+                while let Some(tile) = pool.try_recv_tile() {
+                    recorder.on_tile(tile);
+                }
+            }
+        }
+    });
+    while let Some(tile) = pool.try_recv_tile() {
+        recorder.on_tile(tile);
+    }
+
+    assert_eq!(
+        batches.lock().unwrap().len(),
+        0,
+        "50,000 healthy TRACE events must build 0 Arrow RecordBatches"
+    );
+    assert_eq!(
+        pool.in_flight_batches(),
+        0,
+        "healthy path must allocate 0 Arc<TileGuard>s"
+    );
+    assert!(recorder.stats().tiles_recycled_healthy >= 30);
+
+    // Phase 2: Emit 1 single tracing::error! + 200 post-error TRACE events.
+    dispatcher::with_default(&dispatch, || {
+        tracing::error!(
+            status = 500_u64,
+            latency_us = 9999_u64,
+            ok = false,
+            route = "/boom",
+            reason = "db_timeout"
+        );
+        for i in 0..200u64 {
+            tracing::trace!(
+                status = 200_u64,
+                latency_us = 15_u64,
+                ok = true,
+                route = "/after",
+                seq = (HEALTHY_EVENTS as u64) + 1 + i,
+            );
+        }
+    });
+    pool.flush_all();
+    while let Some(tile) = pool.try_recv_tile() {
+        recorder.on_tile(tile);
+    }
+
+    let stats = recorder.finish();
+    assert_eq!(stats.triggers_fired, 1);
+    assert_eq!(stats.metrics.total_events, (HEALTHY_EVENTS + 1 + 200) as u64);
+    assert_eq!(stats.metrics.error_events, 1);
+    assert_eq!(stats.metrics.latency_samples, (HEALTHY_EVENTS + 1 + 200) as u64);
+
+    // Inspect materialized zero-copy Arrow RecordBatches WHILE keeping them alive.
+    let emitted = batches.lock().unwrap();
+    let num_batches = emitted.len();
+    assert!(
+        num_batches > PRE_W,
+        "expected > {PRE_W} batches (pre-window + error tile), got {num_batches}",
+    );
+    assert_eq!(
+        pool.in_flight_batches(),
+        num_batches,
+        "every materialized zero-copy RecordBatch must pin its backing tile"
+    );
+
+    let rows = decode_batches(&emitted);
+    assert!(
+        rows.len() > PRE_W * 1024,
+        "must recover full trailing pre-error window (> {} rows), got {}",
+        PRE_W * 1024,
+        rows.len()
+    );
+
+    let trace_count = rows.iter().filter(|r| r.level == LEVEL_TRACE).count();
+    let error_rows: Vec<&DecodedRow> = rows.iter().filter(|r| r.level == LEVEL_ERROR).collect();
+    assert!(trace_count >= PRE_W * 1024);
+    assert_eq!(error_rows.len(), 1);
+    assert_eq!(error_rows[0].status, Some(500));
+    assert_eq!(error_rows[0].latency_us, Some(9999));
+    assert_eq!(error_rows[0].ok, Some(false));
+    assert_eq!(error_rows[0].route.as_deref(), Some("/boom"));
+    assert_eq!(
+        error_rows[0].extra.as_deref(),
+        Some(r#"{"reason":"db_timeout"}"#)
+    );
+
+    let recycled_before_drop = pool.recycled_tiles();
+    drop(emitted);
+    batches.lock().unwrap().clear();
+
+    // Dropping the RecordBatches must immediately recycle every materialized tile!
+    assert_eq!(pool.in_flight_batches(), 0);
+    assert_eq!(
+        pool.recycled_tiles(),
+        recycled_before_drop + num_batches,
+        "all materialized tiles must recycle strictly when RecordBatches drop"
+    );
+}
+
+#[test]
+fn soa_tile_arc_lifecycle_safety() {
+    reset_thread_state();
+    let clock = RdtscClock::new();
+    let pool = SoaTilePool::new(1, 2, 4, DeliveryPolicy::Authoritative);
+    let mut converter = SoaTileArrowConverter::new(Arc::clone(&pool), clock.calibration());
+
+    let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool), clock, true);
+    let dispatch = dispatcher::Dispatch::new(subscriber);
+    dispatcher::with_default(&dispatch, || {
+        tracing::info!(
+            status = 200_u64,
+            latency_us = 42_u64,
+            ok = true,
+            route = "/lifecycle/check",
+            user = "bob",
+            tag = "pinned"
+        );
+    });
+    pool.flush_all();
+    let tile = pool.try_recv_tile().expect("sealed tile present");
+    let batch = converter.seal_to_record_batch(tile);
+
+    assert_eq!(pool.in_flight_batches(), 1);
+    assert_eq!(pool.recycled_tiles(), 0);
+
+    // Clone a single zero-copy ArrayRef (the `extra` StringArray) and drop the full RecordBatch.
+    let cloned_extra: ArrayRef = Arc::clone(batch.column_by_name("extra").unwrap());
+    let cloned_route: ArrayRef = Arc::clone(batch.column_by_name("route").unwrap());
+    drop(batch);
+
+    // Tile MUST stay pinned while ANY cloned ArrayRef is alive!
+    assert_eq!(
+        pool.in_flight_batches(),
+        1,
+        "holding a cloned ArrayRef must keep TileGuard pinned"
+    );
+    assert_eq!(pool.recycled_tiles(), 0);
+    assert_eq!(cloned_route.as_string::<i32>().value(0), "/lifecycle/check");
+    assert_eq!(cloned_extra.as_string::<i32>().value(0), r#"{"tag":"pinned"}"#);
+
+    drop(cloned_route);
+    assert_eq!(
+        pool.in_flight_batches(),
+        1,
+        "second cloned ArrayRef must still keep TileGuard pinned"
+    );
+    assert_eq!(pool.recycled_tiles(), 0);
+
+    // Dropping the final cloned ArrayRef triggers TileGuard::drop -> instant recycle!
+    drop(cloned_extra);
+    assert_eq!(pool.in_flight_batches(), 0);
+    assert_eq!(pool.recycled_tiles(), 1);
+}
+
+#[test]
+fn soa_weave_span_and_flight_recorder_background_consumer() {
+    let clock = RdtscClock::new();
+    let pool = SoaTilePool::new(1, 16, 32, DeliveryPolicy::Authoritative);
+    let sink = Arc::new(SoaDirectSink::new(Arc::clone(&pool), clock));
+    let span_site = sink.register_site("app::http", "req", LEVEL_INFO);
+    let err_site = sink.register_site("app::http", "fail", LEVEL_ERROR);
+
+    let batches = Arc::new(Mutex::new(Vec::<RecordBatch>::new()));
+    let batches_bg = Arc::clone(&batches);
+    let consumer = spawn_flight_recorder_consumer(
+        Arc::clone(&pool),
+        clock.calibration(),
+        SoaFlightRecorderConfig {
+            pre_trigger_tiles: 2,
+            post_trigger_tiles: 0,
+            error_level_threshold: LEVEL_ERROR,
+            latency_threshold: None,
+        },
+        move |b| batches_bg.lock().unwrap().push(b),
+    );
+
+    with_local_soa_direct(Arc::clone(&sink), || {
+        let span = SoaWeaveSpan::open_http(span_site, LEVEL_INFO, "/direct", 200);
+        emit_direct_mixed(
+            err_site,
+            LEVEL_ERROR,
+            503,
+            1234,
+            false,
+            "/direct",
+            "carol",
+            "eu-west",
+            2,
+            "overload",
+        );
+        let span_stamp = span.stamp();
+        assert_ne!(span_stamp, 0);
+        drop(span);
+    });
+
+    pool.flush_and_close();
+    let stats = consumer.join().unwrap();
+    assert_eq!(stats.triggers_fired, 1);
+    assert_eq!(stats.rows_materialized, 3);
+
+    let emitted = batches.lock().unwrap();
+    assert_eq!(collect_all_rows(&emitted), 3);
+    let rows = decode_batches(&emitted);
+    assert_eq!(rows[0].kind, Kind::Open as u8);
+    assert_eq!(rows[1].kind, Kind::Event as u8);
+    assert_eq!(rows[1].related, rows[0].stamp);
+    assert_eq!(rows[1].status, Some(503));
+    assert_eq!(rows[1].ok, Some(false));
+    assert_eq!(rows[1].user.as_deref(), Some("carol"));
+    assert_eq!(
+        rows[1].extra.as_deref(),
+        Some(r#"{"region":"eu-west","retries":2,"msg":"overload"}"#)
+    );
+    assert_eq!(rows[2].kind, Kind::Close as u8);
+    assert_eq!(rows[2].related, rows[0].stamp);
+}
