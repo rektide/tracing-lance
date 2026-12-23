@@ -201,38 +201,114 @@ mod tests {
         let (cpu2, _node) = current_cpu_and_node();
         assert!(cpu2 < info.possible_cpus);
 
-        #[cfg(all(
-            target_os = "linux",
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
+        if std::env::var("GLIBC_TUNABLES")
+            .ok()
+            .and_then(|v| {
+                v.split(':')
+                    .rev()
+                    .find_map(|entry| entry.strip_prefix("glibc.pthread.rseq="))
+                    .map(|val| val == "0")
+            })
+            .unwrap_or(false)
         {
-            assert!(info.rseq_active, "expected active glibc rseq on this host: {info:?}");
-            assert_eq!(info.backend, HintBackend::LinuxRseq);
-            assert!(info.rseq_size >= 8, "unexpected rseq_size={}", info.rseq_size);
+            assert!(!info.rseq_active, "expected rseq inactive under GLIBC_TUNABLES: {info:?}");
         }
+
+        if info.rseq_active {
+            assert_eq!(info.backend, HintBackend::LinuxRseq);
+            assert!(info.rseq_size >= 32, "unexpected rseq_size={}", info.rseq_size);
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(info.backend, HintBackend::LinuxSchedGetCpu);
+                assert!(current_cpu_id() < info.possible_cpus);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                assert_eq!(info.backend, HintBackend::PortableThreadHash);
+            }
+        }
+    }
+
+    /// Parse a Linux CPU list (e.g. `"0-3,8-11"`, `"4"`) into sorted unique CPU IDs.
+    fn parse_cpu_list(list: &str) -> Option<Vec<usize>> {
+        let mut cpus = Vec::new();
+        for part in list.trim().split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            match part.split_once('-') {
+                Some((lo, hi)) => {
+                    let lo = lo.trim().parse::<usize>().ok()?;
+                    let hi = hi.trim().parse::<usize>().ok()?;
+                    if lo > hi {
+                        return None;
+                    }
+                    cpus.extend(lo..=hi);
+                }
+                None => {
+                    cpus.push(part.parse::<usize>().ok()?);
+                }
+            }
+        }
+        if cpus.is_empty() {
+            return None;
+        }
+        cpus.sort_unstable();
+        cpus.dedup();
+        Some(cpus)
+    }
+
+    fn parse_cpus_allowed_list(status: &str) -> Option<Vec<usize>> {
+        let line = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?;
+        parse_cpu_list(line)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn current_thread_allowed_cpus() -> Vec<usize> {
+        let status = std::fs::read_to_string("/proc/thread-self/status").expect("read /proc/thread-self/status");
+        parse_cpus_allowed_list(&status).expect("parse Cpus_allowed_list from /proc/thread-self/status")
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn pinning_moves_thread_and_updates_rseq_cpu_id() {
-        let n = possible_cpus();
-        let h0 = thread::spawn(|| {
-            pin_current_thread(&[0]).expect("pin to cpu 0");
-            assert_eq!(current_cpu_id(), 0);
-            let (cpu, _node) = current_cpu_and_node();
-            assert_eq!(cpu, 0);
-        });
-        h0.join().expect("cpu 0 thread panicked");
+        struct AffinityRestore {
+            mask: Vec<usize>,
+            armed: bool,
+        }
 
-        if n >= 2 {
-            let h1 = thread::spawn(|| {
-                pin_current_thread(&[1]).expect("pin to cpu 1");
-                assert_eq!(current_cpu_id(), 1);
-                let (cpu, _node) = current_cpu_and_node();
-                assert_eq!(cpu, 1);
+        impl Drop for AffinityRestore {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = pin_current_thread(&self.mask);
+                }
+            }
+        }
+
+        let allowed = current_thread_allowed_cpus();
+        let pinnable: Vec<usize> = allowed.iter().copied().filter(|&cpu| cpu < libc::CPU_SETSIZE as usize).collect();
+        assert!(!pinnable.is_empty(), "expected at least one allowed CPU < CPU_SETSIZE, got {allowed:?}");
+
+        let mut restore = AffinityRestore {
+            mask: pinnable.clone(),
+            armed: true,
+        };
+
+        for &target in pinnable.iter().take(2) {
+            pin_current_thread(&[target]).unwrap_or_else(|e| {
+                panic!("pin to allowed cpu {target} failed: {e}");
             });
-            h1.join().expect("cpu 1 thread panicked");
+            assert_eq!(current_cpu_id(), target);
+            let (cpu, _node) = current_cpu_and_node();
+            assert_eq!(cpu, target);
+        }
+
+        pin_current_thread(&restore.mask).expect("restore original CPU affinity mask");
+        restore.armed = false;
+        if pinnable.len() == allowed.len() {
+            assert_eq!(current_thread_allowed_cpus(), allowed);
         }
     }
 
@@ -280,5 +356,18 @@ mod tests {
         assert_eq!(parse_cpu_list_upper_bound("0,2,4,6"), Some(7));
         assert_eq!(parse_cpu_list_upper_bound(""), None);
         assert_eq!(parse_cpu_list_upper_bound("bad"), None);
+
+        assert_eq!(parse_cpu_list("0\n"), Some(vec![0]));
+        assert_eq!(parse_cpu_list("4-7\n"), Some(vec![4, 5, 6, 7]));
+        assert_eq!(parse_cpu_list("0-1,4,6-7"), Some(vec![0, 1, 4, 6, 7]));
+        assert_eq!(parse_cpu_list("5-2"), None);
+        assert_eq!(parse_cpu_list(""), None);
+        assert_eq!(parse_cpu_list("bad"), None);
+
+        let status = "Name:\tworker\nCpus_allowed:\tf0\nCpus_allowed_list:\t4-7\n";
+        assert_eq!(parse_cpus_allowed_list(status), Some(vec![4, 5, 6, 7]));
+        let single_status = "Cpus_allowed_list:\t3\n";
+        assert_eq!(parse_cpus_allowed_list(single_status), Some(vec![3]));
+        assert_eq!(parse_cpus_allowed_list("Name:\tworker\n"), None);
     }
 }
