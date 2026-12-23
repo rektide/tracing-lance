@@ -5,12 +5,14 @@ description: Where to resume the discovery conversation, compare the seven exper
 resource: /design/architecture/index.md
 status: draft
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-22 }
-updated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-23 }
+updated: { by: 'model:google/gemini-4-neon', at: 2026-12-23 }
 sources:
+  - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Two waves, toolkit hardening, and the 3-step walk forward into synthesis, RingweaveSubscriber graduation, and durable WAL replay' }
+  - { resource: 'agy://ceca1498-5254-4280-a45c-24d2097fd1d9', title: 'Added toolkit-synthesis0.gemini-4-neon.md to the architecture reading map' }
+  - { resource: /design/architecture/toolkit-synthesis0.gemini-4-neon.md, title: 'Flagship-plus-peer toolkit synthesis, seven-layer swappable decision stack, trade-off matrix, and graduation criteria' }
   - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Track the first shared recording exercise through the review of composition, ownership and progress at 49fbd84b' }
   - { resource: /design/architecture/toolkit-review0.gpt63a.md, title: Composition tests and steering following the Row and Column changes }
   - { resource: /experiments/shared-recording-exercise/README.md, title: Before and after controls for both embedded collectors }
-  - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Two waves and proposed architectures, especially messages 89–91' }
   - { resource: /design/architecture/discovery0.gpt62s.md, title: Sol's map of the primary and earlier discussions }
   - { resource: /Cargo.toml, title: Working workspace boundary }
   - { resource: /design/architecture/options0.gemini-4-carbon.md, title: Seven original questions }
@@ -21,7 +23,8 @@ sources:
 
 ## Where to resume
 
-- **[Current review at `49fbd84b`](toolkit-review0.gpt63a.md)** — what works in combination, what failed in new schedules, and [the next integration exercise](toolkit-review0.gpt63a.md#what-i-would-do-next).
+- **[Toolkit architecture synthesis & swappable decision stack](toolkit-synthesis0.gemini-4-neon.md)** — flagship-plus-peer model after the `8/8` Ex1–Ex5 hardening, the [seven-layer swappable stack](toolkit-synthesis0.gemini-4-neon.md#2-the-seven-layer-swappable-decision-stack), [verified trade-offs](toolkit-synthesis0.gemini-4-neon.md#3-when-to-use-which-decision-matrix-and-honest-trade-offs), and [graduation criteria](toolkit-synthesis0.gemini-4-neon.md#4-shared-acceptance-contract-and-graduation-criteria) leading into `RingweaveSubscriber` graduation and durable WAL/Lance replay.
+- **[Composition review at `49fbd84b`](toolkit-review0.gpt63a.md)** — pre-hardening findings that drove Steps 1–5 (`8/8` Ex5), what failed in new schedules, and [the integration exercise that followed](toolkit-review0.gpt63a.md#what-i-would-do-next).
 - [Shared recording scorecard](../../experiments/shared-recording-exercise/README.md) — the first comparison is built. See the [review of completeness claims](toolkit-review0.gpt63a.md#4-tighten-what-complete-means) before generalizing the individual passes.
 - [Three options](crossroads0.gpt63a.md#how-the-three-options-fit) and [what to integrate now](crossroads0.gpt63a.md#what-to-integrate-now) — which parts could support several offerings while the experiments remain independent.
 - [Decision brief](crossroads0.gpt63a.md) — [complete flight recording through `tracing`](crossroads0.gpt63a.md#complete-flight-recording-through-tracing) and [uncapped growth versus backpressure](crossroads0.gpt63a.md#capacity-and-backpressure-are-separate-policies).
@@ -46,6 +49,7 @@ The [workspace](../../Cargo.toml) contains eight crates including the [CPU hint]
 
 ## Where did each idea come from?
 
+- [Toolkit synthesis](toolkit-synthesis0.gemini-4-neon.md) — consolidates Waves 1–2 and the post-hardening `8/8` Exercise 5 scorecard into the flagship Row reference, three peer offerings, and the seven-layer swappable decision stack.
 - [Original seven axes](options0.gemini-4-carbon.md) and [topology proposal](zonal-topology0.gemini-4-carbon.md) — hypotheses before the trials.
 - [CPU arenas](../../experiments/rseq-per-cpu-arena/README.md) — separate choosing a CPU from using a restartable sequence to reserve a slot.
 - [Front ends](../../experiments/zero-registry-frontends/README.md) — global dispatch, Registry, direct Subscriber, native spans, dormant taps and allocators.
