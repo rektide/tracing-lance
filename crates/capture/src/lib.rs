@@ -1,9 +1,18 @@
-//! Zero-schema, zero-alloc `tracing_subscriber::Layer` front-end feeding
-//! `EventSlot<TracingSite>` + paired `rtrb<u8>` spill slices into a single
-//! [`Pool`] or multi-shard [`ShardedPool`].
+//! Zero-schema, zero-alloc `tracing` front-ends feeding `EventSlot<TracingSite>`
+//! and paired `rtrb<u8>` spill slices into a single [`Pool`] or multi-shard
+//! [`ShardedPool`].
+//!
+//! Two front-ends share one emission/spill core:
+//! - [`TracingLayer`]: `tracing_subscriber::Layer` for `Registry` composition.
+//! - [`RingweaveSubscriber`]: direct zero-`Registry` `tracing::Subscriber`
+//!   encoding `next_stamp()` into `tracing::Id` with zero heap allocations on
+//!   the hot path.
 //!
 //! Capture time does ZERO key matching, ZERO metadata copying, and ZERO heap
 //! allocations for strings/bytes: everything defers behind `&'static Metadata`.
+
+pub mod subscriber;
+pub use subscriber::RingweaveSubscriber;
 
 use std::{
     cell::{Cell, RefCell},
@@ -39,10 +48,11 @@ pub struct TracingSite(pub &'static Metadata<'static>);
 
 const _: () = assert!(size_of::<EventSlot<TracingSite>>() == 64);
 
-// Static metadata for `Layer::on_follows_from(span, follows)` links emitted as
-// `Kind::Record` with `related = span_key` and inline `v0 = follows_key`.
+// Static metadata for `Layer::on_follows_from` / `Subscriber::record_follows_from`
+// links emitted as `Kind::Record` with `related = span_key` and inline
+// `v0 = follows_key`.
 static FOLLOWS_FROM_CALLSITE: DefaultCallsite = DefaultCallsite::new(&FOLLOWS_FROM_META);
-static FOLLOWS_FROM_META: Metadata<'static> = Metadata::new(
+pub(crate) static FOLLOWS_FROM_META: Metadata<'static> = Metadata::new(
     "follows_from",
     "trace_capture",
     Level::INFO,
@@ -53,7 +63,8 @@ static FOLLOWS_FROM_META: Metadata<'static> = Metadata::new(
     MetaKind::SPAN,
 );
 
-/// Static metadata emitted by [`Layer::on_follows_from`].
+/// Static metadata emitted by [`Layer::on_follows_from`] and
+/// [`Subscriber::record_follows_from`].
 #[inline]
 pub fn follows_from_metadata() -> &'static Metadata<'static> {
     &FOLLOWS_FROM_META
@@ -112,7 +123,7 @@ pub struct DropStats {
 
 impl DropStats {
     #[inline]
-    fn record(&self, reason: Refusal) {
+    pub(crate) fn record(&self, reason: Refusal) {
         match reason {
             Refusal::NoGrant => {
                 self.no_grant.fetch_add(1, Ordering::Relaxed);
@@ -137,7 +148,7 @@ impl DropStats {
     }
 }
 
-enum TargetPool {
+pub(crate) enum TargetPool {
     Single(Arc<Pool<EventSlot<TracingSite>>>),
     Sharded(Arc<ShardedPool<EventSlot<TracingSite>>>),
 }
@@ -152,16 +163,34 @@ impl TargetPool {
     }
 }
 
-thread_local! {
-    static ACTIVE: Cell<bool> = const { Cell::new(false) };
-    static SPILL_SCRATCH: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(512));
-    static TLS_CURSOR: RefCell<Cursor> = RefCell::default();
+struct EmitTls {
+    cursor: Cursor,
+    spill: Vec<u8>,
 }
 
-/// Reset the current thread's cached TLS [`Cursor`] (useful in tests when
-/// switching between pools on the same OS thread).
+impl EmitTls {
+    fn new() -> Self {
+        Self {
+            cursor: Cursor::default(),
+            spill: Vec::with_capacity(512),
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static EMIT_TLS: RefCell<EmitTls> = RefCell::new(EmitTls::new());
+}
+
+/// Reset the current thread's cached TLS [`Cursor`], spill scratch, and
+/// [`RingweaveSubscriber`] span stack (useful in tests when switching between
+/// subscribers or pools on the same OS thread).
 pub fn reset_thread_cursor() {
-    TLS_CURSOR.take();
+    EMIT_TLS.with_borrow_mut(|tls| {
+        tls.cursor = Cursor::default();
+        tls.spill.clear();
+    });
+    subscriber::reset_span_stack();
 }
 
 #[derive(Clone, Copy)]
@@ -173,10 +202,10 @@ fn tracked<'a, S: LookupSpan<'a>>(span: &SpanRef<'a, S>) -> Option<Tracked> {
     span.extensions().get::<Tracked>().copied()
 }
 
-struct Guard;
+pub(crate) struct Guard;
 impl Guard {
     #[inline]
-    fn enter() -> Option<Self> {
+    pub(crate) fn enter() -> Option<Self> {
         if ACTIVE.with(|f| f.replace(true)) {
             return None;
         }
@@ -190,8 +219,8 @@ impl Drop for Guard {
     }
 }
 
-/// Zero-alloc `tracing_subscriber::Layer` feeding leased `rtrb` pools.
-pub struct TracingLayer<C> {
+/// Shared emission core used by both [`TracingLayer`] and [`RingweaveSubscriber`].
+pub(crate) struct CaptureCore<C> {
     target: TargetPool,
     clock: C,
     policy: DeliveryPolicy,
@@ -199,175 +228,90 @@ pub struct TracingLayer<C> {
     drops: Arc<DropStats>,
 }
 
-impl<C: Clock> TracingLayer<C> {
-    pub fn single(
-        pool: Arc<Pool<EventSlot<TracingSite>>>,
+impl<C: Clock> CaptureCore<C> {
+    pub(crate) fn new(
+        target: TargetPool,
         clock: C,
         policy: DeliveryPolicy,
         render_debug: bool,
     ) -> Self {
         Self {
-            target: TargetPool::Single(pool),
+            target,
             clock,
             policy,
             render_debug,
             drops: Arc::new(DropStats::default()),
         }
-    }
-
-    pub fn sharded(
-        pool: Arc<ShardedPool<EventSlot<TracingSite>>>,
-        clock: C,
-        policy: DeliveryPolicy,
-        render_debug: bool,
-    ) -> Self {
-        Self {
-            target: TargetPool::Sharded(pool),
-            clock,
-            policy,
-            render_debug,
-            drops: Arc::new(DropStats::default()),
-        }
-    }
-
-    pub fn drop_stats(&self) -> Arc<DropStats> {
-        self.drops.clone()
     }
 
     #[inline]
-    fn push_slot(&self, slot: EventSlot<TracingSite>, spill: &[u8]) {
+    pub(crate) fn set_render_debug(&mut self, render_debug: bool) {
+        self.render_debug = render_debug;
+    }
+
+    #[inline]
+    pub(crate) fn drops(&self) -> &Arc<DropStats> {
+        &self.drops
+    }
+
+    #[inline]
+    fn push_with_cursor(&self, cursor: &mut Cursor, slot: EventSlot<TracingSite>, spill: &[u8]) {
         let pool = self.target.select();
-        TLS_CURSOR.with_borrow_mut(|cursor| {
-            let res = match self.policy {
-                DeliveryPolicy::Observability => pool.try_emit(cursor, slot, spill),
-                DeliveryPolicy::Authoritative => pool.emit_blocking(cursor, slot, spill),
-            };
-            if let Err(reason) = res {
-                if reason == Refusal::WrongRun {
-                    *cursor = Cursor::default();
-                    let retry = match self.policy {
-                        DeliveryPolicy::Observability => pool.try_emit(cursor, slot, spill),
-                        DeliveryPolicy::Authoritative => pool.emit_blocking(cursor, slot, spill),
-                    };
-                    if let Err(r2) = retry {
-                        self.drops.record(r2);
-                    }
-                } else {
-                    self.drops.record(reason);
+        let res = match self.policy {
+            DeliveryPolicy::Observability => pool.try_emit(cursor, slot, spill),
+            DeliveryPolicy::Authoritative => pool.emit_blocking(cursor, slot, spill),
+        };
+        if let Err(reason) = res {
+            if reason == Refusal::WrongRun {
+                *cursor = Cursor::default();
+                let retry = match self.policy {
+                    DeliveryPolicy::Observability => pool.try_emit(cursor, slot, spill),
+                    DeliveryPolicy::Authoritative => pool.emit_blocking(cursor, slot, spill),
+                };
+                if let Err(r2) = retry {
+                    self.drops.record(r2);
                 }
+            } else {
+                self.drops.record(reason);
             }
-        });
+        }
     }
 
     #[inline]
-    fn emit(
+    pub(crate) fn push_slot(&self, slot: EventSlot<TracingSite>, spill: &[u8]) {
+        EMIT_TLS.with_borrow_mut(|tls| self.push_with_cursor(&mut tls.cursor, slot, spill));
+    }
+
+    #[inline]
+    pub(crate) fn emit_empty(
         &self,
         site: &'static Metadata<'static>,
         kind: Kind,
         stamp: u64,
         related: u64,
-        record: impl FnOnce(&mut dyn Visit),
     ) {
-        let timestamp = self.clock.now();
-        SPILL_SCRATCH.with_borrow_mut(|spill_buf| {
-            spill_buf.clear();
-            let mut slot = EventSlot {
-                site: TracingSite(site),
-                timestamp,
-                stamp,
-                related,
-                v0: 0,
-                v1: 0,
-                spill_bytes: 0,
-                spill_fields: 0,
-                kind,
-                idx0: 0,
-                tag0: ScalarTag::Empty,
-                idx1: 0,
-                tag1: ScalarTag::Empty,
-                count: 0,
-                _pad: [0; 7],
-            };
-            record(&mut SpillVisitor {
-                slot: &mut slot,
-                spill: spill_buf,
-                render_debug: self.render_debug,
-            });
-            slot.spill_bytes = spill_buf.len() as u16;
-            if kind == Kind::Record && slot.count == 0 && slot.spill_fields == 0 {
-                return;
-            }
-            self.push_slot(slot, spill_buf.as_slice());
-        });
-    }
-
-    #[inline]
-    fn transition<S: Subscriber + for<'a> LookupSpan<'a>>(
-        &self,
-        id: &Id,
-        ctx: Context<'_, S>,
-        kind: Kind,
-        record: impl FnOnce(&mut dyn Visit),
-    ) {
-        let _guard = Guard::enter();
-        if _guard.is_none() && kind != Kind::Close {
-            return;
-        }
-        let Some(span) = ctx.span(id) else { return };
-        if let Some(t) = tracked(&span) {
-            let stamp = next_stamp();
-            self.emit(span.metadata(), kind, stamp, t.key, record);
-        }
-    }
-}
-
-impl<S, C> Layer<S> for TracingLayer<C>
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-    C: Clock,
-{
-    #[inline]
-    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        let Some(_guard) = Guard::enter() else { return };
-        let stamp = next_stamp();
-        let parent = ctx
-            .event_span(event)
-            .and_then(|s| tracked(&s))
-            .map_or(0, |t| t.key);
-        self.emit(event.metadata(), Kind::Event, stamp, parent, |v| {
-            event.record(v)
-        });
-    }
-
-    #[inline]
-    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
-        let Some(_guard) = Guard::enter() else { return };
-        let key = next_stamp();
-        let Some(span) = ctx.span(id) else { return };
-        let parent = span
-            .parent()
-            .and_then(|s| tracked(&s))
-            .map_or(0, |s| s.key);
-        span.extensions_mut().insert(Tracked { key });
-        self.emit(attrs.metadata(), Kind::Open, key, parent, |v| {
-            attrs.record(v)
-        });
-    }
-
-    #[inline]
-    fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
-        self.transition(id, ctx, Kind::Record, |v| values.record(v));
-    }
-
-    #[inline]
-    fn on_follows_from(&self, span: &Id, follows: &Id, ctx: Context<'_, S>) {
-        let Some(_guard) = Guard::enter() else { return };
-        let Some(span_key) = ctx.span(span).and_then(|s| tracked(&s)).map(|t| t.key) else {
-            return;
+        let slot = EventSlot {
+            site: TracingSite(site),
+            timestamp: self.clock.now(),
+            stamp,
+            related,
+            v0: 0,
+            v1: 0,
+            spill_bytes: 0,
+            spill_fields: 0,
+            kind,
+            idx0: 0,
+            tag0: ScalarTag::Empty,
+            idx1: 0,
+            tag1: ScalarTag::Empty,
+            count: 0,
+            _pad: [0; 7],
         };
-        let Some(follows_key) = ctx.span(follows).and_then(|s| tracked(&s)).map(|t| t.key) else {
-            return;
-        };
+        self.push_slot(slot, &[]);
+    }
+
+    #[inline]
+    pub(crate) fn emit_follows_from(&self, span_key: u64, follows_key: u64) {
         let slot = EventSlot {
             site: TracingSite(&FOLLOWS_FROM_META),
             timestamp: self.clock.now(),
@@ -389,30 +333,225 @@ where
     }
 
     #[inline]
+    pub(crate) fn emit_fields(
+        &self,
+        site: &'static Metadata<'static>,
+        kind: Kind,
+        stamp: u64,
+        related: u64,
+        record: impl FnOnce(&mut dyn Visit),
+    ) {
+        let _ = self.emit_fields_with_callsite(
+            site,
+            kind,
+            stamp,
+            related,
+            None::<fn(&Identifier) -> Option<&'static Metadata<'static>>>,
+            record,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn emit_fields_with_callsite(
+        &self,
+        site: &'static Metadata<'static>,
+        kind: Kind,
+        stamp: u64,
+        related: u64,
+        resolve_callsite: Option<impl FnOnce(&Identifier) -> Option<&'static Metadata<'static>>>,
+        record: impl FnOnce(&mut dyn Visit),
+    ) -> Option<&'static Metadata<'static>> {
+        let timestamp = self.clock.now();
+        let capture_callsite = resolve_callsite.is_some();
+        EMIT_TLS.with_borrow_mut(|tls| {
+            tls.spill.clear();
+            let mut slot = EventSlot {
+                site: TracingSite(site),
+                timestamp,
+                stamp,
+                related,
+                v0: 0,
+                v1: 0,
+                spill_bytes: 0,
+                spill_fields: 0,
+                kind,
+                idx0: 0,
+                tag0: ScalarTag::Empty,
+                idx1: 0,
+                tag1: ScalarTag::Empty,
+                count: 0,
+                _pad: [0; 7],
+            };
+            let first_callsite = {
+                let mut visitor = SpillVisitor {
+                    slot: &mut slot,
+                    spill: &mut tls.spill,
+                    render_debug: self.render_debug,
+                    capture_callsite,
+                    first_callsite: None,
+                };
+                record(&mut visitor);
+                visitor.first_callsite
+            };
+            slot.spill_bytes = tls.spill.len() as u16;
+            if kind == Kind::Record && slot.count == 0 && slot.spill_fields == 0 {
+                return None;
+            }
+            let mut resolved_meta = None;
+            if let Some(resolve) = resolve_callsite
+                && let Some(cs) = first_callsite
+                && let Some(resolved) = resolve(&cs)
+            {
+                slot.site = TracingSite(resolved);
+                resolved_meta = Some(resolved);
+            }
+            self.push_with_cursor(&mut tls.cursor, slot, tls.spill.as_slice());
+            resolved_meta
+        })
+    }
+}
+
+/// Zero-alloc `tracing_subscriber::Layer` feeding leased `rtrb` pools.
+pub struct TracingLayer<C> {
+    core: CaptureCore<C>,
+}
+
+impl<C: Clock> TracingLayer<C> {
+    pub fn single(
+        pool: Arc<Pool<EventSlot<TracingSite>>>,
+        clock: C,
+        policy: DeliveryPolicy,
+        render_debug: bool,
+    ) -> Self {
+        Self {
+            core: CaptureCore::new(TargetPool::Single(pool), clock, policy, render_debug),
+        }
+    }
+
+    pub fn sharded(
+        pool: Arc<ShardedPool<EventSlot<TracingSite>>>,
+        clock: C,
+        policy: DeliveryPolicy,
+        render_debug: bool,
+    ) -> Self {
+        Self {
+            core: CaptureCore::new(TargetPool::Sharded(pool), clock, policy, render_debug),
+        }
+    }
+
+    pub fn drop_stats(&self) -> Arc<DropStats> {
+        self.core.drops().clone()
+    }
+
+    #[inline]
+    fn transition_empty<S: Subscriber + for<'a> LookupSpan<'a>>(
+        &self,
+        id: &Id,
+        ctx: Context<'_, S>,
+        kind: Kind,
+    ) {
+        let Some(_guard) = Guard::enter() else { return };
+        let Some(span) = ctx.span(id) else { return };
+        if let Some(t) = tracked(&span) {
+            self.core.emit_empty(span.metadata(), kind, next_stamp(), t.key);
+        }
+    }
+}
+
+impl<S, C> Layer<S> for TracingLayer<C>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    C: Clock,
+{
+    #[inline]
+    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+        let Some(_guard) = Guard::enter() else { return };
+        let stamp = next_stamp();
+        let parent = ctx
+            .event_span(event)
+            .and_then(|s| tracked(&s))
+            .map_or(0, |t| t.key);
+        self.core
+            .emit_fields(event.metadata(), Kind::Event, stamp, parent, |v| {
+                event.record(v)
+            });
+    }
+
+    #[inline]
+    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+        let Some(_guard) = Guard::enter() else { return };
+        let key = next_stamp();
+        let Some(span) = ctx.span(id) else { return };
+        let parent = span
+            .parent()
+            .and_then(|s| tracked(&s))
+            .map_or(0, |s| s.key);
+        span.extensions_mut().insert(Tracked { key });
+        self.core
+            .emit_fields(attrs.metadata(), Kind::Open, key, parent, |v| {
+                attrs.record(v)
+            });
+    }
+
+    #[inline]
+    fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+        let Some(_guard) = Guard::enter() else { return };
+        let Some(span) = ctx.span(id) else { return };
+        if let Some(t) = tracked(&span) {
+            self.core
+                .emit_fields(span.metadata(), Kind::Record, next_stamp(), t.key, |v| {
+                    values.record(v)
+                });
+        }
+    }
+
+    #[inline]
+    fn on_follows_from(&self, span: &Id, follows: &Id, ctx: Context<'_, S>) {
+        let Some(_guard) = Guard::enter() else { return };
+        let Some(span_key) = ctx.span(span).and_then(|s| tracked(&s)).map(|t| t.key) else {
+            return;
+        };
+        let Some(follows_key) = ctx.span(follows).and_then(|s| tracked(&s)).map(|t| t.key) else {
+            return;
+        };
+        self.core.emit_follows_from(span_key, follows_key);
+    }
+
+    #[inline]
     fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
-        self.transition(id, ctx, Kind::Enter, |_| {});
+        self.transition_empty(id, ctx, Kind::Enter);
     }
 
     #[inline]
     fn on_exit(&self, id: &Id, ctx: Context<'_, S>) {
-        self.transition(id, ctx, Kind::Exit, |_| {});
+        self.transition_empty(id, ctx, Kind::Exit);
     }
 
     #[inline]
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
-        self.transition(&id, ctx, Kind::Close, |_| {});
+        self.transition_empty(&id, ctx, Kind::Close);
     }
 }
 
-struct SpillVisitor<'a> {
+pub(crate) struct SpillVisitor<'a> {
     slot: &'a mut EventSlot<TracingSite>,
     spill: &'a mut Vec<u8>,
     render_debug: bool,
+    capture_callsite: bool,
+    first_callsite: Option<Identifier>,
 }
 
 impl SpillVisitor<'_> {
     #[inline]
+    fn note_field(&mut self, f: &Field) {
+        if self.capture_callsite && self.first_callsite.is_none() {
+            self.first_callsite = Some(f.callsite());
+        }
+    }
+
+    #[inline]
     fn put_scalar(&mut self, f: &Field, tag: ScalarTag, spill_tag: SpillTag, bits: u64) {
+        self.note_field(f);
         let fidx = f.index();
         if fidx >= 255 {
             return;
@@ -458,6 +597,7 @@ impl Visit for SpillVisitor<'_> {
     }
     #[inline]
     fn record_str(&mut self, f: &Field, value: &str) {
+        self.note_field(f);
         if f.index() < 255
             && push_spill_field(self.spill, f.index() as u8, SpillTag::Utf8, value.as_bytes())
         {
@@ -466,6 +606,7 @@ impl Visit for SpillVisitor<'_> {
     }
     #[inline]
     fn record_bytes(&mut self, f: &Field, value: &[u8]) {
+        self.note_field(f);
         if f.index() < 255
             && push_spill_field(self.spill, f.index() as u8, SpillTag::Bytes, value)
         {
@@ -473,6 +614,7 @@ impl Visit for SpillVisitor<'_> {
         }
     }
     fn record_debug(&mut self, f: &Field, value: &dyn fmt::Debug) {
+        self.note_field(f);
         if !self.render_debug || f.index() >= 255 {
             return;
         }

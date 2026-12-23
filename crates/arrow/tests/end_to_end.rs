@@ -3,12 +3,15 @@ use arrow_array::{
     UInt8Array, UInt64Array, types::UInt16Type,
 };
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
 use trace_arrow::{ArrowProcessor, ExtraValueTag, KnownKey, decode_extra_row};
-use trace_capture::{DeliveryPolicy, TracingLayer, TracingSite, reset_thread_cursor};
+use trace_capture::{
+    DeliveryPolicy, RingweaveSubscriber, TracingLayer, TracingSite, reset_thread_cursor,
+};
 use trace_driver::{DriverHandle, ParkedWake, ShardedDriver};
 use trace_event::{
     DirectSite, EventSlot, InstantClock, Kind, ScalarTag, SiteDescriptor, SpillTag, direct_event_2,
@@ -776,4 +779,295 @@ fn extra_tag_distinguishes_typed_values_from_strings_after_producer_drop() {
         decode_extra_row(sliced.column_by_name("extra").unwrap(), 0),
         expected
     );
+}
+
+#[test]
+fn ringweave_subscriber_matches_tracing_layer_in_self_contained_arrow() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct DecodedObs {
+        kind: u8,
+        callsite: String,
+        level: u8,
+        status_u64: Option<u64>,
+        logical_span: Option<usize>,
+        logical_related: Option<usize>,
+        follows_from: Option<usize>,
+        extras: Vec<(String, String, ExtraValueTag)>,
+    }
+
+    fn run_parity_workload() {
+        let req_a = tracing::info_span!(
+            parent: None,
+            "request",
+            req_id = "req_a",
+            stage = tracing::field::Empty
+        );
+        let req_b = tracing::info_span!(
+            parent: None,
+            "request",
+            req_id = "req_b",
+            stage = tracing::field::Empty
+        );
+        req_b.follows_from(&req_a);
+        req_a.record("stage", "parsed");
+        req_a.record("stage", "routed");
+        tracing::error!(
+            parent: &req_a,
+            status = -3_i64,
+            payload = "a\u{0001}b"
+        );
+        drop(req_a);
+        drop(req_b);
+    }
+
+    fn decode_self_contained_batches(batches: &[RecordBatch]) -> Vec<DecodedObs> {
+        let mut span_ids: HashMap<u64, usize> = HashMap::new();
+        let mut next_span = 1usize;
+        let mut out = Vec::new();
+
+        for batch in batches {
+            let stamps = batch
+                .column_by_name("stamp")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            let related = batch
+                .column_by_name("related")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            let kinds = batch
+                .column_by_name("kind")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt8Array>()
+                .unwrap();
+            let levels = batch
+                .column_by_name("level")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt8Array>()
+                .unwrap();
+            let callsites = batch
+                .column_by_name("callsite")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<DictionaryArray<UInt16Type>>()
+                .unwrap();
+            let callsite_names = callsites
+                .values()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let statuses = batch
+                .column_by_name("status")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            let extra_col = batch.column_by_name("extra").unwrap();
+
+            for row in 0..batch.num_rows() {
+                let kind = kinds.value(row);
+                let stamp = stamps.value(row);
+                let rel = related.value(row);
+                let callsite = callsite_names
+                    .value(usize::from(callsites.keys().value(row)))
+                    .to_owned();
+                let level = levels.value(row);
+                let status_u64 = (!statuses.is_null(row)).then(|| statuses.value(row));
+
+                let logical_span = if kind == Kind::Open as u8 {
+                    let id = next_span;
+                    next_span += 1;
+                    span_ids.insert(stamp, id);
+                    Some(id)
+                } else {
+                    None
+                };
+
+                let logical_related = (rel != 0).then(|| {
+                    *span_ids
+                        .get(&rel)
+                        .expect("related stamp must reference an opened span")
+                });
+
+                let mut follows_from = None;
+                let mut extras = Vec::new();
+                for (k, v, tag) in decode_extra_row(extra_col, row) {
+                    if callsite == "trace_capture::follows_from"
+                        && k == "follows_from"
+                        && tag == ExtraValueTag::U64
+                    {
+                        let raw_follows: u64 =
+                            v.parse().expect("follows_from extra value must parse as u64");
+                        let logical_follows = *span_ids
+                            .get(&raw_follows)
+                            .expect("follows_from stamp must reference an opened span");
+                        follows_from = Some(logical_follows);
+                    } else {
+                        extras.push((k.to_owned(), v.to_owned(), tag));
+                    }
+                }
+
+                out.push(DecodedObs {
+                    kind,
+                    callsite,
+                    level,
+                    status_u64,
+                    logical_span,
+                    logical_related,
+                    follows_from,
+                    extras,
+                });
+            }
+        }
+        out
+    }
+
+    let known = [KnownKey::u64("status")];
+
+    // 1. Run through TracingLayer + Registry, then drop ALL producers/processors.
+    let layer_batches: Vec<RecordBatch> = {
+        let (p, r) = pool(Config::growable(4, 16, 64, 1024));
+        let layer = TracingLayer::single(
+            p.clone(),
+            InstantClock::new(),
+            DeliveryPolicy::Authoritative,
+            false,
+        );
+        let drops = layer.drop_stats();
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
+
+        let out: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
+        let out_cb = out.clone();
+        let arrow = ArrowProcessor::new(&known, 64, move |b| {
+            out_cb.lock().unwrap().push(b);
+        });
+        let drv = DriverHandle::spawn(r, arrow, ParkedWake::default(), 64);
+
+        reset_thread_cursor();
+        tracing::dispatcher::with_default(&dispatch, run_parity_workload);
+        reset_thread_cursor();
+
+        let _ = drv.flush();
+        let proc = drv.shutdown();
+        assert_eq!(drops.total_dropped(), 0);
+        drop(dispatch);
+        drop(proc);
+        drop(p);
+        Arc::try_unwrap(out)
+            .expect("sole owner of TracingLayer batches")
+            .into_inner()
+            .unwrap()
+    };
+
+    // 2. Run exact same workload through RingweaveSubscriber (zero Registry!),
+    //    then drop ALL producers/processors.
+    let subscriber_batches: Vec<RecordBatch> = {
+        let (p, r) = pool(Config::growable(4, 16, 64, 1024));
+        let sub = RingweaveSubscriber::new(
+            p.clone(),
+            InstantClock::new(),
+            DeliveryPolicy::Authoritative,
+        );
+        let drops = sub.drops().clone();
+        let dispatch = tracing::Dispatch::new(sub);
+
+        let out: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
+        let out_cb = out.clone();
+        let arrow = ArrowProcessor::new(&known, 64, move |b| {
+            out_cb.lock().unwrap().push(b);
+        });
+        let drv = DriverHandle::spawn(r, arrow, ParkedWake::default(), 64);
+
+        reset_thread_cursor();
+        tracing::dispatcher::with_default(&dispatch, run_parity_workload);
+        reset_thread_cursor();
+
+        let _ = drv.flush();
+        let proc = drv.shutdown();
+        assert_eq!(drops.total_dropped(), 0);
+        drop(dispatch);
+        drop(proc);
+        drop(p);
+        Arc::try_unwrap(out)
+            .expect("sole owner of RingweaveSubscriber batches")
+            .into_inner()
+            .unwrap()
+    };
+
+    // 3. Decode completely producer-free and assert exact parity.
+    let layer_obs = decode_self_contained_batches(&layer_batches);
+    let sub_obs = decode_self_contained_batches(&subscriber_batches);
+
+    assert_eq!(sub_obs, layer_obs);
+    assert_eq!(sub_obs.len(), 8);
+
+    // Verify exact decoded semantics of the parity workload:
+    // [0] Open(req_a), [1] Open(req_b), [2] Record(follows_from),
+    // [3] Record(stage=parsed), [4] Record(stage=routed),
+    // [5] Event(ERROR status=-3 payload="a\u{0001}b"),
+    // [6] Close(req_a), [7] Close(req_b)
+    assert_eq!(sub_obs[0].kind, Kind::Open as u8);
+    assert_eq!(sub_obs[0].logical_span, Some(1));
+    assert_eq!(sub_obs[0].logical_related, None);
+    assert_eq!(
+        sub_obs[0].extras,
+        vec![("req_id".to_owned(), "req_a".to_owned(), ExtraValueTag::Utf8)]
+    );
+
+    assert_eq!(sub_obs[1].kind, Kind::Open as u8);
+    assert_eq!(sub_obs[1].logical_span, Some(2));
+    assert_eq!(sub_obs[1].logical_related, None);
+    assert_eq!(
+        sub_obs[1].extras,
+        vec![("req_id".to_owned(), "req_b".to_owned(), ExtraValueTag::Utf8)]
+    );
+
+    assert_eq!(sub_obs[2].kind, Kind::Record as u8);
+    assert_eq!(sub_obs[2].callsite, "trace_capture::follows_from");
+    assert_eq!(sub_obs[2].logical_related, Some(2));
+    assert_eq!(sub_obs[2].follows_from, Some(1));
+    assert!(sub_obs[2].extras.is_empty());
+
+    assert_eq!(sub_obs[3].kind, Kind::Record as u8);
+    assert_eq!(sub_obs[3].logical_related, Some(1));
+    assert_eq!(
+        sub_obs[3].extras,
+        vec![("stage".to_owned(), "parsed".to_owned(), ExtraValueTag::Utf8)]
+    );
+
+    assert_eq!(sub_obs[4].kind, Kind::Record as u8);
+    assert_eq!(sub_obs[4].logical_related, Some(1));
+    assert_eq!(
+        sub_obs[4].extras,
+        vec![("stage".to_owned(), "routed".to_owned(), ExtraValueTag::Utf8)]
+    );
+
+    assert_eq!(sub_obs[5].kind, Kind::Event as u8);
+    assert_eq!(sub_obs[5].level, 4); // Level::ERROR
+    assert_eq!(sub_obs[5].logical_related, Some(1));
+    assert_eq!(sub_obs[5].status_u64, None);
+    assert_eq!(
+        sub_obs[5].extras,
+        vec![
+            ("status".to_owned(), "-3".to_owned(), ExtraValueTag::I64),
+            (
+                "payload".to_owned(),
+                "a\u{0001}b".to_owned(),
+                ExtraValueTag::Utf8
+            ),
+        ]
+    );
+
+    assert_eq!(sub_obs[6].kind, Kind::Close as u8);
+    assert_eq!(sub_obs[6].logical_related, Some(1));
+    assert!(sub_obs[6].extras.is_empty());
+
+    assert_eq!(sub_obs[7].kind, Kind::Close as u8);
+    assert_eq!(sub_obs[7].logical_related, Some(2));
+    assert!(sub_obs[7].extras.is_empty());
 }
