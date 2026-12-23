@@ -20,6 +20,7 @@ use std::{
     fmt::Write as _,
     hash::{BuildHasherDefault, Hasher},
     sync::Arc,
+    time::{Duration, Instant},
 };
 use trace_event::{
     EventSlot, ScalarTag, SiteDescriptor, SpillTag, decode_spill_fields, stamp_thread_idx,
@@ -230,6 +231,8 @@ pub struct ArrowProcessor<F> {
     scratch_val: String,
 
     pending_rows: usize,
+    max_batch_age: Option<Duration>,
+    first_row_at: Option<Instant>,
     total_rows: usize,
     total_batches: usize,
     on_batch: F,
@@ -294,10 +297,28 @@ impl<F: FnMut(RecordBatch)> ArrowProcessor<F> {
             extra_type,
             scratch_val: String::with_capacity(64),
             pending_rows: 0,
+            max_batch_age: None,
+            first_row_at: None,
             total_rows: 0,
             total_batches: 0,
             on_batch,
         }
+    }
+
+    /// Configure an opt-in non-sliding maximum age for buffered partial batches.
+    ///
+    /// When set, [`Processor::on_idle`] flushes a partial batch once the age of
+    /// its oldest buffered row reaches `max_age`.
+    pub fn with_max_batch_age(mut self, max_age: Duration) -> Self {
+        self.max_batch_age = Some(max_age);
+        self
+    }
+
+    /// Configure or clear the opt-in non-sliding maximum age for buffered
+    /// partial batches.
+    pub fn with_optional_max_batch_age(mut self, max_age: Option<Duration>) -> Self {
+        self.max_batch_age = max_age;
+        self
     }
 
     pub fn schema(&self) -> &SchemaRef {
@@ -396,6 +417,36 @@ impl<F: FnMut(RecordBatch)> ArrowProcessor<F> {
     }
 
     #[inline]
+    fn append_scalar_extra(
+        &mut self,
+        key_sym: u16,
+        tag: ScalarTag,
+        bits: u64,
+        row_has_extra: &mut bool,
+    ) {
+        self.scratch_val.clear();
+        match tag {
+            ScalarTag::U64 => {
+                let _ = write!(&mut self.scratch_val, "{bits}");
+            }
+            ScalarTag::I64 => {
+                let _ = write!(&mut self.scratch_val, "{}", bits as i64);
+            }
+            ScalarTag::F64 => {
+                let _ = write!(&mut self.scratch_val, "{}", f64::from_bits(bits));
+            }
+            ScalarTag::Bool => {
+                let _ = write!(&mut self.scratch_val, "{}", bits != 0);
+            }
+            ScalarTag::Empty => return,
+        }
+        let val = std::mem::take(&mut self.scratch_val);
+        self.append_extra(key_sym, &val);
+        self.scratch_val = val;
+        *row_has_extra = true;
+    }
+
+    #[inline]
     fn route_scalar(
         &mut self,
         route: FieldRoute,
@@ -441,37 +492,16 @@ impl<F: FnMut(RecordBatch)> ArrowProcessor<F> {
                     *written_mask |= bit;
                 }
             }
-            (FieldRoute::Extra { key_sym }, _) => {
-                self.scratch_val.clear();
-                match tag {
-                    ScalarTag::U64 => {
-                        let _ = write!(&mut self.scratch_val, "{bits}");
-                    }
-                    ScalarTag::I64 => {
-                        let _ = write!(&mut self.scratch_val, "{}", bits as i64);
-                    }
-                    ScalarTag::F64 => {
-                        let _ = write!(&mut self.scratch_val, "{}", f64::from_bits(bits));
-                    }
-                    ScalarTag::Bool => {
-                        let _ = write!(&mut self.scratch_val, "{}", bits != 0);
-                    }
-                    ScalarTag::Empty => return,
-                }
-                let val = std::mem::take(&mut self.scratch_val);
-                self.append_extra(key_sym, &val);
-                self.scratch_val = val;
-                *row_has_extra = true;
+            (FieldRoute::Extra { key_sym }, tag) => {
+                self.append_scalar_extra(key_sym, tag, bits, row_has_extra);
             }
-            (FieldRoute::Known { col_idx, .. }, _) => {
+            (FieldRoute::Known { col_idx, .. }, tag) => {
+                if tag == ScalarTag::Empty {
+                    return;
+                }
                 let name = self.known_keys[usize::from(col_idx)].name;
                 let key_sym = self.extra_keys.intern(name);
-                self.scratch_val.clear();
-                let _ = write!(&mut self.scratch_val, "{bits}");
-                let val = std::mem::take(&mut self.scratch_val);
-                self.append_extra(key_sym, &val);
-                self.scratch_val = val;
-                *row_has_extra = true;
+                self.append_scalar_extra(key_sym, tag, bits, row_has_extra);
             }
             (FieldRoute::None, _) => {}
         }
@@ -483,6 +513,7 @@ impl<F: FnMut(RecordBatch)> ArrowProcessor<F> {
         }
         let rows = self.pending_rows;
         self.pending_rows = 0;
+        self.first_row_at = None;
 
         let keys_arr = self.callsite_keys.finish();
         let dict_vals = self.callsites.as_string_array();
@@ -562,7 +593,7 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                                 ty: KnownType::DictStr,
                             },
                             SpillTag::Utf8,
-                        ) => {
+                        ) if std::str::from_utf8(val_bytes).is_ok() => {
                             let bit = 1_u64 << col_idx;
                             if written_mask & bit == 0
                                 && let Ok(s) = std::str::from_utf8(val_bytes)
@@ -714,9 +745,12 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                 extra.append_null();
             }
 
+            let was_empty = self.pending_rows == 0;
             self.pending_rows += 1;
             if self.pending_rows >= self.batch_size {
                 self.flush();
+            } else if was_empty && self.max_batch_age.is_some() {
+                self.first_row_at = Some(Instant::now());
             }
         }
         debug_assert_eq!(spill_off, spill_bytes.len());
@@ -724,5 +758,14 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
 
     fn on_flush(&mut self) {
         self.flush();
+    }
+
+    fn on_idle(&mut self) {
+        if self.pending_rows > 0
+            && let (Some(max_age), Some(first)) = (self.max_batch_age, self.first_row_at)
+            && first.elapsed() >= max_age
+        {
+            self.flush();
+        }
     }
 }
