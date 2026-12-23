@@ -1,0 +1,22 @@
+[package]
+name = "zonal-compio-lanes"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+arrow-array = "=58.4.2"
+compio = { version = "=0.19.2", default-features = false, features = ["runtime", "fs", "io", "time", "io-uring", "polling"] }
+libc = "=0.2.191"
+trace-arrow = { path = "../../crates/arrow" }
+trace-capture = { path = "../../crates/capture" }
+trace-event = { path = "../../crates/event" }
+trace-lease = { path = "../../crates/lease" }
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+tracing-core = { version = "=0.1.36", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry"] }
+
+[dev-dependencies]
+trace-driver = { path = "../../crates/driver" }
