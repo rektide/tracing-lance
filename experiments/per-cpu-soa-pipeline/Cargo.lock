@@ -461,6 +461,7 @@ dependencies = [
  "trace-event",
  "trace-lease",
  "tracing",
+ "tracing-core",
  "tracing-subscriber",
 ]
 

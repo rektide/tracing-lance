@@ -1000,6 +1000,7 @@ struct FreePoolState {
 struct ReadyQueueBox {
     mu: Mutex<ReadyQueueState>,
     cv: Condvar,
+    count: AtomicUsize,
 }
 
 struct ReadyQueueState {
@@ -1105,6 +1106,7 @@ impl SoaTilePool {
                     closed: false,
                 }),
                 cv: Condvar::new(),
+                count: AtomicUsize::new(0),
             },
             callsites: CallsiteTable::new(),
             policy,
@@ -1251,6 +1253,28 @@ impl SoaTilePool {
             .len()
     }
 
+    /// Number of sealed tiles currently queued in the ready queue waiting for a
+    /// consumer to dequeue them.
+    ///
+    /// Maintained lock-free alongside [`Self::available_write_tiles`] so
+    /// multi-tile grouping consumers can inspect queue depth and backpressure
+    /// without contending on the ready-queue mutex.
+    #[inline]
+    pub fn ready_tile_count(&self) -> usize {
+        self.ready.count.load(Ordering::Acquire)
+    }
+
+    /// Number of [`DeliveryPolicy::Authoritative`] writers currently blocked
+    /// waiting for tile credit to be recycled.
+    ///
+    /// Multi-tile grouping consumers can combine this with
+    /// [`Self::available_write_tiles`] and [`Self::ready_tile_count`] to flush
+    /// pinned batches early when writers are waiting on credit.
+    #[inline]
+    pub fn credit_waiter_count(&self) -> usize {
+        self.free.credit_waiters.load(Ordering::Acquire)
+    }
+
     /// Number of tiles currently free in the recycler plus any additional tiles
     /// still allocatable up to the configured cap.
     ///
@@ -1347,7 +1371,7 @@ impl SoaTilePool {
             drop(gate);
 
             loop {
-                if self.is_ready_queue_empty() {
+                if self.ready_tile_count() == 0 {
                     self.rotate_partials_for_credit();
                 }
                 let fg = self.free.mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -1375,24 +1399,31 @@ impl SoaTilePool {
         }
     }
 
-    fn is_ready_queue_empty(&self) -> bool {
-        self.ready
-            .mu
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .queue
-            .is_empty()
+    /// Returns `true` only when an authoritative writer is blocked waiting for
+    /// tile credit AND the ready queue is actually empty (starvation).
+    ///
+    /// When `ready` already contains sealed tiles (`ready_tile_count() > 0`),
+    /// active emitters continue filling their tiles normally to `TILE_ROWS`
+    /// instead of causing a 1-row partial-tile storm under backpressure.
+    #[inline]
+    fn needs_credit_rotation(&self) -> bool {
+        self.free.credit_waiters.load(Ordering::Acquire) > 0
+            && self.ready.count.load(Ordering::Acquire) == 0
     }
 
     fn rotate_partials_for_credit(&self) -> usize {
         let mut rotated = 0usize;
         for slot in &self.slots {
+            if self.ready_tile_count() > 0 {
+                break;
+            }
             if let Some(mut guard) = slot.tile.try_lock() {
                 let has_rows = guard.as_ref().is_some_and(|tile| tile.len > 0);
                 if has_rows && let Some(tile) = guard.take() {
                     drop(guard);
                     self.publish_tile(tile);
                     rotated += 1;
+                    break;
                 }
             }
         }
@@ -1455,6 +1486,7 @@ impl SoaTilePool {
         debug_assert!(tile.len > 0);
         let mut guard = self.ready.mu.lock().unwrap_or_else(|e| e.into_inner());
         guard.queue.push_back(tile);
+        self.ready.count.store(guard.queue.len(), Ordering::Release);
         drop(guard);
         self.published_tiles.fetch_add(1, Ordering::Release);
         self.ready.cv.notify_one();
@@ -1589,6 +1621,7 @@ impl SoaTilePool {
         let mut guard = self.ready.mu.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(tile) = guard.queue.pop_front() {
+                self.ready.count.store(guard.queue.len(), Ordering::Release);
                 return Some(tile);
             }
             if guard.closed {
@@ -1602,6 +1635,7 @@ impl SoaTilePool {
     pub fn recv_tile_timeout(&self, timeout: Duration) -> RecvTileResult {
         let mut guard = self.ready.mu.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tile) = guard.queue.pop_front() {
+            self.ready.count.store(guard.queue.len(), Ordering::Release);
             return RecvTileResult::Tile(tile);
         }
         if guard.closed {
@@ -1622,6 +1656,7 @@ impl SoaTilePool {
                 .unwrap_or_else(|e| e.into_inner());
             guard = g;
             if let Some(tile) = guard.queue.pop_front() {
+                self.ready.count.store(guard.queue.len(), Ordering::Release);
                 return RecvTileResult::Tile(tile);
             }
             if guard.closed {
@@ -1635,12 +1670,12 @@ impl SoaTilePool {
 
     /// Non-blocking pop of the next sealed tile.
     pub fn try_recv_tile(&self) -> Option<Box<SoaTileData>> {
-        self.ready
-            .mu
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .queue
-            .pop_front()
+        let mut guard = self.ready.mu.lock().unwrap_or_else(|e| e.into_inner());
+        let tile = guard.queue.pop_front();
+        if tile.is_some() {
+            self.ready.count.store(guard.queue.len(), Ordering::Release);
+        }
+        tile
     }
 
     /// Core hot-path row emission directly into the current CPU's active SoA tile.
@@ -1681,9 +1716,7 @@ impl SoaTilePool {
                     RowWriter::begin(tile, timestamp, stamp, related, kind, level, site_id);
                 fill(&mut writer);
                 writer.commit(skip_if_empty);
-                if tile.needs_rotate()
-                    || (tile.len > 0 && self.free.credit_waiters.load(Ordering::Acquire) > 0)
-                {
+                if tile.needs_rotate() || (tile.len > 0 && self.needs_credit_rotation()) {
                     let full = guard.take().unwrap();
                     drop(guard);
                     self.publish_tile(full);
@@ -1695,7 +1728,6 @@ impl SoaTilePool {
             drop(guard);
             return self.emit_after_rotate(
                 gate,
-                cpu,
                 prev,
                 timestamp,
                 stamp,
@@ -1758,9 +1790,7 @@ impl SoaTilePool {
                         RowWriter::begin(tile, timestamp, stamp, related, kind, level, site_id);
                     fill(&mut writer);
                     writer.commit(skip_if_empty);
-                    if tile.needs_rotate()
-                        || (tile.len > 0 && self.free.credit_waiters.load(Ordering::Acquire) > 0)
-                    {
+                    if tile.needs_rotate() || (tile.len > 0 && self.needs_credit_rotation()) {
                         let full = guard.take().unwrap();
                         drop(guard);
                         self.publish_tile(full);
@@ -1772,7 +1802,6 @@ impl SoaTilePool {
                 drop(guard);
                 return self.emit_after_rotate(
                     gate,
-                    start_cpu,
                     prev,
                     timestamp,
                     stamp,
@@ -1798,10 +1827,7 @@ impl SoaTilePool {
                             RowWriter::begin(tile, timestamp, stamp, related, kind, level, site_id);
                         fill(&mut writer);
                         writer.commit(skip_if_empty);
-                        if tile.needs_rotate()
-                            || (tile.len > 0
-                                && self.free.credit_waiters.load(Ordering::Acquire) > 0)
-                        {
+                        if tile.needs_rotate() || (tile.len > 0 && self.needs_credit_rotation()) {
                             let full = guard.take().unwrap();
                             drop(guard);
                             self.publish_tile(full);
@@ -1813,7 +1839,6 @@ impl SoaTilePool {
                     drop(guard);
                     return self.emit_after_rotate(
                         gate,
-                        idx,
                         prev,
                         timestamp,
                         stamp,
@@ -1843,7 +1868,6 @@ impl SoaTilePool {
     fn emit_after_rotate<'a, F>(
         &'a self,
         gate: OfferGateGuard<'a>,
-        preferred_slot: usize,
         prev: Option<Box<SoaTileData>>,
         timestamp: u64,
         stamp: u64,
@@ -1873,7 +1897,13 @@ impl SoaTilePool {
             }
         };
 
-        let mut checked_out = CheckedOutTile::new(self, preferred_slot, tile);
+        // Re-probe the current CPU AFTER `acquire_tile()` returns: under
+        // Authoritative backpressure the thread may have slept on `free.cv` and
+        // woken on a different CPU. Installing into the post-wakeup CPU's slot
+        // keeps subsequent rows on the hot path instead of stranding a 1-row
+        // tile in the stale pre-sleep slot.
+        let install_slot = cpu_probe::current_cpu_id() % self.slots.len();
+        let mut checked_out = CheckedOutTile::new(self, install_slot, tile);
         {
             let mut writer = RowWriter::begin(
                 checked_out.tile_mut(),
@@ -1893,19 +1923,16 @@ impl SoaTilePool {
             self.return_unused_tile(tile);
             return Ok(());
         }
-        if tile.needs_rotate()
-            || self.is_closed()
-            || self.free.credit_waiters.load(Ordering::Acquire) > 0
-        {
+        if tile.needs_rotate() || self.is_closed() || self.needs_credit_rotation() {
             self.publish_tile(tile);
             return Ok(());
         }
-        self.install_or_publish(preferred_slot, tile);
+        self.install_or_publish(install_slot, tile);
         Ok(())
     }
 
     fn install_or_publish(&self, preferred_slot: usize, tile: Box<SoaTileData>) {
-        if self.is_closed() || self.free.credit_waiters.load(Ordering::Acquire) > 0 {
+        if self.is_closed() || self.needs_credit_rotation() {
             self.publish_tile(tile);
             return;
         }

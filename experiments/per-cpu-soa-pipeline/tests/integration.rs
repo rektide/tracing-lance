@@ -1603,63 +1603,188 @@ fn close_fences_in_flight_debug_formatter_and_rejects_post_close_writes() {
 
 #[test]
 fn one_tile_two_cpus_authoritative_never_deadlocks() {
-    let pool = SoaTilePool::new(2, 1, 1, DeliveryPolicy::Authoritative);
-    assert_eq!(pool.num_cpu_slots(), 2);
-    assert_eq!(pool.capacity_mode(), CapacityMode::Capped(1));
+    for _round in 0..5 {
+        let pool = SoaTilePool::new(2, 1, 1, DeliveryPolicy::Authoritative);
+        assert_eq!(pool.num_cpu_slots(), 2);
+        assert_eq!(pool.capacity_mode(), CapacityMode::Capped(1));
 
-    let observed_statuses = Arc::new(Mutex::new(Vec::<u64>::new()));
-    let observed_bg = Arc::clone(&observed_statuses);
+        let observed_statuses = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let observed_bg = Arc::clone(&observed_statuses);
+        let consumer = spawn_arrow_consumer(
+            Arc::clone(&pool),
+            ClockCalibration::identity(0),
+            move |batch| {
+                let rows = decode_batches(&[batch]);
+                let mut dst = observed_bg.lock().unwrap();
+                for r in rows {
+                    if let Some(s) = r.status {
+                        dst.push(s);
+                    }
+                }
+            },
+        );
+
+        let pool_tx = Arc::clone(&pool);
+        let emitter = thread::spawn(move || {
+            reset_thread_state();
+            let subscriber = SoaTracingSubscriber::new(pool_tx, NoClock, true);
+            let dispatch = dispatcher::Dispatch::new(subscriber);
+            dispatcher::with_default(&dispatch, || {
+                #[cfg(target_os = "linux")]
+                if num_logical_cpus() >= 2 {
+                    cpu_probe::pin_current_thread(&[0]).expect("pin to CPU 0");
+                }
+                tracing::info!(status = 201_u64);
+
+                #[cfg(target_os = "linux")]
+                if num_logical_cpus() >= 2 {
+                    cpu_probe::pin_current_thread(&[1]).expect("pin to CPU 1");
+                }
+                let started = Instant::now();
+                tracing::info!(status = 202_u64);
+                let elapsed = started.elapsed();
+                assert!(
+                    elapsed < Duration::from_millis(50),
+                    "second emit on CPU 1 with Capped(1) Authoritative stalled for {elapsed:?}"
+                );
+            });
+        });
+        emitter.join().expect("emitter thread panicked");
+
+        pool.flush_and_close();
+        let stats = consumer.join().expect("consumer thread panicked");
+
+        assert_eq!(pool.dropped_events(), 0);
+        assert_eq!(stats.total_rows, 2);
+        let mut statuses = observed_statuses.lock().unwrap().clone();
+        statuses.sort_unstable();
+        assert_eq!(statuses, vec![201, 202]);
+        assert_eq!(pool.in_flight_batches(), 0);
+        assert_eq!(pool.ready_tile_count(), 0);
+        assert_eq!(pool.credit_waiter_count(), 0);
+        assert_eq!(pool.free_tiles(), 1);
+    }
+}
+
+#[test]
+fn authoritative_backpressure_keeps_full_tiles_without_one_row_storm() {
+    const MAX_TILES: usize = 16;
+    const PRODUCERS: usize = 8;
+    const TOTAL_ROWS: usize = MAX_TILES * TILE_ROWS * 4; // 65,536 rows = 64 full tiles
+    const ROWS_PER_PRODUCER: usize = TOTAL_ROWS / PRODUCERS;
+
+    let pool = SoaTilePool::for_host(MAX_TILES, MAX_TILES, DeliveryPolicy::Authoritative);
+    assert_eq!(pool.capacity_mode(), CapacityMode::Capped(MAX_TILES));
+    assert_eq!(pool.ready_tile_count(), 0);
+    assert_eq!(pool.credit_waiter_count(), 0);
+
+    let max_ready_seen = Arc::new(AtomicUsize::new(0));
+    let max_waiters_seen = Arc::new(AtomicUsize::new(0));
+    let min_avail_seen = Arc::new(AtomicUsize::new(MAX_TILES));
+    let full_batches = Arc::new(AtomicUsize::new(0));
+    let one_row_batches = Arc::new(AtomicUsize::new(0));
+    let max_ready_bg = Arc::clone(&max_ready_seen);
+    let max_waiters_bg = Arc::clone(&max_waiters_seen);
+    let min_avail_bg = Arc::clone(&min_avail_seen);
+    let full_bg = Arc::clone(&full_batches);
+    let one_row_bg = Arc::clone(&one_row_batches);
+    let pool_obs = Arc::clone(&pool);
+
+    // Deliberately slow consumer: sleeps 2 ms per tile to guarantee heavy
+    // `credit_waiters > 0` backpressure across the entire run.
     let consumer = spawn_arrow_consumer(
         Arc::clone(&pool),
         ClockCalibration::identity(0),
         move |batch| {
-            let rows = decode_batches(&[batch]);
-            let mut dst = observed_bg.lock().unwrap();
-            for r in rows {
-                if let Some(s) = r.status {
-                    dst.push(s);
-                }
+            let n = batch.num_rows();
+            if n == TILE_ROWS {
+                full_bg.fetch_add(1, Ordering::Relaxed);
+            } else if n == 1 {
+                one_row_bg.fetch_add(1, Ordering::Relaxed);
             }
+            thread::sleep(Duration::from_millis(2));
+            max_ready_bg.fetch_max(pool_obs.ready_tile_count(), Ordering::Relaxed);
+            max_waiters_bg.fetch_max(pool_obs.credit_waiter_count(), Ordering::Relaxed);
+            min_avail_bg.fetch_min(pool_obs.available_write_tiles(), Ordering::Relaxed);
         },
     );
 
-    let pool_tx = Arc::clone(&pool);
-    let emitter = thread::spawn(move || {
-        reset_thread_state();
-        let subscriber = SoaTracingSubscriber::new(pool_tx, NoClock, true);
-        let dispatch = dispatcher::Dispatch::new(subscriber);
-        dispatcher::with_default(&dispatch, || {
-            #[cfg(target_os = "linux")]
-            if num_logical_cpus() >= 2 {
-                cpu_probe::pin_current_thread(&[0]).expect("pin to CPU 0");
-            }
-            tracing::info!(status = 201_u64);
+    let start_barrier = Arc::new(Barrier::new(PRODUCERS));
+    let mut handles = Vec::with_capacity(PRODUCERS);
+    for tid in 0..PRODUCERS {
+        let pool_tx = Arc::clone(&pool);
+        let barrier = Arc::clone(&start_barrier);
+        handles.push(thread::spawn(move || {
+            reset_thread_state();
+            let subscriber = SoaTracingSubscriber::new(pool_tx, NoClock, false);
+            let dispatch = dispatcher::Dispatch::new(subscriber);
+            barrier.wait();
+            dispatcher::with_default(&dispatch, || {
+                for i in 0..ROWS_PER_PRODUCER {
+                    tracing::info!(
+                        status = 200_u64,
+                        latency_us = ((tid * ROWS_PER_PRODUCER + i) & 0xffff) as u64,
+                        ok = true,
+                        route = "/wal/backpressure",
+                    );
+                }
+            });
+        }));
+    }
 
-            #[cfg(target_os = "linux")]
-            if num_logical_cpus() >= 2 {
-                cpu_probe::pin_current_thread(&[1]).expect("pin to CPU 1");
-            }
-            let started = Instant::now();
-            tracing::info!(status = 202_u64);
-            let elapsed = started.elapsed();
-            assert!(
-                elapsed < Duration::from_millis(50),
-                "second emit on CPU 1 with Capped(1) Authoritative stalled for {elapsed:?}"
-            );
-        });
-    });
-    emitter.join().expect("emitter thread panicked");
+    for h in handles {
+        h.join().expect("producer thread panicked");
+    }
 
     pool.flush_and_close();
     let stats = consumer.join().expect("consumer thread panicked");
 
-    assert_eq!(pool.dropped_events(), 0);
-    assert_eq!(stats.total_rows, 2);
-    let mut statuses = observed_statuses.lock().unwrap().clone();
-    statuses.sort_unstable();
-    assert_eq!(statuses, vec![201, 202]);
+    let avg_rows_per_tile = stats.total_rows as f64 / stats.total_batches as f64;
+    let peak_ready = max_ready_seen.load(Ordering::Relaxed);
+    let peak_waiters = max_waiters_seen.load(Ordering::Relaxed);
+    let min_avail = min_avail_seen.load(Ordering::Relaxed);
+    let full = full_batches.load(Ordering::Relaxed);
+    let one_row = one_row_batches.load(Ordering::Relaxed);
+    eprintln!(
+        "authoritative_backpressure: rows={}, batches={} (full={}, one_row={}), published={}, avg_rows_per_tile={:.2}, peak_ready={}, peak_credit_waiters={}, min_available_write_tiles={}",
+        stats.total_rows,
+        stats.total_batches,
+        full,
+        one_row,
+        pool.published_tiles(),
+        avg_rows_per_tile,
+        peak_ready,
+        peak_waiters,
+        min_avail,
+    );
+
+    assert_eq!(pool.dropped_events(), 0, "authoritative mode must drop 0 rows");
+    assert_eq!(stats.total_rows, TOTAL_ROWS, "all 65,536 rows must be delivered");
+    assert!(
+        peak_waiters > 0,
+        "test must exercise authoritative credit backpressure (peak_credit_waiters={peak_waiters})"
+    );
+    assert!(
+        peak_ready > 0,
+        "ready queue must accumulate full tiles under slow consumer (peak_ready={peak_ready})"
+    );
+    assert!(
+        stats.total_batches <= 80,
+        "expected <= 80 tiles (~64 full tiles), got {} tiles (avg {:.2} rows/tile) — partial-tile storm!",
+        stats.total_batches,
+        avg_rows_per_tile,
+    );
+    assert!(
+        avg_rows_per_tile >= 800.0,
+        "expected avg >= 800 rows/tile under backpressure, got {:.2} rows/tile across {} tiles",
+        avg_rows_per_tile,
+        stats.total_batches,
+    );
     assert_eq!(pool.in_flight_batches(), 0);
-    assert_eq!(pool.free_tiles(), 1);
+    assert_eq!(pool.ready_tile_count(), 0);
+    assert_eq!(pool.credit_waiter_count(), 0);
+    assert_eq!(pool.free_tiles(), MAX_TILES);
+    assert_eq!(pool.available_write_tiles(), MAX_TILES);
 }
 
 #[test]
