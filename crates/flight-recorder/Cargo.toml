@@ -1,0 +1,23 @@
+[package]
+name = "trace-flight-recorder"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+arrow-array.workspace = true
+trace-arrow.workspace = true
+trace-column.workspace = true
+trace-event.workspace = true
+trace-lease.workspace = true
+
+[dev-dependencies]
+arrow-schema.workspace = true
+trace-capture.workspace = true
+trace-cpu-hint.workspace = true
+trace-driver.workspace = true
+tracing.workspace = true
+tracing-core.workspace = true
+
+[lints]
+workspace = true

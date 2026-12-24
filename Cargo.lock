@@ -502,6 +502,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "trace-flight-recorder"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "trace-arrow",
+ "trace-capture",
+ "trace-column",
+ "trace-cpu-hint",
+ "trace-driver",
+ "trace-event",
+ "trace-lease",
+ "tracing",
+ "tracing-core",
+]
+
+[[package]]
 name = "trace-lease"
 version = "0.1.0"
 dependencies = [

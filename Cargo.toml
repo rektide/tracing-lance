@@ -9,6 +9,7 @@ members = [
     "crates/clock-rdtsc",
     "crates/column",
     "crates/cpu-hint",
+    "crates/flight-recorder",
 ]
 exclude = ["experiments", "crates/lance"]
 resolver = "3"
@@ -38,6 +39,7 @@ trace-column = { path = "crates/column" }
 trace-cpu-hint = { path = "crates/cpu-hint" }
 trace-driver = { path = "crates/driver" }
 trace-event = { path = "crates/event" }
+trace-flight-recorder = { path = "crates/flight-recorder" }
 trace-lease = { path = "crates/lease" }
 trace-metrics = { path = "crates/metrics" }
 
