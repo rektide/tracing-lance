@@ -6,7 +6,7 @@ publish.workspace = true
 
 [dependencies]
 arrow-array.workspace = true
-arrow-buffer = "=58.4.2"
+arrow-buffer.workspace = true
 arrow-schema.workspace = true
 trace-event.workspace = true
 trace-lease.workspace = true
