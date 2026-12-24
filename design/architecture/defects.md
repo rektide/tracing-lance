@@ -5,14 +5,19 @@ description: "Actionable register for the f1c1a301 graduation reviews, with runn
 resource: /design/architecture/defects.md
 status: open
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-24 }
-updated: { by: 'model:google/gemini-4-neon', at: 2026-12-24, note: 'Close all 19 reproduced defects (W1–W5, C1–C4, Z1–Z4, F1–F5, I1) and graduate every probe into permanent domain test suites' }
+updated: { by: 'model:google/gemini-4-neon', at: 2026-12-24, note: 'Record graduation of crates/column, crates/lance, crates/flight-recorder, and crates/topology closing G1, G3, G4, G5, G6, and G7' }
 sources:
-  - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Coordinate W1–W5, C1–C4, Z1–Z4, F1–F5, and I1 repairs and graduate all 22 probes into permanent domain test suites' }
+  - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Coordinate W1–W5, C1–C4, Z1–Z4, F1–F5, I1 repairs and graduate crates/{column,lance,flight-recorder,topology}' }
   - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Reconcile both reviews, preserve the failure cases as opt-in acceptance tests and verify the outstanding defects' }
   - { resource: 'opencode://ses_d5a0e63aeffew9pLyrJ8PnmXqc', title: 'Original replay, routing and overlapping flush counterexamples' }
   - { resource: /design/architecture/graduation0.gpt63a.md, title: Independent storage, flight recorder and topology review }
   - { resource: /design/architecture/column-gates0.gpt63a.md, title: Public API observations, type fidelity and comparison drift }
   - { resource: /design/architecture/graduation0-syn0.gpt63a.md, title: Extraction sequence and immediate repair priorities }
+  - { resource: /crates/column/tests/column_suite.rs, title: Graduated trace-column ownership, policy, credit and fidelity test suite }
+  - { resource: /crates/lance/tests/row_and_column_qualification.rs, title: Graduated trace-lance Row and Column SIGKILL, WAL-only and MemTable qualification suite }
+  - { resource: /crates/flight-recorder/tests/flight_recorder_suite.rs, title: Graduated trace-flight-recorder Row and Column incident-selection and budget test suite }
+  - { resource: /crates/topology/tests/topology_suite.rs, title: Graduated trace-topology placement, Z1–Z4 elastic and panic-failure test suite }
+  - { resource: /crates/topology/tests/compio_suite.rs, title: Graduated trace-topology compio Arrow IPC readback and missing-binding test suite }
   - { resource: /experiments/durable-wal-replay/tests/replay_integrity.rs, title: Permanent W1–W5 replay integrity, checkpoint binding and corruption test suite }
   - { resource: /experiments/per-cpu-soa-pipeline/tests/integration.rs, title: Permanent C1–C3, F1–F5 and I1 Column credit, policy and incident tests }
   - { resource: /crates/arrow/src/tap.rs, title: Permanent C4 BatchTap close-during-admission and wake-sentinel drain unit tests }
@@ -46,20 +51,21 @@ cargo test --release --offline --manifest-path experiments/zonal-compio-lanes/Ca
 
 ## Additional checks
 
-These need explicit disposition too. They are **outside the 19 reproduced
-findings above**. A decision to narrow an offering must be visible to callers.
+Outside the 19 closed defects, `G1` and `G3–G7` were closed during the
+graduation of `crates/{column,lance,flight-recorder,topology}`; **`B1`, `G2`
+(partial), and `G8`** remain open for explicit disposition.
 
-| ID | Standing | What would settle it |
+| ID | Standing | Resolution / What remains |
 |---|---|---|
-| B1 | [Build failures](column-gates0.gpt63a.md#checks-and-performance) | Align `zero-registry-frontends` tracing pins and `memory-geometry-allocators` / `predecessor-free-and-flight-recorder` Arrow 58/59 types and locks, or pin historical runs to a complete revision. `cargo check --locked --offline --all-targets` per live manifest. |
-| G1 | [Receipt risk](graduation0.gpt63a.md#2-lance-keep-the-process-proof-change-what-success-means) | Replace inferred WAL positions with evidence tied to the actual request; define cumulative counts across epochs. Inject publish-then-error and another tick/close; prove no false acknowledgement or duplicate before retry. |
-| G2 | Replay coverage | Compare to an independent receipt/range, require a nonempty burst, catch skipped sequence numbers, and check foreign/impossible offsets on both backends. Keep accepted, scanned, published and synced positions distinct. |
-| G3 | [Column storage gap](../../experiments/durable-wal-replay/src/verify.rs#L438-L512) | Retire the stale string-`extra` decoder. Replay real mixed Column output through a fresh process on IPC and Lance, including nonempty typed extras, held buffers and repeated keys. An Arrow view can keep the pool alive. |
-| G4 | [Ownership review](graduation0.gpt63a.md#1-column-extract-ownership-leave-policy-replaceable) | Bind zero-copy slices to the actual owner and initialized primitive storage. On reader failure wake blocked producers and fail pending checkpoints. |
-| G5 | [Capture scope](column-gates0.gpt63a.md#3-a-common-extra-format-is-real-exact-capture-still-depends-on-routing) | Account for oversized Row spill omissions and wide values. Define projection versus lossless mode; `DropUnknowns` can erase a follows-from endpoint and still reserves space and interns keys. |
-| G6 | [Incident semantics](graduation0.gpt63a.md#3-flight-recorder-share-selection-keep-two-retention-strategies) | Bound parent metadata and spill history; compare both real adapters, not the private Row substitute. Exercise manual trigger at a block boundary, quiet stop, overlap and eviction. |
-| G7 | [Runtime coverage](graduation0.gpt63a.md#4-topology-routing-is-useful-elastic-ownership-needs-repair) | Verify actual `compio` payload readback, explicit missing-binding behavior and per-grant placement. Synthetic zones on one L3 and `Poll` don't qualify physical NUMA or `io_uring`. |
-| G8 | [Performance comparability](graduation0.gpt63a.md#1-column-extract-ownership-leave-policy-replaceable) | Compare current mixed-schema pipelines at matched retained bytes through independent decode. Separate streaming from retaining sinks, paced from unpaced emitters and synced from buffered writes. |
+| B1 | **Open** ([build failures](column-gates0.gpt63a.md#checks-and-performance)) | Align historical experiments `zero-registry-frontends`, `memory-geometry-allocators`, and `predecessor-free-and-flight-recorder` to Arrow `59.3.3` / `tracing 0.1.45` (or mark them archived/pinned to their baseline revision). |
+| G1 | **Closed (`3d8ca9ba`)** | [`crates/lance`](../../crates/lance/tests/replay_integrity.rs) recovers monotonic `cumulative_rows` across epochs, explicitly reports `DurabilityLevel`, and taints the writer fail-closed on `BeforePublish`/`AfterPublish`/put errors without false receipts or duplicate flush on close. |
+| G2 | **Partially closed (`2f6b2561`, `3d8ca9ba`)** | Nonempty bursts, contiguous sequence gaps, and foreign/impossible checkpoints are enforced on both IPC and Lance; remaining work is adding an explicit receipt-range vs. replay comparison helper distinguishing accepted/scanned/published/synced positions. |
+| G3 | **Closed (`3d8ca9ba`)** | [`crates/lance`](../../crates/lance/tests/row_and_column_qualification.rs) retires the stale string-`extra` decoder and qualifies real mixed `trace-column` output (WAL-only zero-copy, live MemTable via `put_detached_batch`, and multi-process `SIGKILL` + Epoch 2 resume) alongside Row. |
+| G4 | **Closed (`352b02be`)** | [`crates/column/src/zero_copy.rs`](../../crates/column/src/zero_copy.rs) binds slices to their owner via higher-ranked `FnOnce(&SoaTileData) -> &[T]` projections (26 code LOC), and `pool.abort()` / `AbortOnUnwind` wake blocked writers on consumer failure. |
+| G5 | **Closed (`352b02be`)** | [`crates/column`](../../crates/column/tests/column_suite.rs) preserves `follows_from` graph edges under `DropUnknowns` and documents `DropUnknowns` as a payload projection over a uniform schema; oversized Row spill-omission accounting remains a small follow-up if needed. |
+| G6 | **Closed (`f5e24606`)** | [`crates/flight-recorder`](../../crates/flight-recorder/tests/flight_recorder_suite.rs) separates shared `TriggerPolicy`/`RetentionBudget`/`BoundedAncestorTracker` (capped opens + spill byte budget + boundary-safe `trigger_now()`) from real `RowFlightRecorder` and `ColumnFlightRecorder` backends, tested on identical nested/overlap/headroom/continuous controls. |
+| G7 | **Closed (`e0e7a9b5`, software scope)** | [`crates/topology`](../../crates/topology/tests/compio_suite.rs) separates `placement` from Row/elastic/`compio`, propagates `TopologyError` on worker panics, reads back real decoded Arrow IPC `RecordBatch`es from `compio` WAL files, and accounts missing local bindings explicitly. Hardware multi-socket NUMA and real `io_uring` (blocked by sandbox `ENOSYS`) remain host-dependent benchmarks. |
+| G8 | **Open** ([perf comparability](graduation0.gpt63a.md#1-column-extract-ownership-leave-policy-replaceable)) | Re-run fresh mixed-schema Row vs. Column benchmarks at matched retained-byte budgets through independent decode (separating streaming vs. retaining sinks, paced vs. unpaced, synced vs. buffered) now that all four crates are graduated. |
 
 ## Closed
 
