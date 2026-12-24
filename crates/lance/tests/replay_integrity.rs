@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Replay integrity and fail-closed writer qualification suite (W1–W4 + G1):
+//! Replay integrity and fail-closed writer qualification suite (W1–W4, W6–W8, G1–G2):
 //!
 //! - **W1 (`rejected_read_leaves_checkpoint_intact_and_retries`):** checkpoints
 //!   advance strictly AFTER verification succeeds; rejecting a read leaves the
@@ -21,6 +21,21 @@
 //!   errors taint the writer without issuing false receipts, refuse all subsequent
 //!   puts with `Tainted`, leave at most one physical copy, and preserve strictly
 //!   monotonic `cumulative_rows` across Epoch 1 -> Epoch 2 reopen.
+//! - **W8 (`concurrent_first_open_elects_single_shard_identity`):**
+//!   synchronized concurrent opens on an absent directory elect a single writer
+//!   and shard UUID, rejecting the loser with `WriterAlreadyActive`, and allow
+//!   clean serialized handover after close.
+//! - **W6 (`cancelled_put_future_taints_writer_and_reopen_reconciles_receipts`):**
+//!   dropping/cancelling a `put` future after entry taints the writer so no false
+//!   undercounted receipt is issued, and reopening reconciles exact on-disk
+//!   `cumulative_rows`.
+//! - **W7 (`tampered_checkpoint_cumulative_rows_rejected_including_mid_entry_and_fence`):**
+//!   `replay_from` verifies `checkpoint.cumulative_rows` against actual retained
+//!   prefix entries including mid-entry cuts and 0-row epoch fence sentinels.
+//! - **G2 (`replay_covering_detects_hidden_acknowledged_suffix_and_recovers_after_restore`):**
+//!   `replay_covering` fails closed with `MissingAcknowledgedSuffix` when an
+//!   acknowledged suffix is hidden (leaving a shorter hole-free log) and recovers
+//!   the exact suffix once restored.
 
 mod common;
 
@@ -31,14 +46,22 @@ use common::{
     lance_wal_entry_filename, req_c_expected_observations, standard_known_keys,
     verify_symbolic_completeness,
 };
-use std::{fs, sync::Arc, time::Duration};
+use std::{
+    fs,
+    future::Future,
+    pin::pin,
+    sync::{Arc, Barrier},
+    task::{Context, Poll, Waker},
+    thread,
+    time::Duration,
+};
 use trace_arrow::ArrowProcessor;
 use trace_capture::{DeliveryPolicy, RingweaveSubscriber, TracingSite};
 use trace_driver::{DriverHandle, ParkedWake};
 use trace_event::{EventSlot, NoClock};
 use trace_lance::{
     DurabilityLevel, LanceCheckpoint, LanceWalConfig, LanceWalError, LanceWalReader,
-    LanceWalWriter, WriteFault, try_decode_batches,
+    LanceWalWriter, WriteFault, load_shard_meta, try_decode_batches,
 };
 use trace_lease::{Config as LeaseConfig, pool as lease_pool};
 use tracing::Dispatch;
@@ -541,4 +564,511 @@ async fn write_failure_taints_writer_without_false_receipt_and_reopen_preserves_
         LanceWalError::Tainted
     ));
     wr.abort().await.unwrap();
+}
+
+fn id_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]))
+}
+
+fn make_id_batch(ids: &[i32]) -> RecordBatch {
+    RecordBatch::try_new(
+        id_schema(),
+        vec![Arc::new(Int32Array::from(ids.to_vec()))],
+    )
+    .unwrap()
+}
+
+fn extract_ids(batches: &[RecordBatch]) -> Vec<i32> {
+    let mut out = Vec::new();
+    for batch in batches {
+        let col = batch
+            .column_by_name("id")
+            .expect("id column")
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("Int32Array");
+        for i in 0..col.len() {
+            out.push(col.value(i));
+        }
+    }
+    out
+}
+
+#[test]
+fn concurrent_first_open_elects_single_shard_identity() {
+    let tmp = TempScratchDir::new("w8-concurrent-open").unwrap();
+    let wal_dir = tmp.path().join("absent-two-init");
+    assert!(!wal_dir.exists());
+
+    let start_barrier = Arc::new(Barrier::new(2));
+    let hold_barrier = Arc::new(Barrier::new(2));
+    let schema = id_schema();
+
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let dir = wal_dir.clone();
+        let sb = Arc::clone(&start_barrier);
+        let hb = Arc::clone(&hold_barrier);
+        let sch = Arc::clone(&schema);
+        handles.push(thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            sb.wait();
+            let opened = rt.block_on(LanceWalWriter::open(
+                &dir,
+                "two-init",
+                sch,
+                LanceWalConfig::default(),
+            ));
+            // Keep the winning writer alive (holding DirWriterLock) until the
+            // competing thread has observed its open result.
+            hb.wait();
+            match opened {
+                Ok(mut writer) => {
+                    let shard_id = writer.shard_id();
+                    let r1 = rt
+                        .block_on(writer.put_batch(make_id_batch(&[1, 2])))
+                        .unwrap();
+                    assert_eq!(r1.shard_id, shard_id);
+                    assert_eq!(r1.epoch, 1);
+                    assert_eq!(r1.entry_seq, 1);
+                    assert_eq!(r1.rows_in_entry, 2);
+                    assert_eq!(r1.cumulative_rows, 2);
+                    rt.block_on(writer.close()).unwrap();
+                    Ok(shard_id)
+                }
+                Err(err) => Err(err),
+            }
+        }));
+    }
+
+    let mut winners = Vec::new();
+    let mut losers = Vec::new();
+    for handle in handles {
+        match handle.join().expect("thread panicked") {
+            Ok(shard_id) => winners.push(shard_id),
+            Err(err) => losers.push(err),
+        }
+    }
+
+    assert_eq!(winners.len(), 1, "expected exactly 1 winning open");
+    assert_eq!(losers.len(), 1, "expected exactly 1 rejected open");
+    assert!(
+        matches!(losers[0], LanceWalError::WriterAlreadyActive { .. }),
+        "expected WriterAlreadyActive for loser, got {:?}",
+        losers[0]
+    );
+    let winning_shard_id = winners[0];
+
+    let meta = load_shard_meta(&wal_dir).unwrap();
+    assert_eq!(meta.source_id, "two-init");
+    assert_eq!(meta.shard_id, winning_shard_id);
+
+    // Serialized handover: after winner closes, loser reopens and inherits the
+    // exact same shard UUID and cumulative row count.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut w2 =
+            LanceWalWriter::open(&wal_dir, "two-init", schema, LanceWalConfig::default())
+                .await
+                .unwrap();
+        assert_eq!(w2.shard_id(), winning_shard_id);
+        assert_eq!(w2.epoch(), 2);
+        assert_eq!(w2.cumulative_rows(), 2);
+
+        let r2 = w2.put_batch(make_id_batch(&[3, 4])).await.unwrap();
+        assert_eq!(r2.shard_id, winning_shard_id);
+        assert_eq!(r2.epoch, 2);
+        assert_eq!(r2.rows_in_entry, 2);
+        assert_eq!(r2.cumulative_rows, 4);
+        w2.close().await.unwrap();
+
+        let reader = LanceWalReader::open(&wal_dir).await.unwrap();
+        assert_eq!(reader.shard_id(), winning_shard_id);
+        let replay = reader.replay_from(None).await.unwrap();
+        assert_eq!(replay.shard_id, winning_shard_id);
+        assert_eq!(replay.recovered_entries, 2);
+        assert_eq!(replay.recovered_rows, 4);
+        assert_eq!(replay.next_checkpoint.cumulative_rows, 4);
+        assert_eq!(extract_ids(&replay.batches), vec![1, 2, 3, 4]);
+    });
+}
+
+#[tokio::test]
+async fn cancelled_put_future_taints_writer_and_reopen_reconciles_receipts() {
+    let tmp = TempScratchDir::new("w6-cancel").unwrap();
+    let schema = id_schema();
+
+    let buffered_cfg = || LanceWalConfig {
+        max_wal_buffer_size: 64 * 1024 * 1024,
+        max_wal_flush_interval: Duration::from_millis(150),
+        enable_memtable: false,
+        ..LanceWalConfig::default()
+    };
+
+    // --- Case A: Exact W6 schedule (cancel AFTER enqueue during buffered flush) ---
+    let wal_a = tmp.path().join("wal-after-enqueue");
+    let mut w1 = LanceWalWriter::open(&wal_a, "w6-after", schema.clone(), buffered_cfg())
+        .await
+        .unwrap();
+
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(20),
+        w1.put_batch(make_id_batch(&[1, 2])),
+    )
+    .await;
+    assert!(timed_out.is_err(), "expected 20ms timeout before 150ms flush");
+    assert!(
+        w1.is_tainted(),
+        "dropping in-flight put future must taint writer"
+    );
+
+    // Allow Lance's background flush task to publish entry 1.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Attempting batch #2 on the tainted writer MUST fail with Tainted (never
+    // issuing a false undercounted receipt!).
+    assert!(matches!(
+        w1.put_batch(make_id_batch(&[3, 4])).await.unwrap_err(),
+        LanceWalError::Tainted
+    ));
+    assert!(matches!(
+        w1.put_detached_batch(&make_id_batch(&[3, 4]))
+            .await
+            .unwrap_err(),
+        LanceWalError::Tainted
+    ));
+
+    // Closing the tainted writer aborts without flushing duplicates and
+    // releases the directory writer lock.
+    assert!(matches!(w1.close().await.unwrap_err(), LanceWalError::Tainted));
+
+    // Fresh reopen reconciles the background-published 2 rows on disk.
+    let mut w2 = LanceWalWriter::open(
+        &wal_a,
+        "w6-after",
+        schema.clone(),
+        LanceWalConfig::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(w2.epoch(), 2);
+    assert_eq!(w2.cumulative_rows(), 2);
+    assert!(!w2.is_tainted());
+
+    let r2 = w2.put_batch(make_id_batch(&[3, 4])).await.unwrap();
+    assert_eq!(r2.rows_in_entry, 2);
+    assert_eq!(r2.cumulative_rows, 4);
+    w2.close().await.unwrap();
+
+    let reader_a = LanceWalReader::open(&wal_a).await.unwrap();
+    let rep_a = reader_a.replay_from(None).await.unwrap();
+    assert_eq!(rep_a.recovered_rows, 4);
+    assert_eq!(rep_a.next_checkpoint.cumulative_rows, r2.cumulative_rows);
+    assert_eq!(extract_ids(&rep_a.batches), vec![1, 2, 3, 4]);
+
+    // --- Case B: Cancel BEFORE polling (unpolled drop) AND polled-once drop ---
+    let wal_b = tmp.path().join("wal-before-poll");
+    let mut wb1 = LanceWalWriter::open(&wal_b, "w6-before", schema.clone(), buffered_cfg())
+        .await
+        .unwrap();
+
+    // Creating a put future and dropping it without ever polling never enters
+    // `put_batches`, so the writer remains untainted and usable.
+    {
+        let unpolled = wb1.put_batch(make_id_batch(&[99, 100]));
+        drop(unpolled);
+    }
+    assert!(!wb1.is_tainted());
+    assert_eq!(wb1.cumulative_rows(), 0);
+
+    let rb1 = wb1.put_batch(make_id_batch(&[1, 2])).await.unwrap();
+    assert_eq!(rb1.cumulative_rows, 2);
+
+    // Polling once enters `put_batches`, marks tainted before awaiting Lance,
+    // and dropping before completion leaves the writer cleanly tainted.
+    {
+        let mut fut = pin!(wb1.put_batch(make_id_batch(&[3, 4])));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    assert!(wb1.is_tainted());
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(matches!(
+        wb1.put_batch(make_id_batch(&[5, 6])).await.unwrap_err(),
+        LanceWalError::Tainted
+    ));
+    assert!(matches!(
+        wb1.close().await.unwrap_err(),
+        LanceWalError::Tainted
+    ));
+
+    let mut wb2 =
+        LanceWalWriter::open(&wal_b, "w6-before", schema, LanceWalConfig::default())
+            .await
+            .unwrap();
+    let reconciled = wb2.cumulative_rows();
+    assert!(
+        reconciled == 2 || reconciled == 4,
+        "reconciled rows should be 2 or 4, got {reconciled}"
+    );
+    let rb_next = wb2.put_batch(make_id_batch(&[5, 6])).await.unwrap();
+    assert_eq!(rb_next.cumulative_rows, reconciled + 2);
+    wb2.close().await.unwrap();
+
+    let reader_b = LanceWalReader::open(&wal_b).await.unwrap();
+    let rep_b = reader_b.replay_from(None).await.unwrap();
+    assert_eq!(rep_b.recovered_rows as u64, rb_next.cumulative_rows);
+    assert_eq!(
+        rep_b.next_checkpoint.cumulative_rows,
+        rb_next.cumulative_rows
+    );
+}
+
+#[tokio::test]
+async fn tampered_checkpoint_cumulative_rows_rejected_including_mid_entry_and_fence() {
+    let tmp = TempScratchDir::new("w7-tampered-ckpt").unwrap();
+    let wal_dir = tmp.path().join("wal");
+    let ckpt_path = tmp.path().join("accepted.ckpt");
+    let schema = id_schema();
+
+    // Epoch 1: entry 1 ([1, 2]), entry 2 ([3, 4]).
+    let mut w1 =
+        LanceWalWriter::open(&wal_dir, "w7-src", schema.clone(), LanceWalConfig::default())
+            .await
+            .unwrap();
+    let r1 = w1.put_batch(make_id_batch(&[1, 2])).await.unwrap();
+    let r2 = w1.put_batch(make_id_batch(&[3, 4])).await.unwrap();
+    assert_eq!([r1.entry_seq, r2.entry_seq], [1, 2]);
+    assert_eq!(r2.cumulative_rows, 4);
+    w1.close().await.unwrap();
+
+    // Epoch 2: writes 0-row fence sentinel at entry 3, then entry 4 ([5, 6]).
+    let mut w2 = LanceWalWriter::open(&wal_dir, "w7-src", schema, LanceWalConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(w2.epoch(), 2);
+    assert_eq!(w2.cumulative_rows(), 4);
+    let r4 = w2.put_batch(make_id_batch(&[5, 6])).await.unwrap();
+    assert_eq!(r4.entry_seq, 4);
+    assert_eq!(r4.cumulative_rows, 6);
+    w2.close().await.unwrap();
+
+    let reader = LanceWalReader::open(&wal_dir).await.unwrap();
+    let full = reader.replay_from(None).await.unwrap();
+    assert_eq!(full.recovered_rows, 6);
+    assert_eq!(full.fence_sentinels_seen, 1);
+    assert_eq!(extract_ids(&full.batches), vec![1, 2, 3, 4, 5, 6]);
+
+    // 1. Verbatim W7: valid 2-row checkpoint with cumulative_rows tampered 2 -> 200.
+    let valid_ckpt1 = LanceCheckpoint {
+        source_id: "w7-src".to_owned(),
+        shard_id: r1.shard_id,
+        last_entry_seq: 1,
+        last_row_in_entry: 2,
+        cumulative_rows: 2,
+    };
+    valid_ckpt1.save_atomic(&ckpt_path).unwrap();
+    let saved_bytes = fs::read(&ckpt_path).unwrap();
+
+    let ok_from_1 = reader.replay_from(Some(&valid_ckpt1)).await.unwrap();
+    assert_eq!(ok_from_1.recovered_rows, 4);
+    assert_eq!(ok_from_1.next_checkpoint.cumulative_rows, 6);
+    assert_eq!(extract_ids(&ok_from_1.batches), vec![3, 4, 5, 6]);
+
+    let mut tampered_200 = valid_ckpt1.clone();
+    tampered_200.cumulative_rows = 200;
+    let err_200 = reader.replay_from(Some(&tampered_200)).await.unwrap_err();
+    assert!(
+        matches!(err_200, LanceWalError::InvalidCheckpoint { .. }),
+        "expected InvalidCheckpoint for tampered cumulative_rows=200, got {err_200:?}"
+    );
+    assert_eq!(fs::read(&ckpt_path).unwrap(), saved_bytes);
+
+    // 2. Mid-entry cut: valid (entry 1, row 1, cum 1) accepted; tampered cum=2 rejected.
+    let mid_valid = LanceCheckpoint {
+        source_id: "w7-src".to_owned(),
+        shard_id: r1.shard_id,
+        last_entry_seq: 1,
+        last_row_in_entry: 1,
+        cumulative_rows: 1,
+    };
+    let mid_rep = reader.replay_from(Some(&mid_valid)).await.unwrap();
+    assert_eq!(mid_rep.recovered_rows, 5);
+    assert_eq!(mid_rep.next_checkpoint.cumulative_rows, 6);
+    assert_eq!(extract_ids(&mid_rep.batches), vec![2, 3, 4, 5, 6]);
+
+    let mut mid_tampered = mid_valid.clone();
+    mid_tampered.cumulative_rows = 2;
+    assert!(matches!(
+        reader.replay_from(Some(&mid_tampered)).await.unwrap_err(),
+        LanceWalError::InvalidCheckpoint { .. }
+    ));
+
+    // Mid-entry cut on entry 2 (entry 1 has 2 rows + 1 row in entry 2 => cum 3).
+    let mid2_valid = LanceCheckpoint {
+        source_id: "w7-src".to_owned(),
+        shard_id: r1.shard_id,
+        last_entry_seq: 2,
+        last_row_in_entry: 1,
+        cumulative_rows: 3,
+    };
+    let mid2_rep = reader.replay_from(Some(&mid2_valid)).await.unwrap();
+    assert_eq!(mid2_rep.recovered_rows, 3);
+    assert_eq!(mid2_rep.next_checkpoint.cumulative_rows, 6);
+    assert_eq!(extract_ids(&mid2_rep.batches), vec![4, 5, 6]);
+
+    let mut mid2_tampered = mid2_valid;
+    mid2_tampered.cumulative_rows = 4;
+    assert!(matches!(
+        reader.replay_from(Some(&mid2_tampered)).await.unwrap_err(),
+        LanceWalError::InvalidCheckpoint { .. }
+    ));
+
+    // 3. Zero-row epoch fence sentinel at entry 3.
+    let fence_valid = LanceCheckpoint {
+        source_id: "w7-src".to_owned(),
+        shard_id: r1.shard_id,
+        last_entry_seq: 3,
+        last_row_in_entry: 0,
+        cumulative_rows: 4,
+    };
+    let fence_rep = reader.replay_from(Some(&fence_valid)).await.unwrap();
+    assert_eq!(fence_rep.recovered_entries, 1);
+    assert_eq!(fence_rep.recovered_rows, 2);
+    assert_eq!(fence_rep.fence_sentinels_seen, 0);
+    assert_eq!(fence_rep.next_checkpoint.cumulative_rows, 6);
+    assert_eq!(extract_ids(&fence_rep.batches), vec![5, 6]);
+
+    // Non-zero last_row_in_entry on a 0-row fence sentinel MUST be rejected.
+    let fence_bad_row = LanceCheckpoint {
+        source_id: "w7-src".to_owned(),
+        shard_id: r1.shard_id,
+        last_entry_seq: 3,
+        last_row_in_entry: 1,
+        cumulative_rows: 4,
+    };
+    assert!(matches!(
+        reader.replay_from(Some(&fence_bad_row)).await.unwrap_err(),
+        LanceWalError::InvalidCheckpoint { .. }
+    ));
+
+    // Tampered cumulative_rows on a 0-row fence sentinel MUST be rejected.
+    let fence_bad_cum = LanceCheckpoint {
+        source_id: "w7-src".to_owned(),
+        shard_id: r1.shard_id,
+        last_entry_seq: 3,
+        last_row_in_entry: 0,
+        cumulative_rows: 5,
+    };
+    assert!(matches!(
+        reader.replay_from(Some(&fence_bad_cum)).await.unwrap_err(),
+        LanceWalError::InvalidCheckpoint { .. }
+    ));
+}
+
+#[tokio::test]
+async fn replay_covering_detects_hidden_acknowledged_suffix_and_recovers_after_restore() {
+    let tmp = TempScratchDir::new("g2-covering").unwrap();
+    let wal_dir = tmp.path().join("wal");
+    let ckpt_path = tmp.path().join("accepted.ckpt");
+    let schema = id_schema();
+
+    let mut writer = LanceWalWriter::open(&wal_dir, "g2-src", schema, LanceWalConfig::default())
+        .await
+        .unwrap();
+    let r1 = writer.put_batch(make_id_batch(&[1, 2])).await.unwrap();
+    let r2 = writer.put_batch(make_id_batch(&[3, 4])).await.unwrap();
+    assert_eq!((r1.entry_seq, r1.cumulative_rows), (1, 2));
+    assert_eq!((r2.entry_seq, r2.cumulative_rows), (2, 4));
+    writer.close().await.unwrap();
+
+    // Save accepted checkpoint at entry 1.
+    let ckpt1 = LanceCheckpoint {
+        source_id: "g2-src".to_owned(),
+        shard_id: r1.shard_id,
+        last_entry_seq: 1,
+        last_row_in_entry: 2,
+        cumulative_rows: 2,
+    };
+    ckpt1.save_atomic(&ckpt_path).unwrap();
+    let ckpt_bytes_before = fs::read(&ckpt_path).unwrap();
+
+    // Hide entry 2's `.arrow` file, leaving a valid-looking 1-entry log with
+    // zero interior sequence holes.
+    let entry2_path =
+        find_entry_file(&wal_dir, &lance_wal_entry_filename(r2.entry_seq)).expect("entry 2 file");
+    let backup2 = tmp.path().join("backup_entry2.arrow");
+    fs::rename(&entry2_path, &backup2).unwrap();
+
+    let reader = LanceWalReader::open(&wal_dir).await.unwrap();
+
+    // Plain replay_from sees a hole-free 1-entry log at tip, but
+    // replay_covering against acknowledged receipt r2 MUST fail closed!
+    let err_short = reader
+        .replay_covering(Some(&ckpt1), &r2)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_short,
+            LanceWalError::MissingAcknowledgedSuffix {
+                expected_entry_seq: 2,
+                expected_cumulative_rows: 4,
+                highest_visible_seq: 1,
+                visible_cumulative_rows: 2,
+            }
+        ),
+        "expected MissingAcknowledgedSuffix, got {err_short:?}"
+    );
+
+    let err_short_fresh = reader.replay_covering(None, &r2).await.unwrap_err();
+    assert!(matches!(
+        err_short_fresh,
+        LanceWalError::MissingAcknowledgedSuffix {
+            expected_entry_seq: 2,
+            expected_cumulative_rows: 4,
+            highest_visible_seq: 1,
+            visible_cumulative_rows: 2,
+        }
+    ));
+    assert_eq!(fs::read(&ckpt_path).unwrap(), ckpt_bytes_before);
+
+    // Restore entry 2 -> retry succeeds with exact suffix [3, 4] and cum=4.
+    fs::rename(&backup2, &entry2_path).unwrap();
+    let recovered = reader.replay_covering(Some(&ckpt1), &r2).await.unwrap();
+    assert_eq!(recovered.recovered_entries, 1);
+    assert_eq!(recovered.recovered_rows, 2);
+    assert_eq!(recovered.next_checkpoint.last_entry_seq, 2);
+    assert_eq!(recovered.next_checkpoint.last_row_in_entry, 2);
+    assert_eq!(recovered.next_checkpoint.cumulative_rows, 4);
+    assert_eq!(extract_ids(&recovered.batches), vec![3, 4]);
+
+    // Foreign receipt rejected.
+    let mut foreign_receipt = r2.clone();
+    foreign_receipt.source_id = "other-src".to_owned();
+    assert!(matches!(
+        reader
+            .replay_covering(Some(&ckpt1), &foreign_receipt)
+            .await
+            .unwrap_err(),
+        LanceWalError::ForeignCheckpoint { .. }
+    ));
+
+    // Contradictory receipt (wrong rows_in_entry at existing entry 2) rejected.
+    let mut bad_receipt = r2.clone();
+    bad_receipt.rows_in_entry = 99;
+    assert!(matches!(
+        reader
+            .replay_covering(Some(&ckpt1), &bad_receipt)
+            .await
+            .unwrap_err(),
+        LanceWalError::InvalidReceipt { .. }
+    ));
 }

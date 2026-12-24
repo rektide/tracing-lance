@@ -1,7 +1,7 @@
 //! Error types for the retained Lance `15.0.0` MemWAL writer and independent
 //! producer-free replay reader.
 
-use std::{fmt, io};
+use std::{fmt, io, path::PathBuf};
 use uuid::Uuid;
 
 /// Errors returned by [`crate::LanceWalWriter`] and [`crate::LanceWalReader`].
@@ -14,8 +14,12 @@ pub enum LanceWalError {
     EmptyBatch,
     /// Invalid or mismatched shard metadata (`lance_wal_meta.txt`).
     InvalidMeta(String),
-    /// Writer was tainted by an earlier write failure and refuses all further
-    /// puts until the caller explicitly reopens a fresh fenced epoch.
+    /// Another live [`crate::LanceWalWriter`] already owns the exclusive
+    /// directory writer lock for `dir`.
+    WriterAlreadyActive { dir: PathBuf },
+    /// Writer was tainted by an earlier write failure or cancelled put future
+    /// and refuses all further puts until the caller explicitly reopens a fresh
+    /// fenced epoch.
     Tainted,
     /// Underlying WAL publication failed (or suffered an ambiguous lost-reply
     /// error). No receipt was issued and the writer is now tainted.
@@ -41,8 +45,20 @@ pub enum LanceWalError {
         actual_source_id: String,
         actual_shard_id: Uuid,
     },
-    /// Supplied checkpoint has an impossible or out-of-range position/row offset.
+    /// Supplied checkpoint has an impossible or out-of-range position/row offset,
+    /// or a `cumulative_rows` total inconsistent with verified prefix data.
     InvalidCheckpoint { detail: String },
+    /// Visible retained WAL is shorter than an independently supplied
+    /// acknowledged [`crate::LanceWalReceipt`].
+    MissingAcknowledgedSuffix {
+        expected_entry_seq: u64,
+        expected_cumulative_rows: u64,
+        highest_visible_seq: u64,
+        visible_cumulative_rows: u64,
+    },
+    /// Independently supplied [`crate::LanceWalReceipt`] is malformed or
+    /// contradicts the verified retained WAL entry at its sequence position.
+    InvalidReceipt { detail: String },
     /// Filesystem or local I/O error.
     Io(io::Error),
     /// Error propagated from Lance `15.0.0`.
@@ -57,8 +73,13 @@ impl fmt::Display for LanceWalError {
             Self::InvalidConfig(msg) => write!(f, "invalid Lance WAL config: {msg}"),
             Self::EmptyBatch => f.write_str("cannot put empty batch set (0 rows) into Lance WAL"),
             Self::InvalidMeta(msg) => write!(f, "invalid Lance WAL shard metadata: {msg}"),
+            Self::WriterAlreadyActive { dir } => write!(
+                f,
+                "another Lance WAL writer is already active for directory {}",
+                dir.display()
+            ),
             Self::Tainted => f.write_str(
-                "Lance WAL writer is tainted after a prior write failure; reopen a fresh epoch",
+                "Lance WAL writer is tainted after a prior write failure or cancelled put; reopen a fresh epoch",
             ),
             Self::WriteFailed { detail } => {
                 write!(f, "Lance WAL write failed (writer tainted): {detail}")
@@ -91,6 +112,18 @@ impl fmt::Display for LanceWalError {
             ),
             Self::InvalidCheckpoint { detail } => {
                 write!(f, "invalid Lance replay checkpoint: {detail}")
+            }
+            Self::MissingAcknowledgedSuffix {
+                expected_entry_seq,
+                expected_cumulative_rows,
+                highest_visible_seq,
+                visible_cumulative_rows,
+            } => write!(
+                f,
+                "retained Lance WAL is missing acknowledged suffix: expected entry_seq>={expected_entry_seq} and cumulative_rows>={expected_cumulative_rows}, visible highest_seq={highest_visible_seq} and cumulative_rows={visible_cumulative_rows}"
+            ),
+            Self::InvalidReceipt { detail } => {
+                write!(f, "invalid or contradictory Lance WAL receipt: {detail}")
             }
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Lance(e) => write!(f, "Lance MemWAL error: {e}"),

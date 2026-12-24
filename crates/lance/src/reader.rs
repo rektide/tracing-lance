@@ -10,7 +10,9 @@
 
 use crate::{
     error::LanceWalError,
-    receipt::{LanceCheckpoint, LanceShardMeta, dir_to_file_uri, load_shard_meta},
+    receipt::{
+        LanceCheckpoint, LanceShardMeta, LanceWalReceipt, dir_to_file_uri, load_shard_meta,
+    },
 };
 use arrow_array::RecordBatch;
 use lance::dataset::mem_wal::{
@@ -60,6 +62,7 @@ fn slice_batches_from_row(batches: Vec<RecordBatch>, mut skip_rows: usize) -> Ve
 /// Summary of existing retained WAL entries recovered during writer reopen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RetainedWalSummary {
+    pub highest_pos: u64,
     pub cumulative_rows: u64,
 }
 
@@ -146,7 +149,77 @@ pub(crate) async fn scan_retained_wal_summary(
         cumulative_rows = cumulative_rows.saturating_add(rows_in_entry as u64);
     }
 
-    Ok(RetainedWalSummary { cumulative_rows })
+    Ok(RetainedWalSummary {
+        highest_pos,
+        cumulative_rows,
+    })
+}
+
+/// Validate any entries published strictly after `prior.highest_pos` (such as
+/// an epoch fence sentinel or a final commit written before fencing completed)
+/// and extend `prior.cumulative_rows`.
+pub(crate) async fn scan_retained_wal_tail(
+    uri: &str,
+    dir_id: &str,
+    shard_id: Uuid,
+    prior: RetainedWalSummary,
+) -> Result<RetainedWalSummary, LanceWalError> {
+    let (tailer, listed_positions, highest_pos) =
+        open_tailer_and_positions(uri, dir_id, shard_id).await?;
+    if highest_pos < prior.highest_pos {
+        return Err(LanceWalError::MissingEntry {
+            shard_id,
+            position: prior.highest_pos,
+            highest: highest_pos,
+        });
+    }
+    if highest_pos == prior.highest_pos {
+        return Ok(prior);
+    }
+    verify_contiguous_positions(shard_id, &listed_positions, highest_pos)?;
+
+    let mut cumulative_rows = prior.cumulative_rows;
+    for pos in (prior.highest_pos + 1)..=highest_pos {
+        let entry = match tailer.read_entry(pos).await {
+            Ok(Some(e)) => e,
+            Ok(None) => {
+                return Err(LanceWalError::MissingEntry {
+                    shard_id,
+                    position: pos,
+                    highest: highest_pos,
+                });
+            }
+            Err(e) => {
+                return Err(LanceWalError::CorruptEntry {
+                    shard_id,
+                    position: pos,
+                    highest: highest_pos,
+                    detail: e.to_string(),
+                });
+            }
+        };
+        let rows_in_entry: usize = entry.batches.iter().map(RecordBatch::num_rows).sum();
+        cumulative_rows = cumulative_rows.saturating_add(rows_in_entry as u64);
+    }
+
+    Ok(RetainedWalSummary {
+        highest_pos,
+        cumulative_rows,
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EntryFact {
+    epoch: u64,
+    rows_in_entry: usize,
+    cumulative_rows_through: u64,
+}
+
+struct VerifiedReplay {
+    batch: ReplayBatch,
+    highest_pos: u64,
+    total_visible_rows: u64,
+    entry_facts: Vec<EntryFact>,
 }
 
 /// One validated retained WAL data entry recovered from disk.
@@ -256,7 +329,9 @@ impl LanceWalReader {
     ///
     /// Fails closed on:
     /// - foreign checkpoints (`source_id` or `shard_id` mismatch),
-    /// - impossible or out-of-range checkpoints,
+    /// - impossible, out-of-range, or prefix-inconsistent checkpoints (verifying
+    ///   `checkpoint.cumulative_rows` against the actual retained entries
+    ///   `1..=checkpoint.last_entry_seq`),
     /// - any gap in retained 1-based WAL entries `1..=highest_pos` (missing
     ///   first, middle, or tip entry), and
     /// - any corrupted or unreadable WAL entry.
@@ -264,6 +339,78 @@ impl LanceWalReader {
         &self,
         checkpoint: Option<&LanceCheckpoint>,
     ) -> Result<ReplayBatch, LanceWalError> {
+        Ok(self.replay_from_verified(checkpoint).await?.batch)
+    }
+
+    /// Replay retained WAL entries strictly after `checkpoint` AND verify that
+    /// the visible retained WAL covers an independently supplied acknowledged
+    /// [`LanceWalReceipt`].
+    ///
+    /// Fails closed with [`LanceWalError::MissingAcknowledgedSuffix`] if an
+    /// acknowledged suffix was hidden or deleted (shortening the log below
+    /// `expected` even without interior sequence gaps), or with
+    /// [`LanceWalError::InvalidReceipt`] if the retained entry at
+    /// `expected.entry_seq` contradicts `expected`.
+    pub async fn replay_covering(
+        &self,
+        checkpoint: Option<&LanceCheckpoint>,
+        expected: &LanceWalReceipt,
+    ) -> Result<ReplayBatch, LanceWalError> {
+        if expected.source_id != self.meta.source_id || expected.shard_id != self.meta.shard_id {
+            return Err(LanceWalError::ForeignCheckpoint {
+                expected_source_id: self.meta.source_id.clone(),
+                expected_shard_id: self.meta.shard_id,
+                actual_source_id: expected.source_id.clone(),
+                actual_shard_id: expected.shard_id,
+            });
+        }
+        if expected.entry_seq == 0 || expected.rows_in_entry == 0 {
+            return Err(LanceWalError::InvalidReceipt {
+                detail: format!(
+                    "expected receipt must reference a positive data entry (entry_seq={}, rows_in_entry={})",
+                    expected.entry_seq, expected.rows_in_entry
+                ),
+            });
+        }
+
+        let verified = self.replay_from_verified(checkpoint).await?;
+        if verified.highest_pos < expected.entry_seq
+            || verified.total_visible_rows < expected.cumulative_rows
+        {
+            return Err(LanceWalError::MissingAcknowledgedSuffix {
+                expected_entry_seq: expected.entry_seq,
+                expected_cumulative_rows: expected.cumulative_rows,
+                highest_visible_seq: verified.highest_pos,
+                visible_cumulative_rows: verified.total_visible_rows,
+            });
+        }
+
+        let fact = &verified.entry_facts[(expected.entry_seq - 1) as usize];
+        if fact.rows_in_entry != expected.rows_in_entry
+            || fact.cumulative_rows_through != expected.cumulative_rows
+            || fact.epoch != expected.epoch
+        {
+            return Err(LanceWalError::InvalidReceipt {
+                detail: format!(
+                    "expected receipt (epoch={}, entry_seq={}, rows_in_entry={}, cumulative_rows={}) contradicts retained WAL entry (epoch={}, rows_in_entry={}, cumulative_rows={})",
+                    expected.epoch,
+                    expected.entry_seq,
+                    expected.rows_in_entry,
+                    expected.cumulative_rows,
+                    fact.epoch,
+                    fact.rows_in_entry,
+                    fact.cumulative_rows_through,
+                ),
+            });
+        }
+
+        Ok(verified.batch)
+    }
+
+    async fn replay_from_verified(
+        &self,
+        checkpoint: Option<&LanceCheckpoint>,
+    ) -> Result<VerifiedReplay, LanceWalError> {
         let (tailer, listed_positions, highest_pos) =
             open_tailer_and_positions(&self.uri, &self.meta.dir_id, self.meta.shard_id).await?;
 
@@ -311,44 +458,51 @@ impl LanceWalReader {
         };
 
         if highest_pos == 0 {
-            return Ok(ReplayBatch {
-                source_id: self.meta.source_id.clone(),
-                shard_id: self.meta.shard_id,
-                entries: Vec::new(),
-                batches: Vec::new(),
-                next_checkpoint: LanceCheckpoint {
+            return Ok(VerifiedReplay {
+                batch: ReplayBatch {
                     source_id: self.meta.source_id.clone(),
                     shard_id: self.meta.shard_id,
-                    last_entry_seq: 0,
-                    last_row_in_entry: 0,
-                    cumulative_rows: 0,
+                    entries: Vec::new(),
+                    batches: Vec::new(),
+                    next_checkpoint: LanceCheckpoint {
+                        source_id: self.meta.source_id.clone(),
+                        shard_id: self.meta.shard_id,
+                        last_entry_seq: 0,
+                        last_row_in_entry: 0,
+                        cumulative_rows: 0,
+                    },
+                    recovered_entries: 0,
+                    recovered_rows: 0,
+                    fence_sentinels_seen: 0,
+                    epochs_seen: Vec::new(),
                 },
-                recovered_entries: 0,
-                recovered_rows: 0,
-                fence_sentinels_seen: 0,
-                epochs_seen: Vec::new(),
+                highest_pos: 0,
+                total_visible_rows: 0,
+                entry_facts: Vec::new(),
             });
         }
 
         // Strict contiguous 1-based retained entry check across 1..=highest_pos.
         verify_contiguous_positions(self.meta.shard_id, &listed_positions, highest_pos)?;
 
-        let start_pos = if initial_seq == 0 { 1 } else { initial_seq };
         let mut next_ckpt = LanceCheckpoint {
             source_id: self.meta.source_id.clone(),
             shard_id: self.meta.shard_id,
             last_entry_seq: initial_seq,
             last_row_in_entry: initial_row,
-            cumulative_rows: prior_cumulative_rows,
+            cumulative_rows: 0,
         };
 
         let mut entries = Vec::new();
         let mut flat_batches = Vec::new();
         let mut epochs_seen = Vec::new();
+        let mut entry_facts = Vec::with_capacity(highest_pos as usize);
+        let mut verified_prefix_rows = 0u64;
+        let mut running_total_rows = 0u64;
         let mut recovered_rows = 0usize;
         let mut fence_sentinels_seen = 0usize;
 
-        for pos in start_pos..=highest_pos {
+        for pos in 1..=highest_pos {
             let wal_entry = match tailer.read_entry(pos).await {
                 Ok(Some(e)) => e,
                 Ok(None) => {
@@ -370,29 +524,54 @@ impl LanceWalReader {
 
             let total_rows_in_entry: usize =
                 wal_entry.batches.iter().map(RecordBatch::num_rows).sum();
+            running_total_rows = running_total_rows.saturating_add(total_rows_in_entry as u64);
+            entry_facts.push(EntryFact {
+                epoch: wal_entry.writer_epoch,
+                rows_in_entry: total_rows_in_entry,
+                cumulative_rows_through: running_total_rows,
+            });
 
-            if pos == initial_seq && initial_row > total_rows_in_entry {
-                return Err(LanceWalError::InvalidCheckpoint {
-                    detail: format!(
-                        "last_row_in_entry={initial_row} exceeds {total_rows_in_entry} rows in entry {pos}"
-                    ),
-                });
+            if pos < initial_seq {
+                verified_prefix_rows =
+                    verified_prefix_rows.saturating_add(total_rows_in_entry as u64);
+                continue;
             }
 
-            // Fence sentinel written by Epoch >= 2 has zero data batches.
-            if wal_entry.batches.is_empty() || total_rows_in_entry == 0 {
-                if pos > next_ckpt.last_entry_seq {
-                    fence_sentinels_seen += 1;
-                    next_ckpt.last_entry_seq = pos;
-                    next_ckpt.last_row_in_entry = 0;
+            if pos == initial_seq {
+                if initial_row > total_rows_in_entry {
+                    return Err(LanceWalError::InvalidCheckpoint {
+                        detail: format!(
+                            "last_row_in_entry={initial_row} exceeds {total_rows_in_entry} rows in entry {pos}"
+                        ),
+                    });
                 }
+                verified_prefix_rows = verified_prefix_rows.saturating_add(initial_row as u64);
+                if prior_cumulative_rows != verified_prefix_rows {
+                    return Err(LanceWalError::InvalidCheckpoint {
+                        detail: format!(
+                            "checkpoint cumulative_rows={prior_cumulative_rows} does not match verified prefix rows {verified_prefix_rows} at entry {pos} row {initial_row}"
+                        ),
+                    });
+                }
+                next_ckpt.cumulative_rows = verified_prefix_rows;
+
+                if wal_entry.batches.is_empty()
+                    || total_rows_in_entry == 0
+                    || initial_row == total_rows_in_entry
+                {
+                    continue;
+                }
+            } else if wal_entry.batches.is_empty() || total_rows_in_entry == 0 {
+                // Fence sentinel written by Epoch >= 2 has zero data batches.
+                fence_sentinels_seen += 1;
+                next_ckpt.last_entry_seq = pos;
+                next_ckpt.last_row_in_entry = 0;
+                next_ckpt.cumulative_rows =
+                    verified_prefix_rows.saturating_add(recovered_rows as u64);
                 continue;
             }
 
             let raw_batches = if pos == initial_seq {
-                if initial_row == total_rows_in_entry {
-                    continue;
-                }
                 slice_batches_from_row(wal_entry.batches, initial_row)
             } else {
                 wal_entry.batches
@@ -407,6 +586,8 @@ impl LanceWalReader {
             if yielded_rows == 0 {
                 next_ckpt.last_entry_seq = pos;
                 next_ckpt.last_row_in_entry = total_rows_in_entry;
+                next_ckpt.cumulative_rows =
+                    verified_prefix_rows.saturating_add(recovered_rows as u64);
                 continue;
             }
 
@@ -422,20 +603,25 @@ impl LanceWalReader {
             });
             next_ckpt.last_entry_seq = pos;
             next_ckpt.last_row_in_entry = total_rows_in_entry;
-            next_ckpt.cumulative_rows = prior_cumulative_rows.saturating_add(recovered_rows as u64);
+            next_ckpt.cumulative_rows = verified_prefix_rows.saturating_add(recovered_rows as u64);
         }
 
         let recovered_entries = entries.len();
-        Ok(ReplayBatch {
-            source_id: self.meta.source_id.clone(),
-            shard_id: self.meta.shard_id,
-            entries,
-            batches: flat_batches,
-            next_checkpoint: next_ckpt,
-            recovered_entries,
-            recovered_rows,
-            fence_sentinels_seen,
-            epochs_seen,
+        Ok(VerifiedReplay {
+            batch: ReplayBatch {
+                source_id: self.meta.source_id.clone(),
+                shard_id: self.meta.shard_id,
+                entries,
+                batches: flat_batches,
+                next_checkpoint: next_ckpt,
+                recovered_entries,
+                recovered_rows,
+                fence_sentinels_seen,
+                epochs_seen,
+            },
+            highest_pos,
+            total_visible_rows: running_total_rows,
+            entry_facts,
         })
     }
 }

@@ -3,14 +3,142 @@
 
 use crate::error::LanceWalError;
 use std::{
+    collections::HashSet,
     fmt, fs,
     io::{self, Write as _},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 use uuid::Uuid;
 
 /// Filename holding persisted shard identity inside a Lance WAL directory.
 pub const SHARD_META_FILENAME: &str = "lance_wal_meta.txt";
+
+/// Lockfile guarding exclusive local-directory writer ownership.
+pub const WRITER_LOCK_FILENAME: &str = ".lance_wal.lock";
+
+fn active_writer_dirs() -> &'static Mutex<HashSet<PathBuf>> {
+    static ACTIVE: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Exclusive local-directory writer ownership guard combining:
+/// 1. a process-local `Mutex<HashSet<PathBuf>>` keyed by canonicalized dir path
+///    for deterministic mutual exclusion across threads in the same process, and
+/// 2. an OS exclusive non-blocking file lock (`File::try_lock`) on
+///    `<dir>/.lance_wal.lock` for mutual exclusion across processes.
+#[derive(Debug)]
+pub(crate) struct DirWriterLock {
+    canonical_dir: PathBuf,
+    file: Option<fs::File>,
+}
+
+impl DirWriterLock {
+    /// Create `dir` if absent and acquire exclusive writer ownership immediately.
+    ///
+    /// Returns [`LanceWalError::WriterAlreadyActive`] if another live writer in
+    /// this process or another OS process holds the lock.
+    pub(crate) fn acquire(dir: &Path) -> Result<Self, LanceWalError> {
+        fs::create_dir_all(dir)?;
+        let canonical_dir = fs::canonicalize(dir)?;
+
+        {
+            let mut active = active_writer_dirs()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !active.insert(canonical_dir.clone()) {
+                return Err(LanceWalError::WriterAlreadyActive {
+                    dir: dir.to_path_buf(),
+                });
+            }
+        }
+
+        // Roll back the process-local reservation if opening or locking the
+        // OS lockfile fails for any reason.
+        struct ActiveDirGuard {
+            canonical_dir: PathBuf,
+            armed: bool,
+        }
+        impl Drop for ActiveDirGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut active = active_writer_dirs()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    active.remove(&self.canonical_dir);
+                }
+            }
+        }
+
+        let mut rollback = ActiveDirGuard {
+            canonical_dir: canonical_dir.clone(),
+            armed: true,
+        };
+
+        let lock_path = canonical_dir.join(WRITER_LOCK_FILENAME);
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(LanceWalError::WriterAlreadyActive {
+                    dir: dir.to_path_buf(),
+                });
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(LanceWalError::Io(e)),
+        }
+
+        rollback.armed = false;
+        Ok(Self {
+            canonical_dir,
+            file: Some(file),
+        })
+    }
+}
+
+impl Drop for DirWriterLock {
+    fn drop(&mut self) {
+        // Release the OS file lock BEFORE releasing the process-local entry so
+        // an in-process thread acquiring ownership immediately after Drop never
+        // observes a transient WouldBlock from the closing descriptor.
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+            drop(file);
+        }
+        let mut active = active_writer_dirs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.canonical_dir);
+    }
+}
+
+/// Validate `source_id` and `dir_id` before creating directories or metadata.
+pub(crate) fn validate_shard_meta_inputs(
+    source_id: &str,
+    dir_id: &str,
+) -> Result<(), LanceWalError> {
+    if source_id.trim().is_empty() {
+        return Err(LanceWalError::InvalidConfig(
+            "source_id must not be empty".into(),
+        ));
+    }
+    if source_id.contains('\n') || source_id.contains('\r') || source_id.contains(' ') {
+        return Err(LanceWalError::InvalidConfig(
+            "source_id must not contain whitespace or newlines".into(),
+        ));
+    }
+    if dir_id.contains('\n') || dir_id.contains('\r') {
+        return Err(LanceWalError::InvalidConfig(
+            "dir_id must not contain newlines".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Explicit durability guarantee actually provided by the underlying storage
 /// backend when a [`LanceWalReceipt`] is returned.
@@ -281,60 +409,61 @@ pub fn load_shard_meta(dir: &Path) -> Result<LanceShardMeta, LanceWalError> {
 /// Resolve or create the persisted shard identity stored under
 /// `<dir>/lance_wal_meta.txt`.
 ///
-/// If metadata already exists, verifies that both `source_id` and `dir_id`
-/// match the persisted shard so unrelated streams cannot silently share one
-/// WAL directory.
+/// Publishes initial metadata exclusively via `create_new(true)` so an existing
+/// shard identity is never silently overwritten. If metadata already exists,
+/// verifies that both `source_id` and `dir_id` match the persisted shard so
+/// unrelated streams cannot silently share one WAL directory.
 pub fn load_or_create_shard_meta(
     dir: &Path,
     source_id: &str,
     dir_id: &str,
 ) -> Result<LanceShardMeta, LanceWalError> {
-    if source_id.trim().is_empty() {
-        return Err(LanceWalError::InvalidConfig(
-            "source_id must not be empty".into(),
-        ));
-    }
-    if source_id.contains('\n') || source_id.contains('\r') || source_id.contains(' ') {
-        return Err(LanceWalError::InvalidConfig(
-            "source_id must not contain whitespace or newlines".into(),
-        ));
-    }
-    if dir_id.contains('\n') || dir_id.contains('\r') {
-        return Err(LanceWalError::InvalidConfig(
-            "dir_id must not contain newlines".into(),
-        ));
-    }
+    validate_shard_meta_inputs(source_id, dir_id)?;
     fs::create_dir_all(dir)?;
     let meta_path = dir.join(SHARD_META_FILENAME);
-    if meta_path.exists() {
-        let existing = load_shard_meta(dir)?;
-        if existing.source_id != source_id {
-            return Err(LanceWalError::InvalidMeta(format!(
-                "source_id mismatch in {}: existing `{}`, requested `{source_id}`",
-                meta_path.display(),
-                existing.source_id
-            )));
+
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&meta_path)
+    {
+        Ok(mut file) => {
+            let meta = LanceShardMeta {
+                source_id: source_id.to_owned(),
+                shard_id: Uuid::new_v4(),
+                dir_id: dir_id.to_owned(),
+            };
+            let mut body = format!("source_id={}\nshard_id={}\n", meta.source_id, meta.shard_id);
+            if !meta.dir_id.is_empty() {
+                body.push_str(&format!("dir_id={}\n", meta.dir_id));
+            }
+            if let Err(err) = file.write_all(body.as_bytes()).and_then(|()| file.sync_data()) {
+                drop(file);
+                let _ = fs::remove_file(&meta_path);
+                return Err(LanceWalError::Io(err));
+            }
+            Ok(meta)
         }
-        if existing.dir_id != dir_id {
-            return Err(LanceWalError::InvalidMeta(format!(
-                "dir_id mismatch in {}: existing `{}`, requested `{dir_id}`",
-                meta_path.display(),
-                existing.dir_id
-            )));
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let existing = load_shard_meta(dir)?;
+            if existing.source_id != source_id {
+                return Err(LanceWalError::InvalidMeta(format!(
+                    "source_id mismatch in {}: existing `{}`, requested `{source_id}`",
+                    meta_path.display(),
+                    existing.source_id
+                )));
+            }
+            if existing.dir_id != dir_id {
+                return Err(LanceWalError::InvalidMeta(format!(
+                    "dir_id mismatch in {}: existing `{}`, requested `{dir_id}`",
+                    meta_path.display(),
+                    existing.dir_id
+                )));
+            }
+            Ok(existing)
         }
-        return Ok(existing);
+        Err(e) => Err(LanceWalError::Io(e)),
     }
-    let meta = LanceShardMeta {
-        source_id: source_id.to_owned(),
-        shard_id: Uuid::new_v4(),
-        dir_id: dir_id.to_owned(),
-    };
-    let mut body = format!("source_id={}\nshard_id={}\n", meta.source_id, meta.shard_id);
-    if !meta.dir_id.is_empty() {
-        body.push_str(&format!("dir_id={}\n", meta.dir_id));
-    }
-    atomic_write_text(&meta_path, &body)?;
-    Ok(meta)
 }
 
 /// Atomically write UTF-8 control/checkpoint files via sibling temp file +

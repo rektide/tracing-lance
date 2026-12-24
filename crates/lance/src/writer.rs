@@ -13,8 +13,11 @@
 
 use crate::{
     error::LanceWalError,
-    receipt::{DurabilityLevel, LanceWalReceipt, dir_to_file_uri, load_or_create_shard_meta},
-    reader::scan_retained_wal_summary,
+    reader::{scan_retained_wal_summary, scan_retained_wal_tail},
+    receipt::{
+        DirWriterLock, DurabilityLevel, LanceWalReceipt, dir_to_file_uri,
+        load_or_create_shard_meta, validate_shard_meta_inputs,
+    },
 };
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -127,15 +130,21 @@ pub struct LanceWalWriter {
     writer: ShardWriter,
     cumulative_rows: u64,
     tainted: bool,
+    // Declared last so `writer` is always dropped before releasing the
+    // directory writer lock even if `LanceWalWriter` is dropped implicitly.
+    _dir_lock: DirWriterLock,
 }
 
 impl LanceWalWriter {
     /// Open (or reopen as the next fenced epoch) a retained Lance MemWAL shard
     /// in `dir`.
     ///
-    /// When reopening an existing WAL directory, validates contiguous retained
-    /// entries `1..=highest_pos` and recovers the exact prior `cumulative_rows`
-    /// from disk so receipts remain strictly monotonic across epochs.
+    /// Acquires exclusive local-directory writer ownership (`DirWriterLock`)
+    /// BEFORE creating/reading `lance_wal_meta.txt`, scanning retained entries,
+    /// or opening `ShardWriter`. When reopening an existing WAL directory,
+    /// validates contiguous retained entries `1..=highest_pos` and recovers the
+    /// exact prior `cumulative_rows` from disk so receipts remain strictly
+    /// monotonic across epochs.
     pub async fn open(
         dir: &Path,
         source_id: impl Into<String>,
@@ -144,12 +153,19 @@ impl LanceWalWriter {
     ) -> Result<Self, LanceWalError> {
         opts.validate()?;
         let source_id = source_id.into();
+        validate_shard_meta_inputs(&source_id, &opts.dir_id)?;
+
+        // 1. Serialize local directory ownership before creating identity or
+        //    scanning retained WAL entries.
+        let dir_lock = DirWriterLock::acquire(dir)?;
+
+        // 2. Load existing or exclusively create initial shard identity.
         let meta = load_or_create_shard_meta(dir, &source_id, &opts.dir_id)?;
         let shard_id = meta.shard_id;
         let uri = dir_to_file_uri(dir)?;
-        // Recover exact ground-truth cumulative row count from existing retained
-        // WAL entries before opening the new fenced epoch. Fails closed if the
-        // existing retained WAL has any missing or corrupt entry.
+
+        // 3. Validate existing retained WAL entries before fencing so missing
+        //    or corrupt history fails closed without writing a fence sentinel.
         let prior = scan_retained_wal_summary(&uri, &opts.dir_id, shard_id).await?;
         let (store, base_path) = ObjectStore::from_uri(&uri).await?;
 
@@ -167,6 +183,16 @@ impl LanceWalWriter {
         let writer =
             ShardWriter::open(store, base_path, uri.clone(), cfg, schema, vec![]).await?;
 
+        // Reconcile any tail entries published before the new epoch fence took
+        // effect while still holding the exclusive directory lock.
+        let post = match scan_retained_wal_tail(&uri, &opts.dir_id, shard_id, prior).await {
+            Ok(summary) => summary,
+            Err(err) => {
+                let _ = writer.abort().await;
+                return Err(err);
+            }
+        };
+
         Ok(Self {
             dir: dir.to_path_buf(),
             uri,
@@ -176,8 +202,9 @@ impl LanceWalWriter {
             enable_memtable: opts.enable_memtable,
             durability: DurabilityLevel::ProcessCrashAtomic,
             writer,
-            cumulative_rows: prior.cumulative_rows,
+            cumulative_rows: post.cumulative_rows,
             tainted: false,
+            _dir_lock: dir_lock,
         })
     }
 
@@ -269,8 +296,12 @@ impl LanceWalWriter {
             return Err(LanceWalError::EmptyBatch);
         }
 
+        // Mark tainted BEFORE awaiting `ShardWriter::put` so dropping or
+        // cancelling this future at any await point leaves the writer tainted
+        // and prevents false undercounted receipts on later puts.
+        self.tainted = true;
+
         if let Err(err) = self.writer.put(batches).await {
-            self.tainted = true;
             return Err(LanceWalError::WriteFailed {
                 detail: err.to_string(),
             });
@@ -279,6 +310,7 @@ impl LanceWalWriter {
         let next_pos = self.writer.wal_stats().next_wal_entry_position;
         let entry_seq = next_pos.saturating_sub(1).max(1);
         self.cumulative_rows = self.cumulative_rows.saturating_add(rows_in_entry as u64);
+        self.tainted = false;
 
         Ok(LanceWalReceipt {
             source_id: self.source_id.clone(),
@@ -305,21 +337,17 @@ impl LanceWalWriter {
         if batch.num_rows() == 0 {
             return Err(LanceWalError::EmptyBatch);
         }
+        self.tainted = true;
         match fault {
-            WriteFault::BeforePublish => {
-                self.tainted = true;
-                Err(LanceWalError::WriteFailed {
-                    detail: "injected write failure before WAL publish".into(),
-                })
-            }
+            WriteFault::BeforePublish => Err(LanceWalError::WriteFailed {
+                detail: "injected write failure before WAL publish".into(),
+            }),
             WriteFault::AfterPublish => {
                 if let Err(err) = self.writer.put(vec![batch]).await {
-                    self.tainted = true;
                     return Err(LanceWalError::WriteFailed {
                         detail: format!("underlying write error during injected fault: {err}"),
                     });
                 }
-                self.tainted = true;
                 Err(LanceWalError::WriteFailed {
                     detail: "injected lost-reply error after WAL publish".into(),
                 })
@@ -332,18 +360,33 @@ impl LanceWalWriter {
     /// If the writer is tainted, aborts the underlying `ShardWriter` instead of
     /// flushing any pending state and returns [`LanceWalError::Tainted`].
     pub async fn close(self) -> Result<(), LanceWalError> {
-        if self.tainted {
-            self.writer.abort().await?;
+        let Self {
+            writer,
+            tainted,
+            _dir_lock,
+            ..
+        } = self;
+        if tainted {
+            let res = writer.abort().await;
+            drop(_dir_lock);
+            res?;
             return Err(LanceWalError::Tainted);
         }
-        self.writer.close().await?;
+        let res = writer.close().await;
+        drop(_dir_lock);
+        res?;
         Ok(())
     }
 
     /// Abort the underlying `ShardWriter` immediately without flushing pending
     /// MemTable or WAL buffers.
     pub async fn abort(self) -> Result<(), LanceWalError> {
-        self.writer.abort().await?;
+        let Self {
+            writer, _dir_lock, ..
+        } = self;
+        let res = writer.abort().await;
+        drop(_dir_lock);
+        res?;
         Ok(())
     }
 }
