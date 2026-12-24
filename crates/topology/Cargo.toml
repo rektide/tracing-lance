@@ -1,0 +1,31 @@
+[package]
+name = "trace-topology"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[features]
+default = []
+compio = ["dep:compio", "dep:arrow-ipc", "dep:arrow-array", "dep:trace-arrow"]
+
+[dependencies]
+arrow-array = { workspace = true, optional = true }
+arrow-ipc = { version = "=59.3.3", optional = true }
+compio = { version = "=0.19.2", default-features = false, features = ["runtime", "fs", "io", "time", "io-uring", "polling"], optional = true }
+trace-arrow = { workspace = true, optional = true }
+trace-capture.workspace = true
+trace-cpu-hint.workspace = true
+trace-event.workspace = true
+trace-lease.workspace = true
+tracing.workspace = true
+tracing-core.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+arrow-array.workspace = true
+trace-arrow.workspace = true
+trace-column.workspace = true
+trace-driver.workspace = true
+
+[lints]
+workspace = true

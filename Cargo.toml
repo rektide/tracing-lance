@@ -10,6 +10,7 @@ members = [
     "crates/column",
     "crates/cpu-hint",
     "crates/flight-recorder",
+    "crates/topology",
 ]
 exclude = ["experiments", "crates/lance"]
 resolver = "3"
@@ -42,6 +43,7 @@ trace-event = { path = "crates/event" }
 trace-flight-recorder = { path = "crates/flight-recorder" }
 trace-lease = { path = "crates/lease" }
 trace-metrics = { path = "crates/metrics" }
+trace-topology = { path = "crates/topology" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
