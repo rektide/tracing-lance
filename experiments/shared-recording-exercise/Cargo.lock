@@ -680,6 +680,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-schema",
+ "boxcar",
  "trace-arrow",
  "trace-capture",
  "trace-clock-rdtsc",
@@ -980,6 +981,7 @@ dependencies = [
 name = "trace-capture"
 version = "0.1.0"
 dependencies = [
+ "boxcar",
  "trace-event",
  "trace-lease",
  "tracing",

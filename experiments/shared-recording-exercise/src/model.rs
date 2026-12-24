@@ -287,6 +287,7 @@ fn decode_tagged_extra_value(
 /// (or non-dictionary).
 fn try_normalize_batches(
     batches: &[RecordBatch],
+    skip_origin_thread_envelope: bool,
 ) -> Result<Vec<NormalizedObservation>, DecodeError> {
     let mut out = Vec::new();
     for batch in batches {
@@ -431,13 +432,15 @@ fn try_normalize_batches(
         }
 
         // Collect indices of promoted known-key columns (anything outside core envelope + extra).
+        // Only Row batches include `origin_thread` as envelope metadata; Column batches treat
+        // any `origin_thread` column as a caller-configured application field.
         let promoted_cols: Vec<(usize, &str, &DataType)> = schema
             .fields()
             .iter()
             .enumerate()
             .filter_map(|(idx, f)| match f.name().as_str() {
-                "timestamp" | "stamp" | "related" | "origin_thread" | "kind" | "callsite"
-                | "level" | "extra" => None,
+                "timestamp" | "stamp" | "related" | "kind" | "callsite" | "level" | "extra" => None,
+                "origin_thread" if skip_origin_thread_envelope => None,
                 name => Some((idx, name, f.data_type())),
             })
             .collect();
@@ -527,7 +530,7 @@ fn try_normalize_batches(
 pub fn try_normalize_row_batches(
     batches: &[RecordBatch],
 ) -> Result<Vec<NormalizedObservation>, DecodeError> {
-    try_normalize_batches(batches)
+    try_normalize_batches(batches, true)
 }
 
 /// Normalize Arrow `RecordBatch`es produced by the Row assembly
@@ -543,7 +546,7 @@ pub fn normalize_row_batches(batches: &[RecordBatch]) -> Vec<NormalizedObservati
 pub fn try_normalize_column_batches(
     batches: &[RecordBatch],
 ) -> Result<Vec<NormalizedObservation>, DecodeError> {
-    try_normalize_batches(batches)
+    try_normalize_batches(batches, false)
 }
 
 /// Normalize Arrow `RecordBatch`es produced by the Column assembly
