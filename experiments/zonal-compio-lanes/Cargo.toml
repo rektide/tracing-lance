@@ -7,16 +7,16 @@ publish = false
 [workspace]
 
 [dependencies]
-arrow-array = "=58.4.2"
+arrow-array = "=59.3.3"
 compio = { version = "=0.19.2", default-features = false, features = ["runtime", "fs", "io", "time", "io-uring", "polling"] }
 trace-arrow = { path = "../../crates/arrow" }
 trace-capture = { path = "../../crates/capture" }
 trace-cpu-hint = { path = "../../crates/cpu-hint" }
 trace-event = { path = "../../crates/event" }
 trace-lease = { path = "../../crates/lease" }
-tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
-tracing-core = { version = "=0.1.36", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry"] }
+tracing = { version = "=0.1.45", default-features = false, features = ["std"] }
+tracing-core = { version = "=0.1.37", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["registry"] }
 
 [dev-dependencies]
 trace-driver = { path = "../../crates/driver" }

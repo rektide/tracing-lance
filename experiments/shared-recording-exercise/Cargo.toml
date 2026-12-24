@@ -7,10 +7,10 @@ edition = "2024"
 publish = false
 
 [dependencies]
-arrow-array = "=58.4.2"
-arrow-schema = "=58.4.2"
-tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry"] }
+arrow-array = "=59.3.3"
+arrow-schema = "=59.3.3"
+tracing = { version = "=0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["registry"] }
 
 trace-arrow = { path = "../../crates/arrow" }
 trace-capture = { path = "../../crates/capture" }
