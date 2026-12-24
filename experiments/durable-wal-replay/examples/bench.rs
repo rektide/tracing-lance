@@ -5,7 +5,7 @@
 //! Part 1: Small idle flushes (`1` row/flush and `16` rows/flush) comparing:
 //!   - Arrow IPC WAL (`Buffered` — OS page cache)
 //!   - Arrow IPC WAL (`SyncData` — real `fdatasync`)
-//!   - Real Lance `14.0.3` MemWAL (`ShardWriter::put`)
+//!   - Real Lance `15.0.0` MemWAL (`ShardWriter::put`)
 //!
 //! Quantifying real small-file WAL amplification (bytes/row & µs/flush).
 //!
@@ -16,8 +16,8 @@
 //!   1. In-memory null sink (collection + Arrow build ceiling)
 //!   2. Arrow IPC WAL (`Buffered` — page cache)
 //!   3. Arrow IPC WAL (`SyncData` — real `fdatasync` durability)
-//!   4. Real Lance `14.0.3` MemWAL pure WAL (`enable_memtable = false`, zero-copy)
-//!   5. Real Lance `14.0.3` MemWAL + live MemTable (`enable_memtable = true`,
+//!   4. Real Lance `15.0.0` MemWAL pure WAL (`enable_memtable = false`, zero-copy)
+//!   5. Real Lance `15.0.0` MemWAL + live MemTable (`enable_memtable = true`,
 //!      explicit buffer detach on Column so MemTable cannot pin `SoaTilePool` tiles)
 
 use arrow_array::{ArrayRef, RecordBatch, make_array};
@@ -101,8 +101,8 @@ impl BenchSinkKind {
             Self::Null => "Null (in-mem ceiling)",
             Self::IpcBuffered => "IPC WAL (Buffered)",
             Self::IpcSyncData => "IPC WAL (SyncData)",
-            Self::LancePureWal => "Lance 14.0.3 (WAL)",
-            Self::LanceMemTable => "Lance 14.0.3 (MemTbl)",
+            Self::LancePureWal => "Lance 15.0.0 (WAL)",
+            Self::LanceMemTable => "Lance 15.0.0 (MemTbl)",
         }
     }
 }
@@ -231,7 +231,7 @@ fn bench_small_flushes(rt: &tokio::runtime::Runtime, rows_per_flush: usize) -> V
         });
     }
 
-    // 3. Real Lance 14.0.3 MemWAL (ShardWriter::put, durable_write = true)
+    // 3. Real Lance 15.0.0 MemWAL (ShardWriter::put, durable_write = true)
     {
         const FLUSHES: usize = 64;
         let tmp = TempScratchDir::new("bench-small-lance").unwrap();
@@ -261,7 +261,7 @@ fn bench_small_flushes(rt: &tokio::runtime::Runtime, rows_per_flush: usize) -> V
         let total_rows = FLUSHES * rows_per_flush;
         results.push(SmallFlushRow {
             rows_per_flush,
-            sink: "Lance 14.0.3 MemWAL",
+            sink: "Lance 15.0.0 MemWAL",
             flushes: FLUSHES,
             us_per_flush: (elapsed.as_secs_f64() * 1_000_000.0) / FLUSHES as f64,
             m_rows_s: (total_rows as f64) / (elapsed.as_secs_f64() * 1_000_000.0),

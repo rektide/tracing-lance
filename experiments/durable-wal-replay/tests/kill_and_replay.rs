@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 
 //! Real multi-process `SIGKILL` crash-and-replay proofs for both durable WAL
-//! sinks (checksummed framed Arrow IPC WAL and real `lance = "=14.0.3"` MemWAL)
+//! sinks (checksummed framed Arrow IPC WAL and real `lance = "=15.0.0"` MemWAL)
 //! plus decoupled `BatchTap` isolation under a 50 ms stalled optional consumer.
 
 use durable_wal_replay::{

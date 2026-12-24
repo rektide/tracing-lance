@@ -2,7 +2,7 @@
 
 //! Real OS writer binary using graduated `RingweaveSubscriber` + `trace-lease` +
 //! `DriverHandle` + `ArrowProcessor` backed by either the checksummed Arrow IPC
-//! WAL (`--backend ipc`) or real `lance 14.0.3` MemWAL (`--backend lance`).
+//! WAL (`--backend ipc`) or real `lance 15.0.0` MemWAL (`--backend lance`).
 
 use durable_wal_replay::{
     DurableReceipt,

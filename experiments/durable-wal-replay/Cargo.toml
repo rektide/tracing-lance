@@ -7,14 +7,14 @@ edition = "2024"
 publish = false
 
 [dependencies]
-arrow-array = "=58.4.2"
-arrow-buffer = "=58.4.2"
-arrow-ipc = "=58.4.2"
-arrow-schema = "=58.4.2"
-lance = { version = "=14.0.3", default-features = false }
-lance-io = { version = "=14.0.3", default-features = false }
-tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "time", "sync"] }
-tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+arrow-array = "=59.3.3"
+arrow-buffer = "=59.3.3"
+arrow-ipc = "=59.3.3"
+arrow-schema = "=59.3.3"
+lance = { version = "=15.0.0", default-features = false }
+lance-io = { version = "=15.0.0", default-features = false }
+tokio = { version = "=1.55.0", features = ["macros", "rt-multi-thread", "time", "sync"] }
+tracing = { version = "=0.1.45", default-features = false, features = ["std"] }
 uuid = { version = "=1.29.3", features = ["v4"] }
 
 trace-arrow = { path = "../../crates/arrow" }
@@ -26,6 +26,6 @@ trace-event = { path = "../../crates/event" }
 trace-lease = { path = "../../crates/lease" }
 
 [dev-dependencies]
-arrow-data = "=58.4.2"
-libc = "=0.2.191"
+arrow-data = "=59.3.3"
+libc = "=0.2.192"
 per-cpu-soa-pipeline = { path = "../per-cpu-soa-pipeline" }

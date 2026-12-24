@@ -1,4 +1,4 @@
-//! Real Lance `14.0.3` MemWAL durable sink (`ShardWriter` + `WalTailer`).
+//! Real Lance `15.0.0` MemWAL durable sink (`ShardWriter` + `WalTailer`).
 //!
 //! Wraps `lance::dataset::mem_wal::ShardWriter` over our exact self-contained
 //! 13-column `ArrowProcessor` schema (no producer-side dictionaries required on
@@ -60,7 +60,7 @@ pub struct LanceWalConfig {
     /// `put` persists immediately to a durable WAL entry without waiting for
     /// `max_wal_flush_interval`.
     pub max_wal_buffer_size: usize,
-    /// Periodic WAL flush ticker required by `lance 14.0.3` when `durable_write = true`.
+    /// Periodic WAL flush ticker required by `lance 15.0.0` when `durable_write = true`.
     pub max_wal_flush_interval: Duration,
     /// Maximum active MemTable rows before background SSTable freeze.
     pub max_memtable_rows: usize,
@@ -209,7 +209,7 @@ fn dir_to_file_uri(dir: &Path) -> Result<String, LanceWalError> {
     Ok(format!("file://{}", abs.display()))
 }
 
-/// Durable Lance `14.0.3` MemWAL writer wrapping `ShardWriter`.
+/// Durable Lance `15.0.0` MemWAL writer wrapping `ShardWriter`.
 pub struct LanceWalWriter {
     dir: PathBuf,
     uri: String,
@@ -315,7 +315,7 @@ impl LanceWalWriter {
     }
 }
 
-/// Strip Lance `14.0.3` MemWAL internal system columns (such as `_tombstone`,
+/// Strip Lance `15.0.0` MemWAL internal system columns (such as `_tombstone`,
 /// automatically appended by `ShardWriter::put`) so recovered batches match the
 /// exact user schema written to the WAL with zero data copy.
 fn strip_lance_internal_columns(batch: RecordBatch) -> Result<RecordBatch, LanceWalError> {
@@ -376,7 +376,7 @@ impl LanceWalReader {
         checkpoint: Option<LanceReplayCheckpoint>,
     ) -> Result<LanceWalReadReport, LanceWalError> {
         let (store, base_path) = ObjectStore::from_uri(uri).await?;
-        let tailer = WalTailer::new(store, base_path, shard_id);
+        let tailer = WalTailer::new(store, base_path, "", shard_id);
 
         let first = tailer.first_position().await?;
         let next = tailer.next_position().await?;

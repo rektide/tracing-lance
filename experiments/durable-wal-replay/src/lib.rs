@@ -1,6 +1,6 @@
 #![deny(unsafe_code)]
 
-//! Step 4: Truth-telling durable WAL sinks (`lance 14.0.3` MemWAL & checksummed
+//! Step 4: Truth-telling durable WAL sinks (`lance 15.0.0` MemWAL & checksummed
 //! framed Arrow IPC WAL), producer-free symbolic verification, real multi-process
 //! `SIGKILL` crash-and-replay proofs, and storage vs. collection benchmarks.
 
@@ -79,7 +79,7 @@ impl DurableReceipt {
 }
 
 /// Exact 5 promoted known keys yielding the self-contained 13-column
-/// `ArrowProcessor` schema verified natively with `lance = "=14.0.3"`:
+/// `ArrowProcessor` schema verified natively with `lance = "=15.0.0"`:
 /// `timestamp`, `stamp`, `related`, `origin_thread`, `kind`, `callsite`,
 /// `level`, `status`, `delta`, `latency_ms`, `ok`, `route`, `extra`.
 pub fn standard_known_keys() -> [KnownKey; 5] {
