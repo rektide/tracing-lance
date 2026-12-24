@@ -461,6 +461,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "trace-column"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+ "boxcar",
+ "trace-arrow",
+ "trace-capture",
+ "trace-clock-rdtsc",
+ "trace-cpu-hint",
+ "trace-event",
+ "tracing",
+ "tracing-core",
+ "tracing-subscriber",
+ "try-lock",
+]
+
+[[package]]
 name = "trace-cpu-hint"
 version = "0.1.0"
 dependencies = [

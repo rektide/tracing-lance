@@ -1,0 +1,26 @@
+[package]
+name = "trace-column"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-buffer.workspace = true
+arrow-data.workspace = true
+arrow-schema.workspace = true
+boxcar.workspace = true
+trace-arrow.workspace = true
+trace-capture.workspace = true
+trace-cpu-hint.workspace = true
+trace-event.workspace = true
+tracing.workspace = true
+tracing-core.workspace = true
+tracing-subscriber.workspace = true
+try-lock.workspace = true
+
+[dev-dependencies]
+trace-clock-rdtsc.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"
