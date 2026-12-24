@@ -5,9 +5,10 @@ description: "Post-graduation findings at b784ed44, closure tests, remaining qua
 resource: /design/architecture/defects.md
 status: open
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-24 }
-updated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-24, note: 'Bound prior closures to their tests and add post-graduation repair cases' }
+updated: { by: 'model:google/gemini-4-neon', at: 2026-12-24, note: 'Close W6, W7, W8, G1, and G2 in crates/lance (c7887e6a)' }
 sources:
-  - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Coordinate W1–W5, C1–C4, Z1–Z4, F1–F5, I1 repairs and graduate crates/{column,lance,flight-recorder,topology}' }
+  - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Coordinate W1–W8, C1–C4, Z1–Z4, F1–F5, I1 repairs and graduate crates/{column,lance,flight-recorder,topology}' }
+  - { resource: /crates/lance/tests/replay_integrity.rs, title: 'Graduated trace-lance W1–W4, W6–W8, G1 and G2 replay integrity and ownership suite' }
   - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Preserve the original acceptance cases, run the graduated suites and probe the new ownership, scope, field and lifecycle boundaries' }
   - { resource: /design/architecture/after-graduation0.gpt63a.md, title: 'Observed schedules, source locations, controls and test limits at b784ed44' }
   - { resource: /experiments/shared-recording-exercise/Cargo.toml, title: Current comparison dependencies }
@@ -30,11 +31,13 @@ sources:
 
 # Collector graduation: open defects and verification gaps
 
-**The [original nineteen](#closed) are closed for their reported schedules.**
+**The [original nineteen](#closed) plus W6–W8 (`c7887e6a`) are closed for their reported schedules.**
 Their 22 probes from `f1c1a301` moved to domain suites. At `b784ed44` all
 four crates have permanent homes. The new [assessment](after-graduation0.gpt63a.md)
 found additional schedules and limits on what callers can infer from success.
-Start with **W8 and W6** before relying on the WAL to acknowledge a change.
+With **W6–W8** closed in `crates/lance`, the next open groups are **F6–F9**
+(recording scope & Row field ordering), **I2–I4 / C5** (Column recorder & tap
+EOF), and **Z5–Z6** (`compio` local lifecycle).
 
 ## Reproduce and close
 
@@ -42,17 +45,6 @@ These are **open**. Each row is a regression test to add to the maintained
 crate. The linked review records the observations and parameters. C5 and
 F8 used controlled interleavings or counter seeding; the rest used public
 APIs. F6 and Z5 describe ambiguous interfaces, not lost storage bytes.
-
-### Replay and recovery
-
-[Writer and reader evidence](after-graduation0.gpt63a.md#writer-ownership-and-receipts)
-· [maintained suite](../../crates/lance/tests/replay_integrity.rs)
-
-| ID | Reproduction | Close when |
-|---|---|---|
-| W8 | Two synchronized first opens at one path and source. Both got receipts, each for a different UUID. Only one was discoverable by directory. | Serialize ownership before initialization and prefix scan. Concurrent callers cannot publish divergent identities. A fresh directory reader accounts for every acknowledged write, including during handover. |
-| W6 | Drop the first put future while awaiting a buffered flush. The next receipt said two rows; replay showed four. | After admission, dropped waits leave the writer fenced or work independently completed and accounted for. Cancel before and after enqueue; reconcile on reopen. Require every subsequent successful receipt to match replay. |
-| W7 | Keep a valid two-row checkpoint coordinate but replace its count with 200. Replay emitted the correct suffix and proposed 202. | Reject inconsistent prefix totals or derive them from verified data. Include a mid-entry cut and a zero-row epoch fence. No advancement on rejection. |
 
 ### Complete recording and incident selection
 
@@ -114,8 +106,8 @@ establish the listed properties; the new controls qualify their scope.
 |---|---|---|
 | B1 | **Open** ([build failures](column-gates0.gpt63a.md#checks-and-performance)) | Align historical experiments `zero-registry-frontends`, `memory-geometry-allocators`, and `predecessor-free-and-flight-recorder` to Arrow `59.3.3` / `tracing 0.1.45` (or mark them archived/pinned to their baseline revision). |
 | B2 | **Open** | Exercise graduated Column, recorder and topology directly in the [scorecard](../../experiments/shared-recording-exercise/Cargo.toml). Refresh or freeze old WAL and zonal locks; remove the old Column timing race from correctness criteria. |
-| G1 | **Partial (`3d8ca9ba`)** | [Sequential recovery and injected error tests](../../crates/lance/tests/replay_integrity.rs) pass. Cancellation and concurrent first open fall outside the original closure (W6, W8). |
-| G2 | **Partial (`2f6b2561`, `3d8ca9ba`)** | Retained sequence holes, foreign identities and impossible offsets are checked. Verify counts (W7) and compare replay to an independently supplied receipt. Hide only the acknowledged suffix with an earlier checkpoint and require a shortfall, then restore and retry. Distinguish accepted, scanned, published and synced positions. |
+| G1 | **Closed (`3d8ca9ba`, `c7887e6a`)** | [`crates/lance/tests/replay_integrity.rs`](../../crates/lance/tests/replay_integrity.rs#L597-L832) enforces single-writer directory ownership (`DirWriterLock` + `create_new` metadata, W8) and pre-await tainting on dropped/cancelled `put` futures with reopen reconciliation (W6), alongside sequential error/fault tainting. |
+| G2 | **Closed for local retained WAL (`2f6b2561`, `3d8ca9ba`, `c7887e6a`)** | [`crates/lance/tests/replay_integrity.rs`](../../crates/lance/tests/replay_integrity.rs#L834-L1074) verifies prefix `cumulative_rows` including mid-entry cuts and epoch fences (W7) and checks independent expected receipts via `LanceWalReader::replay_covering`, failing closed with `MissingAcknowledgedSuffix` when an acknowledged suffix is hidden and recovering after restore. |
 | G3 | **Closed (`3d8ca9ba`)** | [`crates/lance`](../../crates/lance/tests/row_and_column_qualification.rs) retires the stale string-`extra` decoder and qualifies real mixed `trace-column` output (WAL-only zero-copy, live MemTable via `put_detached_batch`, and multi-process `SIGKILL` + Epoch 2 resume) alongside Row. |
 | G4 | **Closed for ordinary consumer (`352b02be`)** | [Owner-bound buffer projections](../../crates/column/src/zero_copy.rs) and the ordinary Arrow consumer's abort guard are in place. I3 covers the separate recorder entry point. |
 | G5 | **Partial (`352b02be`)** | [Column](../../crates/column/tests/column_suite.rs) preserves `follows_from` under `DropUnknowns`. Row lost 65,536 bytes of required text with zero drops. Check field and aggregate spill limits on both sides of the cutoff. Preserve the field or report a scoped omission that prevents a complete result. |
@@ -146,3 +138,6 @@ establish the listed properties; the new controls qualify their scope.
 | F4 | `5f43dea5`, `2fdd374f` | [`per-cpu-soa-pipeline/tests/integration.rs`](../../experiments/per-cpu-soa-pipeline/tests/integration.rs#L3321-L3393), [`scorecard_tests.rs`](../../experiments/shared-recording-exercise/tests/scorecard_tests.rs#L966-L973) | Added zero-cost compile-time `BytesPolicy` (`CaptureBytes` default encoding `{value:02x?}` + `ExtraValueTag::Bytes`, `DropBytes` opt-out); `bytes_keep_their_tag` recovers exact `TypedValue::Bytes([1, 2, 255])` and `bytes_policy_captures_typed_bytes_and_drop_bytes_opts_out` verifies opt-out drops with zero extra storage. |
 | F5 | `5f43dea5`, `2fdd374f` | [`per-cpu-soa-pipeline/tests/integration.rs`](../../experiments/per-cpu-soa-pipeline/tests/integration.rs#L3395-L3455), [`scorecard_tests.rs`](../../experiments/shared-recording-exercise/tests/scorecard_tests.rs#L975-L982) | Column validates reserved envelope/duplicate names while permitting application column `origin_thread`, and `try_normalize_column_batches` decodes it as a user field (`origin_thread_is_an_application_field_in_column` passes). |
 | I1 | `5f43dea5`, `2fdd374f` | [`per-cpu-soa-pipeline/tests/integration.rs`](../../experiments/per-cpu-soa-pipeline/tests/integration.rs#L3457-L3568), [`scorecard_tests.rs`](../../experiments/shared-recording-exercise/tests/scorecard_tests.rs#L984-L1024) | `SoaFlightRecorder::track_incident_parent_links` tracks missing `related != 0` parents across all exported rows (including child `Open` -> `root`) and drains matching window/late tiles; `nested_incident_reports_missing_context` recovers `root` (`broken == 0`) and `nested_incident_recovers_ancestor_and_reports_evicted_context` verifies `unresolved_parent_links > 0` when an ancestor was genuinely evicted. |
+| W6 | `c7887e6a` | [`crates/lance/tests/replay_integrity.rs`](../../crates/lance/tests/replay_integrity.rs#L702-L832) | `LanceWalWriter::put_batches` sets `tainted = true` before `.await` and clears it only after `Ok` + accounting settle; `cancelled_put_future_taints_writer_and_reopen_reconciles_receipts` verifies dropped waits fence further puts and reopen reconciles exact `cumulative_rows` matching replay (`15/15` `trace-lance` tests pass). |
+| W7 | `c7887e6a` | [`crates/lance/tests/replay_integrity.rs`](../../crates/lance/tests/replay_integrity.rs#L834-L974) | `LanceWalReader::replay_from` computes verified prefix row counts across `1..=last_entry_seq` (including mid-entry cuts and 0-row epoch fences), rejecting tampered `cumulative_rows` without advancing; `tampered_checkpoint_cumulative_rows_rejected_including_mid_entry_and_fence` passes. |
+| W8 | `c7887e6a` | [`crates/lance/tests/replay_integrity.rs`](../../crates/lance/tests/replay_integrity.rs#L597-L700) | `DirWriterLock` (process-local mutex + OS `File::try_lock()` on `.lance_wal.lock`) and `create_new` metadata serialize first open and takeover before prefix scan; `concurrent_first_open_elects_single_shard_identity` confirms single UUID election and clean serialized handover. |
