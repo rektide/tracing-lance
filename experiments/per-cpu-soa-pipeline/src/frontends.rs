@@ -9,11 +9,12 @@
 //! - **Front-End C (`SoaWeaveSpan` + direct typed emitters)**: 16-byte stack-only
 //!   native span + direct typed emitters writing into the exact same [`SoaTilePool`].
 
-use crate::soa_pool::{CallsitePlan, FieldTarget, RowWriter, SoaTilePool};
+use crate::soa_pool::{CallsitePlan, FieldTarget, RowWriter, SoaColumnType, SoaTilePool};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     fmt,
+    marker::PhantomData,
     sync::{
         Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicUsize, Ordering},
@@ -313,157 +314,260 @@ impl Drop for ReentrancyGuard {
 }
 
 // =============================================================================
+// Compile-Time Zero-Cost `ExtraPolicy`
+// =============================================================================
+
+/// Compile-time policy governing whether unknown or type-mismatched fields are
+/// captured into the flat typed `extra` column or compiled away completely.
+pub trait ExtraPolicy: Copy + Send + Sync + 'static {
+    const CAPTURE_EXTRA: bool;
+}
+
+/// Default policy: losslessly capture all unknown and type-mismatched fields
+/// into the unified typed `extra` column (`ExtraValueTag` + `Dictionary(UInt16, Utf8)`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LosslessTypedExtra;
+impl ExtraPolicy for LosslessTypedExtra {
+    const CAPTURE_EXTRA: bool = true;
+}
+
+/// Opt-in zero-overhead policy: skip all unknown and type-mismatched fields
+/// at compile time (`if !E::CAPTURE_EXTRA` folds away), leaving `extra` all-null.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DropUnknowns;
+impl ExtraPolicy for DropUnknowns {
+    const CAPTURE_EXTRA: bool = false;
+}
+
+// =============================================================================
 // Shared 1-Pass `tracing::field::Visit` -> `RowWriter` Adapter
 // =============================================================================
 
-struct SoaFieldVisitor<'p, 'w, 't> {
+struct SoaFieldVisitor<'pool, 'p, 'w, 't, E: ExtraPolicy> {
+    pool: &'pool SoaTilePool,
     plan: &'p CallsitePlan,
     writer: &'w mut RowWriter<'t>,
     render_debug: bool,
+    _extra: PhantomData<E>,
 }
 
-impl SoaFieldVisitor<'_, '_, '_> {
+impl<E: ExtraPolicy> SoaFieldVisitor<'_, '_, '_, '_, E> {
     #[inline(always)]
     fn target_for(&self, field: &Field) -> FieldTarget {
         let idx = field.index();
         if let Some(&t) = self.plan.targets.get(idx) {
             t
         } else {
-            FieldTarget::classify(field.name())
+            self.pool.classify_field(field.name())
         }
     }
 }
 
-impl Visit for SoaFieldVisitor<'_, '_, '_> {
+impl<E: ExtraPolicy> Visit for SoaFieldVisitor<'_, '_, '_, '_, E> {
     #[inline]
     fn record_u64(&mut self, field: &Field, value: u64) {
         match self.target_for(field) {
-            FieldTarget::Status => self.writer.set_status(value),
-            FieldTarget::LatencyUs => self.writer.set_latency_us(value),
-            FieldTarget::Ok | FieldTarget::Route | FieldTarget::User => {
-                self.writer.push_extra_u64(field.name(), value);
+            FieldTarget::Promoted {
+                col_idx,
+                ty: SoaColumnType::U64,
+                ..
+            } => self.writer.set_u64(usize::from(col_idx), value),
+            FieldTarget::Promoted {
+                fallback_key_id: key_id,
+                ..
             }
-            FieldTarget::Extra(name) => self.writer.push_extra_u64(name, value),
+            | FieldTarget::Extra(key_id) => {
+                if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_u64(key_id, value);
+                }
+            }
         }
     }
 
     #[inline]
     fn record_i64(&mut self, field: &Field, value: i64) {
         match self.target_for(field) {
-            FieldTarget::Status => {
+            FieldTarget::Promoted {
+                col_idx,
+                ty: SoaColumnType::I64,
+                ..
+            } => self.writer.set_i64(usize::from(col_idx), value),
+            FieldTarget::Promoted {
+                col_idx,
+                ty: SoaColumnType::U64,
+                fallback_key_id,
+            } => {
                 if let Ok(u) = u64::try_from(value) {
-                    self.writer.set_status(u);
-                } else {
-                    self.writer.push_extra_i64(field.name(), value);
+                    self.writer.set_u64(usize::from(col_idx), u);
+                } else if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_i64(fallback_key_id, value);
                 }
             }
-            FieldTarget::LatencyUs => {
-                if let Ok(u) = u64::try_from(value) {
-                    self.writer.set_latency_us(u);
-                } else {
-                    self.writer.push_extra_i64(field.name(), value);
+            FieldTarget::Promoted {
+                fallback_key_id: key_id,
+                ..
+            }
+            | FieldTarget::Extra(key_id) => {
+                if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_i64(key_id, value);
                 }
             }
-            FieldTarget::Ok | FieldTarget::Route | FieldTarget::User => {
-                self.writer.push_extra_i64(field.name(), value);
-            }
-            FieldTarget::Extra(name) => self.writer.push_extra_i64(name, value),
         }
     }
 
     #[inline]
     fn record_u128(&mut self, field: &Field, value: u128) {
         match self.target_for(field) {
-            FieldTarget::Status => {
+            FieldTarget::Promoted {
+                col_idx,
+                ty: SoaColumnType::U64,
+                fallback_key_id,
+            } => {
                 if let Ok(u) = u64::try_from(value) {
-                    self.writer.set_status(u);
-                } else {
-                    self.writer.push_extra_display(field.name(), &value);
+                    self.writer.set_u64(usize::from(col_idx), u);
+                } else if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_display(fallback_key_id, &value);
                 }
             }
-            FieldTarget::LatencyUs => {
-                if let Ok(u) = u64::try_from(value) {
-                    self.writer.set_latency_us(u);
-                } else {
-                    self.writer.push_extra_display(field.name(), &value);
+            FieldTarget::Promoted {
+                col_idx,
+                ty: SoaColumnType::I64,
+                fallback_key_id,
+            } => {
+                if let Ok(i) = i64::try_from(value) {
+                    self.writer.set_i64(usize::from(col_idx), i);
+                } else if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_display(fallback_key_id, &value);
                 }
             }
-            FieldTarget::Ok | FieldTarget::Route | FieldTarget::User => {
-                self.writer.push_extra_display(field.name(), &value);
+            FieldTarget::Promoted {
+                fallback_key_id: key_id,
+                ..
             }
-            FieldTarget::Extra(name) => self.writer.push_extra_display(name, &value),
+            | FieldTarget::Extra(key_id) => {
+                if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_display(key_id, &value);
+                }
+            }
         }
     }
 
     #[inline]
     fn record_i128(&mut self, field: &Field, value: i128) {
         match self.target_for(field) {
-            FieldTarget::Status => {
-                if let Ok(u) = u64::try_from(value) {
-                    self.writer.set_status(u);
-                } else {
-                    self.writer.push_extra_display(field.name(), &value);
+            FieldTarget::Promoted {
+                col_idx,
+                ty: SoaColumnType::I64,
+                fallback_key_id,
+            } => {
+                if let Ok(i) = i64::try_from(value) {
+                    self.writer.set_i64(usize::from(col_idx), i);
+                } else if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_display(fallback_key_id, &value);
                 }
             }
-            FieldTarget::LatencyUs => {
+            FieldTarget::Promoted {
+                col_idx,
+                ty: SoaColumnType::U64,
+                fallback_key_id,
+            } => {
                 if let Ok(u) = u64::try_from(value) {
-                    self.writer.set_latency_us(u);
-                } else {
-                    self.writer.push_extra_display(field.name(), &value);
+                    self.writer.set_u64(usize::from(col_idx), u);
+                } else if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_display(fallback_key_id, &value);
                 }
             }
-            FieldTarget::Ok | FieldTarget::Route | FieldTarget::User => {
-                self.writer.push_extra_display(field.name(), &value);
+            FieldTarget::Promoted {
+                fallback_key_id: key_id,
+                ..
             }
-            FieldTarget::Extra(name) => self.writer.push_extra_display(name, &value),
+            | FieldTarget::Extra(key_id) => {
+                if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_display(key_id, &value);
+                }
+            }
         }
     }
 
     #[inline]
     fn record_f64(&mut self, field: &Field, value: f64) {
         match self.target_for(field) {
-            FieldTarget::Status
-            | FieldTarget::LatencyUs
-            | FieldTarget::Ok
-            | FieldTarget::Route
-            | FieldTarget::User => self.writer.push_extra_f64(field.name(), value),
-            FieldTarget::Extra(name) => self.writer.push_extra_f64(name, value),
+            FieldTarget::Promoted {
+                col_idx,
+                ty: SoaColumnType::F64,
+                ..
+            } => self.writer.set_f64(usize::from(col_idx), value),
+            FieldTarget::Promoted {
+                fallback_key_id: key_id,
+                ..
+            }
+            | FieldTarget::Extra(key_id) => {
+                if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_f64(key_id, value);
+                }
+            }
         }
     }
 
     #[inline]
     fn record_bool(&mut self, field: &Field, value: bool) {
         match self.target_for(field) {
-            FieldTarget::Ok => self.writer.set_ok(value),
-            FieldTarget::Status
-            | FieldTarget::LatencyUs
-            | FieldTarget::Route
-            | FieldTarget::User => self.writer.push_extra_bool(field.name(), value),
-            FieldTarget::Extra(name) => self.writer.push_extra_bool(name, value),
+            FieldTarget::Promoted {
+                col_idx,
+                ty: SoaColumnType::Bool,
+                ..
+            } => self.writer.set_bool(usize::from(col_idx), value),
+            FieldTarget::Promoted {
+                fallback_key_id: key_id,
+                ..
+            }
+            | FieldTarget::Extra(key_id) => {
+                if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_bool(key_id, value);
+                }
+            }
         }
     }
 
     #[inline]
     fn record_str(&mut self, field: &Field, value: &str) {
         match self.target_for(field) {
-            FieldTarget::Route => self.writer.set_route(value),
-            FieldTarget::User => self.writer.set_user(value),
-            FieldTarget::Status | FieldTarget::LatencyUs | FieldTarget::Ok => {
-                self.writer.push_extra_str(field.name(), value);
+            FieldTarget::Promoted {
+                col_idx,
+                ty: SoaColumnType::Utf8,
+                ..
+            } => self.writer.set_str(usize::from(col_idx), value),
+            FieldTarget::Promoted {
+                fallback_key_id: key_id,
+                ..
             }
-            FieldTarget::Extra(name) => self.writer.push_extra_str(name, value),
+            | FieldTarget::Extra(key_id) => {
+                if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_str(key_id, value);
+                }
+            }
         }
     }
 
     #[inline]
     fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
         match self.target_for(field) {
-            FieldTarget::Route => self.writer.set_route_fmt(format_args!("{value}")),
-            FieldTarget::User => self.writer.set_user_fmt(format_args!("{value}")),
-            FieldTarget::Status | FieldTarget::LatencyUs | FieldTarget::Ok => {
-                self.writer.push_extra_display(field.name(), value);
+            FieldTarget::Promoted {
+                col_idx,
+                ty: SoaColumnType::Utf8,
+                ..
+            } => self
+                .writer
+                .set_fmt(usize::from(col_idx), format_args!("{value}")),
+            FieldTarget::Promoted {
+                fallback_key_id: key_id,
+                ..
             }
-            FieldTarget::Extra(name) => self.writer.push_extra_display(name, value),
+            | FieldTarget::Extra(key_id) => {
+                if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_display(key_id, value);
+                }
+            }
         }
     }
 
@@ -473,12 +577,22 @@ impl Visit for SoaFieldVisitor<'_, '_, '_> {
             return;
         }
         match self.target_for(field) {
-            FieldTarget::Route => self.writer.set_route_fmt(format_args!("{value:?}")),
-            FieldTarget::User => self.writer.set_user_fmt(format_args!("{value:?}")),
-            FieldTarget::Status | FieldTarget::LatencyUs | FieldTarget::Ok => {
-                self.writer.push_extra_debug(field.name(), value);
+            FieldTarget::Promoted {
+                col_idx,
+                ty: SoaColumnType::Utf8,
+                ..
+            } => self
+                .writer
+                .set_fmt(usize::from(col_idx), format_args!("{value:?}")),
+            FieldTarget::Promoted {
+                fallback_key_id: key_id,
+                ..
             }
-            FieldTarget::Extra(name) => self.writer.push_extra_debug(name, value),
+            | FieldTarget::Extra(key_id) => {
+                if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_debug(key_id, value);
+                }
+            }
         }
     }
 }
@@ -501,7 +615,7 @@ fn emit_tracing_empty(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn emit_tracing_fields(
+fn emit_tracing_fields<E: ExtraPolicy>(
     pool: &SoaTilePool,
     clock: &impl Clock,
     meta: &'static Metadata<'static>,
@@ -524,12 +638,58 @@ fn emit_tracing_fields(
             plan.site_id,
             skip_if_empty,
             |writer| {
-                let mut visitor = SoaFieldVisitor {
+                let mut visitor = SoaFieldVisitor::<E> {
+                    pool,
                     plan,
                     writer,
                     render_debug,
+                    _extra: PhantomData,
                 };
                 record(&mut visitor);
+            },
+        );
+    });
+}
+
+#[inline]
+fn emit_follows_from_row<E: ExtraPolicy>(
+    pool: &SoaTilePool,
+    clock: &impl Clock,
+    subject_key: u64,
+    follows_key: u64,
+) {
+    let ts = clock.now();
+    let stamp = next_stamp();
+    TLS_PLANS.with_borrow_mut(|cache| {
+        let plan = cache.get_or_insert(pool, &FOLLOWS_FROM_META);
+        let target = plan
+            .targets
+            .first()
+            .copied()
+            .unwrap_or_else(|| pool.classify_field("follows_from"));
+        let _ = pool.emit_row(
+            ts,
+            stamp,
+            subject_key,
+            Kind::Record,
+            plan.level,
+            plan.site_id,
+            false,
+            |writer| match target {
+                FieldTarget::Promoted {
+                    col_idx,
+                    ty: SoaColumnType::U64,
+                    ..
+                } => writer.set_u64(usize::from(col_idx), follows_key),
+                FieldTarget::Promoted {
+                    fallback_key_id: key_id,
+                    ..
+                }
+                | FieldTarget::Extra(key_id) => {
+                    if E::CAPTURE_EXTRA {
+                        writer.push_extra_u64(key_id, follows_key);
+                    }
+                }
             },
         );
     });
@@ -547,7 +707,11 @@ struct CloneEntry {
 
 /// Zero-`Registry` [`tracing::Subscriber`] writing directly into a per-CPU
 /// [`SoaTilePool`].
-pub struct SoaTracingSubscriber<C> {
+///
+/// Parameterized over compile-time [`ExtraPolicy`] `E` (defaults to
+/// [`LosslessTypedExtra`]; opt into [`DropUnknowns`] via
+/// [`Self::with_extra_policy`]).
+pub struct SoaTracingSubscriber<C, E: ExtraPolicy = LosslessTypedExtra> {
     pool: Arc<SoaTilePool>,
     clock: C,
     render_debug: bool,
@@ -555,10 +719,17 @@ pub struct SoaTracingSubscriber<C> {
     active_clones: AtomicUsize,
     clone_table: Mutex<HashMap<u64, CloneEntry>>,
     callsites: RwLock<HashMap<Identifier, &'static Metadata<'static>>>,
+    _extra: PhantomData<E>,
 }
 
-impl<C: Clock> SoaTracingSubscriber<C> {
+impl<C: Clock> SoaTracingSubscriber<C, LosslessTypedExtra> {
     pub fn new(pool: Arc<SoaTilePool>, clock: C, render_debug: bool) -> Self {
+        Self::new_with_extra_policy(pool, clock, render_debug)
+    }
+}
+
+impl<C: Clock, E: ExtraPolicy> SoaTracingSubscriber<C, E> {
+    pub fn new_with_extra_policy(pool: Arc<SoaTilePool>, clock: C, render_debug: bool) -> Self {
         Self {
             pool,
             clock,
@@ -567,6 +738,21 @@ impl<C: Clock> SoaTracingSubscriber<C> {
             active_clones: AtomicUsize::new(0),
             clone_table: Mutex::new(HashMap::new()),
             callsites: RwLock::new(HashMap::new()),
+            _extra: PhantomData,
+        }
+    }
+
+    /// Switch compile-time [`ExtraPolicy`] (e.g. `.with_extra_policy::<DropUnknowns>()`).
+    pub fn with_extra_policy<E2: ExtraPolicy>(self) -> SoaTracingSubscriber<C, E2> {
+        SoaTracingSubscriber {
+            pool: self.pool,
+            clock: self.clock,
+            render_debug: self.render_debug,
+            max_level: self.max_level,
+            active_clones: self.active_clones,
+            clone_table: self.clone_table,
+            callsites: self.callsites,
+            _extra: PhantomData,
         }
     }
 
@@ -615,7 +801,7 @@ impl<C: Clock> SoaTracingSubscriber<C> {
     }
 }
 
-impl<C: Clock + 'static> Subscriber for SoaTracingSubscriber<C> {
+impl<C: Clock + 'static, E: ExtraPolicy> Subscriber for SoaTracingSubscriber<C, E> {
     fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
         let _ = self.pool.get_or_register_site(TracingSite(metadata));
         if let Ok(mut map) = self.callsites.write() {
@@ -655,7 +841,7 @@ impl<C: Clock + 'static> Subscriber for SoaTracingSubscriber<C> {
             s.remember(key, meta);
             p
         });
-        emit_tracing_fields(
+        emit_tracing_fields::<E>(
             &self.pool,
             &self.clock,
             meta,
@@ -677,7 +863,7 @@ impl<C: Clock + 'static> Subscriber for SoaTracingSubscriber<C> {
         let span_key = span.into_u64();
         let meta = self.resolve_meta(span_key);
         let stamp = next_stamp();
-        emit_tracing_fields(
+        emit_tracing_fields::<E>(
             &self.pool,
             &self.clock,
             meta,
@@ -695,24 +881,7 @@ impl<C: Clock + 'static> Subscriber for SoaTracingSubscriber<C> {
         let Some(_guard) = ReentrancyGuard::enter() else {
             return;
         };
-        let ts = self.clock.now();
-        let stamp = next_stamp();
-        let follows_u64 = follows.into_u64();
-        TLS_PLANS.with_borrow_mut(|cache| {
-            let plan = cache.get_or_insert(&self.pool, &FOLLOWS_FROM_META);
-            let _ = self.pool.emit_row(
-                ts,
-                stamp,
-                span.into_u64(),
-                Kind::Record,
-                plan.level,
-                plan.site_id,
-                false,
-                |writer| {
-                    writer.push_extra_u64("follows_from", follows_u64);
-                },
-            );
-        });
+        emit_follows_from_row::<E>(&self.pool, &self.clock, span.into_u64(), follows.into_u64());
     }
 
     #[inline]
@@ -728,7 +897,7 @@ impl<C: Clock + 'static> Subscriber for SoaTracingSubscriber<C> {
         } else {
             SPAN_STACK.with_borrow(SpanStack::current_id)
         };
-        emit_tracing_fields(
+        emit_tracing_fields::<E>(
             &self.pool,
             &self.clock,
             event.metadata(),
@@ -833,18 +1002,40 @@ fn tracked<'a, S: LookupSpan<'a>>(span: &SpanRef<'a, S>) -> Option<Tracked> {
 
 /// [`tracing_subscriber::Layer`] affixing `tracing_subscriber::Registry`
 /// composition directly onto [`SoaTilePool`].
-pub struct SoaTracingLayer<C> {
+///
+/// Parameterized over compile-time [`ExtraPolicy`] `E` (defaults to
+/// [`LosslessTypedExtra`]; opt into [`DropUnknowns`] via
+/// [`Self::with_extra_policy`]).
+pub struct SoaTracingLayer<C, E: ExtraPolicy = LosslessTypedExtra> {
     pool: Arc<SoaTilePool>,
     clock: C,
     render_debug: bool,
+    _extra: PhantomData<E>,
 }
 
-impl<C: Clock> SoaTracingLayer<C> {
+impl<C: Clock> SoaTracingLayer<C, LosslessTypedExtra> {
     pub fn new(pool: Arc<SoaTilePool>, clock: C, render_debug: bool) -> Self {
+        Self::new_with_extra_policy(pool, clock, render_debug)
+    }
+}
+
+impl<C: Clock, E: ExtraPolicy> SoaTracingLayer<C, E> {
+    pub fn new_with_extra_policy(pool: Arc<SoaTilePool>, clock: C, render_debug: bool) -> Self {
         Self {
             pool,
             clock,
             render_debug,
+            _extra: PhantomData,
+        }
+    }
+
+    /// Switch compile-time [`ExtraPolicy`] (e.g. `.with_extra_policy::<DropUnknowns>()`).
+    pub fn with_extra_policy<E2: ExtraPolicy>(self) -> SoaTracingLayer<C, E2> {
+        SoaTracingLayer {
+            pool: self.pool,
+            clock: self.clock,
+            render_debug: self.render_debug,
+            _extra: PhantomData,
         }
     }
 
@@ -853,10 +1044,11 @@ impl<C: Clock> SoaTracingLayer<C> {
     }
 }
 
-impl<S, C> Layer<S> for SoaTracingLayer<C>
+impl<S, C, E> Layer<S> for SoaTracingLayer<C, E>
 where
     S: Subscriber + for<'lookup> LookupSpan<'lookup>,
     C: Clock + 'static,
+    E: ExtraPolicy,
 {
     fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
         let _ = self.pool.get_or_register_site(TracingSite(metadata));
@@ -883,7 +1075,7 @@ where
         if let Some(span) = ctx.span(id) {
             span.extensions_mut().insert(Tracked { key });
         }
-        emit_tracing_fields(
+        emit_tracing_fields::<E>(
             &self.pool,
             &self.clock,
             attrs.metadata(),
@@ -908,7 +1100,7 @@ where
             return;
         };
         let meta = span.metadata();
-        emit_tracing_fields(
+        emit_tracing_fields::<E>(
             &self.pool,
             &self.clock,
             meta,
@@ -938,23 +1130,7 @@ where
         let Some(ft) = tracked(&follows_span) else {
             return;
         };
-        let ts = self.clock.now();
-        let stamp = next_stamp();
-        TLS_PLANS.with_borrow_mut(|cache| {
-            let plan = cache.get_or_insert(&self.pool, &FOLLOWS_FROM_META);
-            let _ = self.pool.emit_row(
-                ts,
-                stamp,
-                t.key,
-                Kind::Record,
-                plan.level,
-                plan.site_id,
-                false,
-                |writer| {
-                    writer.push_extra_u64("follows_from", ft.key);
-                },
-            );
-        });
+        emit_follows_from_row::<E>(&self.pool, &self.clock, t.key, ft.key);
     }
 
     #[inline]
@@ -1015,7 +1191,7 @@ where
                 .and_then(|s| tracked(&s))
                 .map_or(0, |t| t.key)
         };
-        emit_tracing_fields(
+        emit_tracing_fields::<E>(
             &self.pool,
             &self.clock,
             event.metadata(),
@@ -1059,15 +1235,24 @@ pub struct SoaDirectSink {
     pool: Arc<SoaTilePool>,
     clock: RdtscClock,
     close_site_id: u16,
+    region_key_id: u16,
+    retries_key_id: u16,
+    msg_key_id: u16,
 }
 
 impl SoaDirectSink {
     pub fn new(pool: Arc<SoaTilePool>, clock: RdtscClock) -> Self {
         let close_site_id = pool.register_direct_site("ringweave::native", "span_close", 2);
+        let region_key_id = pool.intern_extra_key("region");
+        let retries_key_id = pool.intern_extra_key("retries");
+        let msg_key_id = pool.intern_extra_key("msg");
         Self {
             pool,
             clock,
             close_site_id,
+            region_key_id,
+            retries_key_id,
+            msg_key_id,
         }
     }
 
@@ -1210,7 +1395,7 @@ impl SoaWeaveSpan {
                 |w| {
                     w.set_route(route);
                     w.set_status(status);
-                    w.push_extra_str("region", region);
+                    w.push_extra_str(sink.region_key_id, region);
                 },
             );
         });
@@ -1349,9 +1534,9 @@ pub fn emit_direct_mixed(
                 w.set_ok(ok);
                 w.set_route(route);
                 w.set_user(user);
-                w.push_extra_str("region", region);
-                w.push_extra_u64("retries", retries);
-                w.push_extra_str("msg", msg);
+                w.push_extra_str(sink.region_key_id, region);
+                w.push_extra_u64(sink.retries_key_id, retries);
+                w.push_extra_str(sink.msg_key_id, msg);
             },
         );
     });

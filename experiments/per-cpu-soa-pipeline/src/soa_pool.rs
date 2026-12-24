@@ -20,23 +20,24 @@
 
 use crate::{cpu_probe, zero_copy};
 use arrow_array::{
-    ArrayRef, BooleanArray, DictionaryArray, RecordBatch, StringArray, UInt8Array, UInt16Array,
-    UInt64Array, new_null_array, types::UInt16Type,
+    ArrayRef, BooleanArray, DictionaryArray, Float64Array, Int64Array, ListArray, RecordBatch,
+    StringArray, StructArray, UInt8Array, UInt16Array, UInt64Array, new_null_array,
+    types::UInt16Type,
 };
 use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
 use std::{
     collections::{HashMap, VecDeque},
     fmt::{self, Write as _},
     panic::AssertUnwindSafe,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use trace_arrow::BatchTapSender;
+use trace_arrow::{BatchTapSender, ExtraValueTag, SymbolDict};
 use trace_event::{ClockCalibration, Kind, SiteDescriptor};
 use try_lock::TryLock;
 
@@ -44,14 +45,15 @@ use try_lock::TryLock;
 pub const TILE_ROWS: usize = 1024;
 const BITMAP_BYTES: usize = TILE_ROWS / 8; // 128 bytes = 1,024 bits
 
-/// Default contiguous UTF-8 byte capacities per tile string column.
-pub const ROUTE_STR_CAP: usize = 32 * 1024;
-pub const USER_STR_CAP: usize = 32 * 1024;
+/// Default contiguous UTF-8 byte capacities per promoted string column and `extra`.
+pub const PROMOTED_STR_CAP: usize = 32 * 1024;
+pub const ROUTE_STR_CAP: usize = PROMOTED_STR_CAP;
+pub const USER_STR_CAP: usize = PROMOTED_STR_CAP;
 pub const EXTRA_STR_CAP: usize = 64 * 1024;
+const EXTRA_DEFAULT_ENTRIES_CAP: usize = 256;
 
 /// Soft rotation watermarks (leave headroom for an entire row before sealing).
-const ROUTE_ROTATE_MARK: usize = ROUTE_STR_CAP - 1024;
-const USER_ROTATE_MARK: usize = USER_STR_CAP - 1024;
+const PROMOTED_STR_ROTATE_MARK: usize = PROMOTED_STR_CAP - 1024;
 const EXTRA_ROTATE_MARK: usize = EXTRA_STR_CAP - 2048;
 
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
@@ -168,38 +170,173 @@ pub enum DeliveryPolicy {
     Authoritative,
 }
 
-/// Compile-once target column classification for a callsite field.
+/// Promoted column Arrow scalar/string type for a caller-configured [`SoaColumnSpec`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FieldTarget {
-    Status,
-    LatencyUs,
-    Ok,
-    Route,
-    User,
-    Extra(&'static str),
+pub enum SoaColumnType {
+    U64,
+    I64,
+    F64,
+    Bool,
+    Utf8,
 }
 
-impl FieldTarget {
-    #[inline]
-    pub fn classify(name: &'static str) -> Self {
-        match name {
-            "status" => Self::Status,
-            "latency_us" => Self::LatencyUs,
-            "ok" => Self::Ok,
-            "route" => Self::Route,
-            "user" => Self::User,
-            other => Self::Extra(other),
+impl SoaColumnType {
+    /// Corresponding Arrow [`DataType`] for this promoted column type.
+    pub fn arrow_type(self) -> DataType {
+        match self {
+            Self::U64 => DataType::UInt64,
+            Self::I64 => DataType::Int64,
+            Self::F64 => DataType::Float64,
+            Self::Bool => DataType::Boolean,
+            Self::Utf8 => DataType::Utf8,
         }
     }
 }
 
+/// Caller-configured promoted column specification for [`SoaTilePool::with_columns`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoaColumnSpec {
+    pub name: &'static str,
+    pub ty: SoaColumnType,
+}
+
+const HTTP_DEFAULT_COLUMNS: [SoaColumnSpec; 5] = [
+    SoaColumnSpec::u64("status"),
+    SoaColumnSpec::u64("latency_us"),
+    SoaColumnSpec::bool("ok"),
+    SoaColumnSpec::utf8("route"),
+    SoaColumnSpec::utf8("user"),
+];
+
+impl SoaColumnSpec {
+    pub const fn u64(name: &'static str) -> Self {
+        Self {
+            name,
+            ty: SoaColumnType::U64,
+        }
+    }
+
+    pub const fn i64(name: &'static str) -> Self {
+        Self {
+            name,
+            ty: SoaColumnType::I64,
+        }
+    }
+
+    pub const fn f64(name: &'static str) -> Self {
+        Self {
+            name,
+            ty: SoaColumnType::F64,
+        }
+    }
+
+    pub const fn bool(name: &'static str) -> Self {
+        Self {
+            name,
+            ty: SoaColumnType::Bool,
+        }
+    }
+
+    pub const fn utf8(name: &'static str) -> Self {
+        Self {
+            name,
+            ty: SoaColumnType::Utf8,
+        }
+    }
+
+    /// Standard 5-column HTTP default schema (`status`, `latency_us`, `ok`, `route`, `user`).
+    pub fn http_default() -> &'static [SoaColumnSpec] {
+        &HTTP_DEFAULT_COLUMNS
+    }
+}
+
+/// Cached indices of the standard HTTP columns when present in a pool's schema.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HttpColIndices {
+    pub(crate) status: Option<u16>,
+    pub(crate) latency_us: Option<u16>,
+    pub(crate) ok: Option<u16>,
+    pub(crate) route: Option<u16>,
+    pub(crate) user: Option<u16>,
+}
+
+impl HttpColIndices {
+    fn from_columns(columns: &[SoaColumnSpec]) -> Self {
+        let mut out = Self::default();
+        for (i, spec) in columns.iter().enumerate() {
+            let idx = Some(i as u16);
+            match (spec.name, spec.ty) {
+                ("status", SoaColumnType::U64) => out.status = idx,
+                ("latency_us", SoaColumnType::U64) => out.latency_us = idx,
+                ("ok", SoaColumnType::Bool) => out.ok = idx,
+                ("route", SoaColumnType::Utf8) => out.route = idx,
+                ("user", SoaColumnType::Utf8) => out.user = idx,
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Compile-once target column classification for a callsite field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldTarget {
+    /// Promote directly into `SoaTileData::promoted[col_idx]`; on runtime type
+    /// mismatch (e.g. negative `i64` into `U64`), fall back to `extra` under
+    /// pre-interned `fallback_key_id` with zero hashing on the hot path.
+    Promoted {
+        col_idx: u16,
+        ty: SoaColumnType,
+        fallback_key_id: u16,
+    },
+    /// Route directly into the flat typed `extra` column under pre-interned `u16` key ID.
+    Extra(u16),
+}
+
 /// Pre-compiled per-callsite plan mapping `tracing::Field::index()` -> [`FieldTarget`]
-/// with zero string matching on the hot path.
+/// with zero string matching or symbol interning on the hot path.
 #[derive(Debug)]
 pub struct CallsitePlan {
     pub site_id: u16,
     pub level: u8,
     pub targets: Box<[FieldTarget]>,
+}
+
+struct ExtraKeyTable {
+    dict: RwLock<SymbolDict>,
+    version: AtomicU64,
+}
+
+impl ExtraKeyTable {
+    fn new() -> Self {
+        Self {
+            dict: RwLock::new(SymbolDict::default()),
+            version: AtomicU64::new(0),
+        }
+    }
+
+    fn intern(&self, name: &str) -> u16 {
+        let mut dict = self.dict.write().unwrap_or_else(|e| e.into_inner());
+        let prev_len = dict.len();
+        let id = dict.intern(name);
+        if dict.len() != prev_len {
+            self.version.fetch_add(1, Ordering::Release);
+        }
+        id
+    }
+
+    fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    fn snapshot_values(&self) -> (u64, Arc<StringArray>) {
+        let dict = self.dict.read().unwrap_or_else(|e| e.into_inner());
+        let ver = self.version.load(Ordering::Acquire);
+        let arr = Arc::new(StringArray::from_iter_values(
+            (0..dict.len()).map(|i| dict.lookup(i as u16).expect("dense extra key symbol id")),
+        ));
+        (ver, arr)
+    }
 }
 
 struct CallsiteRegistryState {
@@ -223,7 +360,12 @@ impl CallsiteTable {
         }
     }
 
-    fn get_or_register_site<S: SiteDescriptor>(&self, site: S) -> Arc<CallsitePlan> {
+    fn get_or_register_site<S: SiteDescriptor>(
+        &self,
+        site: S,
+        promoted: &HashMap<&'static str, (u16, SoaColumnType, u16)>,
+        extra_keys: &ExtraKeyTable,
+    ) -> Arc<CallsitePlan> {
         let key = site.ptr_key();
         let mut guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(plan) = guard.by_ptr.get(&key) {
@@ -239,10 +381,24 @@ impl CallsiteTable {
             max_idx = max_idx.max(idx + 1);
             pairs.push((idx, fname));
         });
-        let mut targets = vec![FieldTarget::Extra("unknown"); max_idx];
+        let mut slots: Vec<Option<FieldTarget>> = vec![None; max_idx];
         for (idx, fname) in pairs {
-            targets[idx] = FieldTarget::classify(fname);
+            slots[idx] = Some(
+                if let Some(&(col_idx, ty, fallback_key_id)) = promoted.get(fname) {
+                    FieldTarget::Promoted {
+                        col_idx,
+                        ty,
+                        fallback_key_id,
+                    }
+                } else {
+                    FieldTarget::Extra(extra_keys.intern(fname))
+                },
+            );
         }
+        let targets: Vec<FieldTarget> = slots
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| FieldTarget::Extra(extra_keys.intern("unknown"))))
+            .collect();
         let plan = Arc::new(CallsitePlan {
             site_id,
             level: site.level_u8(),
@@ -406,68 +562,6 @@ impl fmt::Write for Utf8VecWriter<'_> {
     }
 }
 
-struct JsonEscapedWriter<'a>(&'a mut Vec<u8>);
-
-impl fmt::Write for JsonEscapedWriter<'_> {
-    #[inline]
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        append_json_escaped(self.0, s);
-        Ok(())
-    }
-}
-
-#[inline]
-fn append_json_escaped(out: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    if !bytes
-        .iter()
-        .any(|&b| b < 0x20 || b == b'"' || b == b'\\')
-    {
-        out.extend_from_slice(bytes);
-        return;
-    }
-    append_json_escaped_slow(out, bytes);
-}
-
-#[cold]
-fn append_json_escaped_slow(out: &mut Vec<u8>, bytes: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut start = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        let short: Option<&[u8]> = match b {
-            b'"' => Some(b"\\\""),
-            b'\\' => Some(b"\\\\"),
-            b'\n' => Some(b"\\n"),
-            b'\r' => Some(b"\\r"),
-            b'\t' => Some(b"\\t"),
-            _ => None,
-        };
-        if let Some(rep) = short {
-            if start < i {
-                out.extend_from_slice(&bytes[start..i]);
-            }
-            out.extend_from_slice(rep);
-            start = i + 1;
-        } else if b < 0x20 {
-            if start < i {
-                out.extend_from_slice(&bytes[start..i]);
-            }
-            out.extend_from_slice(&[
-                b'\\',
-                b'u',
-                b'0',
-                b'0',
-                HEX[(b >> 4) as usize],
-                HEX[(b & 0x0f) as usize],
-            ]);
-            start = i + 1;
-        }
-    }
-    if start < bytes.len() {
-        out.extend_from_slice(&bytes[start..]);
-    }
-}
-
 #[inline]
 fn append_u64_decimal(out: &mut Vec<u8>, mut v: u64) {
     if v == 0 {
@@ -494,6 +588,388 @@ fn append_i64_decimal(out: &mut Vec<u8>, v: i64) {
     }
 }
 
+/// Typed columnar buffer for one caller-configured promoted column in [`SoaTileData`].
+pub(crate) enum SoaColumnBuf {
+    U64 {
+        values: Box<Aligned<u64, TILE_ROWS>>,
+        valid: Aligned<u8, BITMAP_BYTES>,
+        count: usize,
+        dirty: bool,
+    },
+    I64 {
+        values: Box<Aligned<i64, TILE_ROWS>>,
+        valid: Aligned<u8, BITMAP_BYTES>,
+        count: usize,
+        dirty: bool,
+    },
+    F64 {
+        values: Box<Aligned<f64, TILE_ROWS>>,
+        valid: Aligned<u8, BITMAP_BYTES>,
+        count: usize,
+        dirty: bool,
+    },
+    Bool {
+        values: Aligned<u8, BITMAP_BYTES>,
+        valid: Aligned<u8, BITMAP_BYTES>,
+        count: usize,
+        dirty: bool,
+    },
+    Utf8(Box<StringCol>),
+}
+
+impl SoaColumnBuf {
+    fn new(ty: SoaColumnType) -> Self {
+        match ty {
+            SoaColumnType::U64 => Self::U64 {
+                values: Box::new(Aligned([0; TILE_ROWS])),
+                valid: Aligned([0; BITMAP_BYTES]),
+                count: 0,
+                dirty: false,
+            },
+            SoaColumnType::I64 => Self::I64 {
+                values: Box::new(Aligned([0; TILE_ROWS])),
+                valid: Aligned([0; BITMAP_BYTES]),
+                count: 0,
+                dirty: false,
+            },
+            SoaColumnType::F64 => Self::F64 {
+                values: Box::new(Aligned([0.0; TILE_ROWS])),
+                valid: Aligned([0; BITMAP_BYTES]),
+                count: 0,
+                dirty: false,
+            },
+            SoaColumnType::Bool => Self::Bool {
+                values: Aligned([0; BITMAP_BYTES]),
+                valid: Aligned([0; BITMAP_BYTES]),
+                count: 0,
+                dirty: false,
+            },
+            SoaColumnType::Utf8 => Self::Utf8(Box::new(StringCol::new(PROMOTED_STR_CAP))),
+        }
+    }
+
+    fn per_tile_bytes_estimate(ty: SoaColumnType) -> usize {
+        std::mem::size_of::<Self>()
+            + match ty {
+                SoaColumnType::U64 => std::mem::size_of::<Aligned<u64, TILE_ROWS>>(),
+                SoaColumnType::I64 => std::mem::size_of::<Aligned<i64, TILE_ROWS>>(),
+                SoaColumnType::F64 => std::mem::size_of::<Aligned<f64, TILE_ROWS>>(),
+                SoaColumnType::Bool => 0,
+                SoaColumnType::Utf8 => std::mem::size_of::<StringCol>() + PROMOTED_STR_CAP,
+            }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match self {
+                Self::U64 { .. } => std::mem::size_of::<Aligned<u64, TILE_ROWS>>(),
+                Self::I64 { .. } => std::mem::size_of::<Aligned<i64, TILE_ROWS>>(),
+                Self::F64 { .. } => std::mem::size_of::<Aligned<f64, TILE_ROWS>>(),
+                Self::Bool { .. } => 0,
+                Self::Utf8(s) => std::mem::size_of::<StringCol>() + s.bytes.capacity(),
+            }
+    }
+
+    fn active_bytes(&self, len: usize) -> usize {
+        match self {
+            Self::U64 { count, .. } | Self::I64 { count, .. } | Self::F64 { count, .. } => {
+                if *count > 0 {
+                    len * 8 + BITMAP_BYTES
+                } else {
+                    0
+                }
+            }
+            Self::Bool { count, .. } => {
+                if *count > 0 {
+                    BITMAP_BYTES * 2
+                } else {
+                    0
+                }
+            }
+            Self::Utf8(s) => {
+                if s.count > 0 {
+                    s.bytes.len() + (len + 1) * 4 + BITMAP_BYTES
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn needs_rotate(&self) -> bool {
+        matches!(self, Self::Utf8(s) if s.bytes.len() >= PROMOTED_STR_ROTATE_MARK)
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::U64 {
+                valid,
+                count,
+                dirty,
+                ..
+            }
+            | Self::I64 {
+                valid,
+                count,
+                dirty,
+                ..
+            }
+            | Self::F64 {
+                valid,
+                count,
+                dirty,
+                ..
+            } => {
+                *count = 0;
+                if *dirty {
+                    valid.0.fill(0);
+                    *dirty = false;
+                }
+            }
+            Self::Bool {
+                values,
+                valid,
+                count,
+                dirty,
+            } => {
+                *count = 0;
+                if *dirty {
+                    values.0.fill(0);
+                    valid.0.fill(0);
+                    *dirty = false;
+                }
+            }
+            Self::Utf8(s) => s.reset(PROMOTED_STR_CAP),
+        }
+    }
+
+    fn finalize(&mut self, len: usize) {
+        if let Self::Utf8(s) = self {
+            s.finalize(len);
+        }
+    }
+
+    fn rollback_row(&mut self, row: usize) {
+        match self {
+            Self::U64 { valid, count, .. }
+            | Self::I64 { valid, count, .. }
+            | Self::F64 { valid, count, .. } => {
+                if is_bit_set(&valid.0, row) {
+                    clear_bit(&mut valid.0, row);
+                    *count -= 1;
+                }
+            }
+            Self::Bool {
+                values,
+                valid,
+                count,
+                ..
+            } => {
+                if is_bit_set(&valid.0, row) {
+                    clear_bit(&mut valid.0, row);
+                    clear_bit(&mut values.0, row);
+                    *count -= 1;
+                }
+            }
+            Self::Utf8(s) => {
+                if is_bit_set(&s.valid.0, row) {
+                    clear_bit(&mut s.valid.0, row);
+                    let row_start = s.offsets.0[row] as usize;
+                    s.bytes.truncate(row_start);
+                    s.count -= 1;
+                    s.rows_filled = row;
+                }
+            }
+        }
+    }
+
+    fn build_zero_copy(
+        &self,
+        guard: &Arc<TileGuard>,
+        len: usize,
+        bitmap_byte_len: usize,
+    ) -> ArrayRef {
+        match self {
+            Self::U64 {
+                values,
+                valid,
+                count,
+                ..
+            } => build_zero_copy_u64_col(
+                guard,
+                &values.0[..len],
+                &valid.0[..bitmap_byte_len],
+                len,
+                *count,
+            ),
+            Self::I64 {
+                values,
+                valid,
+                count,
+                ..
+            } => build_zero_copy_i64_col(
+                guard,
+                &values.0[..len],
+                &valid.0[..bitmap_byte_len],
+                len,
+                *count,
+            ),
+            Self::F64 {
+                values,
+                valid,
+                count,
+                ..
+            } => build_zero_copy_f64_col(
+                guard,
+                &values.0[..len],
+                &valid.0[..bitmap_byte_len],
+                len,
+                *count,
+            ),
+            Self::Bool {
+                values,
+                valid,
+                count,
+                ..
+            } => {
+                if *count == 0 {
+                    new_null_array(&DataType::Boolean, len)
+                } else {
+                    let nulls = if *count == len {
+                        None
+                    } else {
+                        let valid_buf =
+                            zero_copy::slice_buffer(guard, &valid.0[..bitmap_byte_len]);
+                        Some(NullBuffer::new(BooleanBuffer::new(valid_buf, 0, len)))
+                    };
+                    let bits_buf = zero_copy::slice_buffer(guard, &values.0[..bitmap_byte_len]);
+                    Arc::new(BooleanArray::new(BooleanBuffer::new(bits_buf, 0, len), nulls))
+                }
+            }
+            Self::Utf8(s) => build_zero_copy_string_col(
+                guard,
+                &s.offsets.0[..=len],
+                &s.bytes,
+                &s.valid.0[..bitmap_byte_len],
+                len,
+                s.count,
+            ),
+        }
+    }
+}
+
+/// Flat typed `extra` storage matching `crates/arrow`'s unified
+/// `List<Struct<key_sym: Dictionary(UInt16, Utf8), val: Utf8, tag: UInt8>>` schema
+/// with zero JSON escaping or serialization.
+pub(crate) struct ExtraCol {
+    pub(crate) key_ids: Vec<u16>,
+    pub(crate) val_offsets: Vec<i32>,
+    pub(crate) val_bytes: Vec<u8>,
+    pub(crate) tags: Vec<u8>,
+    pub(crate) row_offsets: Box<Aligned<i32, { TILE_ROWS + 1 }>>,
+    pub(crate) row_valid: Aligned<u8, BITMAP_BYTES>,
+    pub(crate) row_count: usize,
+    pub(crate) rows_filled: usize,
+    pub(crate) dirty: bool,
+}
+
+impl ExtraCol {
+    fn new() -> Self {
+        let mut val_offsets = Vec::with_capacity(EXTRA_DEFAULT_ENTRIES_CAP + 1);
+        val_offsets.push(0);
+        Self {
+            key_ids: Vec::with_capacity(EXTRA_DEFAULT_ENTRIES_CAP),
+            val_offsets,
+            val_bytes: Vec::with_capacity(EXTRA_STR_CAP),
+            tags: Vec::with_capacity(EXTRA_DEFAULT_ENTRIES_CAP),
+            row_offsets: Box::new(Aligned([0; TILE_ROWS + 1])),
+            row_valid: Aligned([0; BITMAP_BYTES]),
+            row_count: 0,
+            rows_filled: 0,
+            dirty: false,
+        }
+    }
+
+    fn per_tile_bytes_estimate() -> usize {
+        std::mem::size_of::<Aligned<i32, { TILE_ROWS + 1 }>>()
+            + EXTRA_STR_CAP
+            + EXTRA_DEFAULT_ENTRIES_CAP * (2 + 4 + 1)
+            + 4
+    }
+
+    fn resident_bytes(&self) -> usize {
+        std::mem::size_of::<Aligned<i32, { TILE_ROWS + 1 }>>()
+            + self.key_ids.capacity() * std::mem::size_of::<u16>()
+            + self.val_offsets.capacity() * std::mem::size_of::<i32>()
+            + self.val_bytes.capacity()
+            + self.tags.capacity()
+    }
+
+    fn active_bytes(&self, len: usize) -> usize {
+        if self.key_ids.is_empty() {
+            0
+        } else {
+            self.key_ids.len() * 2
+                + self.val_offsets.len() * 4
+                + self.val_bytes.len()
+                + self.tags.len()
+                + (len + 1) * 4
+                + BITMAP_BYTES
+        }
+    }
+
+    #[inline]
+    fn needs_rotate(&self) -> bool {
+        self.val_bytes.len() >= EXTRA_ROTATE_MARK
+    }
+
+    fn reset(&mut self) {
+        self.key_ids.clear();
+        if self.key_ids.capacity() > EXTRA_DEFAULT_ENTRIES_CAP * 16 {
+            self.key_ids.shrink_to(EXTRA_DEFAULT_ENTRIES_CAP);
+        }
+        self.val_offsets.clear();
+        self.val_offsets.push(0);
+        if self.val_offsets.capacity() > EXTRA_DEFAULT_ENTRIES_CAP * 16 + 1 {
+            self.val_offsets.shrink_to(EXTRA_DEFAULT_ENTRIES_CAP + 1);
+        }
+        self.val_bytes.clear();
+        if self.val_bytes.capacity() > EXTRA_STR_CAP * 2 {
+            self.val_bytes.shrink_to(EXTRA_STR_CAP);
+        }
+        self.tags.clear();
+        if self.tags.capacity() > EXTRA_DEFAULT_ENTRIES_CAP * 16 {
+            self.tags.shrink_to(EXTRA_DEFAULT_ENTRIES_CAP);
+        }
+        if self.dirty {
+            self.row_valid.0.fill(0);
+            self.dirty = false;
+        }
+        self.row_offsets.0[0] = 0;
+        self.row_count = 0;
+        self.rows_filled = 0;
+    }
+
+    #[inline]
+    fn backfill_to(&mut self, row: usize) {
+        if self.rows_filled < row {
+            let cur = self.key_ids.len() as i32;
+            self.row_offsets.0[self.rows_filled + 1..=row].fill(cur);
+            self.rows_filled = row;
+        }
+    }
+
+    #[inline]
+    fn finalize(&mut self, len: usize) {
+        if !self.key_ids.is_empty() && self.rows_filled < len {
+            let cur = self.key_ids.len() as i32;
+            self.row_offsets.0[self.rows_filled + 1..=len].fill(cur);
+            self.rows_filled = len;
+        }
+    }
+}
+
 /// 64-byte-aligned columnar SoA micro-tile (`N = 1024` rows).
 #[repr(C, align(64))]
 pub struct SoaTileData {
@@ -508,26 +984,16 @@ pub struct SoaTileData {
     pub(crate) levels: Aligned<u8, TILE_ROWS>,
     pub(crate) site_ids: Aligned<u16, TILE_ROWS>,
 
-    // Known-key typed scalar columns (64B-aligned)
-    pub(crate) col_status: Aligned<u64, TILE_ROWS>,
-    pub(crate) col_status_valid: Aligned<u8, BITMAP_BYTES>,
-    pub(crate) col_latency_us: Aligned<u64, TILE_ROWS>,
-    pub(crate) col_latency_valid: Aligned<u8, BITMAP_BYTES>,
-    pub(crate) col_ok_bits: Aligned<u8, BITMAP_BYTES>,
-    pub(crate) col_ok_valid: Aligned<u8, BITMAP_BYTES>,
+    // Caller-configured promoted columns (zero-copy Arrow buffers over Arc<TileGuard>)
+    pub(crate) promoted: Box<[SoaColumnBuf]>,
+    pub(crate) http_indices: HttpColIndices,
 
-    // Known-key string columns + 1-pass dynamic unknown-field JSON column
-    pub(crate) route: StringCol,
-    pub(crate) user: StringCol,
-    pub(crate) extra: StringCol,
+    // Flat typed `extra` column (matching `crates/arrow`'s self-contained List<Struct>)
+    pub(crate) extra: ExtraCol,
 
     // Occupancy metadata
     pub(crate) len: usize,
     pub(crate) first_row_at: Option<Instant>,
-    pub(crate) status_count: usize,
-    pub(crate) latency_count: usize,
-    pub(crate) ok_count: usize,
-    scalar_bitmaps_dirty: bool,
 }
 
 impl fmt::Debug for SoaTileData {
@@ -541,7 +1007,14 @@ impl fmt::Debug for SoaTileData {
 }
 
 impl SoaTileData {
-    fn new_boxed(tile_id: usize, pool_id: u64) -> Box<Self> {
+    fn new_boxed(
+        tile_id: usize,
+        pool_id: u64,
+        columns: &[SoaColumnSpec],
+        http_indices: HttpColIndices,
+    ) -> Box<Self> {
+        let promoted: Vec<SoaColumnBuf> =
+            columns.iter().map(|spec| SoaColumnBuf::new(spec.ty)).collect();
         Box::new(Self {
             tile_id,
             pool_id,
@@ -551,21 +1024,11 @@ impl SoaTileData {
             kinds: Aligned([0; TILE_ROWS]),
             levels: Aligned([0; TILE_ROWS]),
             site_ids: Aligned([0; TILE_ROWS]),
-            col_status: Aligned([0; TILE_ROWS]),
-            col_status_valid: Aligned([0; BITMAP_BYTES]),
-            col_latency_us: Aligned([0; TILE_ROWS]),
-            col_latency_valid: Aligned([0; BITMAP_BYTES]),
-            col_ok_bits: Aligned([0; BITMAP_BYTES]),
-            col_ok_valid: Aligned([0; BITMAP_BYTES]),
-            route: StringCol::new(ROUTE_STR_CAP),
-            user: StringCol::new(USER_STR_CAP),
-            extra: StringCol::new(EXTRA_STR_CAP),
+            promoted: promoted.into_boxed_slice(),
+            http_indices,
+            extra: ExtraCol::new(),
             len: 0,
             first_row_at: None,
-            status_count: 0,
-            latency_count: 0,
-            ok_count: 0,
-            scalar_bitmaps_dirty: false,
         })
     }
 
@@ -616,89 +1079,61 @@ impl SoaTileData {
         &self.levels.0[..self.len]
     }
 
+    /// Contiguous slice of the `latency_us` `U64` promoted column if configured
+    /// in this pool's schema, or `(&[], &[], 0)` when absent.
     #[inline]
     pub fn latency_us_slice(&self) -> (&[u64], &[u8], usize) {
-        (
-            &self.col_latency_us.0[..self.len],
-            &self.col_latency_valid.0,
-            self.latency_count,
-        )
+        if let Some(idx) = self.http_indices.latency_us
+            && let SoaColumnBuf::U64 {
+                values,
+                valid,
+                count,
+                ..
+            } = &self.promoted[usize::from(idx)]
+        {
+            return (&values.0[..self.len], &valid.0, *count);
+        }
+        (&[], &[], 0)
     }
 
-    /// Total resident heap size of one allocated tile (struct + string arenas).
+    /// Total resident heap size of one allocated tile (struct + promoted buffers + extra arenas).
     pub fn resident_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self.route.bytes.capacity()
-            + self.user.bytes.capacity()
-            + self.extra.bytes.capacity()
+        let promoted_bytes: usize = self.promoted.iter().map(SoaColumnBuf::resident_bytes).sum();
+        std::mem::size_of::<Self>() + promoted_bytes + self.extra.resident_bytes()
     }
 
     /// Active written column bytes in this tile (for memory-density reporting).
     pub fn active_bytes(&self) -> usize {
         let env = self.len * (8 + 8 + 8 + 1 + 1 + 2);
-        let status = if self.status_count > 0 {
-            self.len * 8 + BITMAP_BYTES
-        } else {
-            0
-        };
-        let latency = if self.latency_count > 0 {
-            self.len * 8 + BITMAP_BYTES
-        } else {
-            0
-        };
-        let ok = if self.ok_count > 0 {
-            BITMAP_BYTES * 2
-        } else {
-            0
-        };
-        let route = if self.route.count > 0 {
-            self.route.bytes.len() + (self.len + 1) * 4 + BITMAP_BYTES
-        } else {
-            0
-        };
-        let user = if self.user.count > 0 {
-            self.user.bytes.len() + (self.len + 1) * 4 + BITMAP_BYTES
-        } else {
-            0
-        };
-        let extra = if self.extra.count > 0 {
-            self.extra.bytes.len() + (self.len + 1) * 4 + BITMAP_BYTES
-        } else {
-            0
-        };
-        env + status + latency + ok + route + user + extra
+        let promoted: usize = self
+            .promoted
+            .iter()
+            .map(|c| c.active_bytes(self.len))
+            .sum();
+        env + promoted + self.extra.active_bytes(self.len)
     }
 
     #[inline]
     fn needs_rotate(&self) -> bool {
         self.len >= TILE_ROWS
-            || self.route.bytes.len() >= ROUTE_ROTATE_MARK
-            || self.user.bytes.len() >= USER_ROTATE_MARK
-            || self.extra.bytes.len() >= EXTRA_ROTATE_MARK
+            || self.extra.needs_rotate()
+            || self.promoted.iter().any(SoaColumnBuf::needs_rotate)
     }
 
     fn reset(&mut self) {
         self.len = 0;
         self.first_row_at = None;
-        self.status_count = 0;
-        self.latency_count = 0;
-        self.ok_count = 0;
-        if self.scalar_bitmaps_dirty {
-            self.col_status_valid.0.fill(0);
-            self.col_latency_valid.0.fill(0);
-            self.col_ok_bits.0.fill(0);
-            self.col_ok_valid.0.fill(0);
-            self.scalar_bitmaps_dirty = false;
+        for col in &mut self.promoted {
+            col.reset();
         }
-        self.route.reset(ROUTE_STR_CAP);
-        self.user.reset(USER_STR_CAP);
-        self.extra.reset(EXTRA_STR_CAP);
+        self.extra.reset();
     }
 
-    fn finalize_string_offsets(&mut self) {
+    fn finalize_offsets(&mut self) {
         let len = self.len;
-        self.route.finalize(len);
-        self.user.finalize(len);
+        for col in &mut self.promoted {
+            col.finalize(len);
+        }
         self.extra.finalize(len);
     }
 }
@@ -713,18 +1148,10 @@ pub struct RowWriter<'a> {
     row: usize,
     fields_written: usize,
     extra_started: bool,
-    orig_route_len: usize,
-    orig_route_count: usize,
-    orig_route_filled: usize,
-    orig_user_len: usize,
-    orig_user_count: usize,
-    orig_user_filled: usize,
-    orig_extra_len: usize,
-    orig_extra_count: usize,
-    orig_extra_filled: usize,
-    orig_status_count: usize,
-    orig_latency_count: usize,
-    orig_ok_count: usize,
+    orig_extra_entries: usize,
+    orig_extra_val_bytes: usize,
+    orig_extra_row_count: usize,
+    orig_extra_rows_filled: usize,
     committed: bool,
 }
 
@@ -748,18 +1175,10 @@ impl<'a> RowWriter<'a> {
         tile.site_ids.0[row] = site_id;
 
         Self {
-            orig_route_len: tile.route.bytes.len(),
-            orig_route_count: tile.route.count,
-            orig_route_filled: tile.route.rows_filled,
-            orig_user_len: tile.user.bytes.len(),
-            orig_user_count: tile.user.count,
-            orig_user_filled: tile.user.rows_filled,
-            orig_extra_len: tile.extra.bytes.len(),
-            orig_extra_count: tile.extra.count,
-            orig_extra_filled: tile.extra.rows_filled,
-            orig_status_count: tile.status_count,
-            orig_latency_count: tile.latency_count,
-            orig_ok_count: tile.ok_count,
+            orig_extra_entries: tile.extra.key_ids.len(),
+            orig_extra_val_bytes: tile.extra.val_bytes.len(),
+            orig_extra_row_count: tile.extra.row_count,
+            orig_extra_rows_filled: tile.extra.rows_filled,
             tile,
             row,
             fields_written: 0,
@@ -774,145 +1193,226 @@ impl<'a> RowWriter<'a> {
     }
 
     #[inline]
-    pub fn set_status(&mut self, value: u64) {
+    pub fn set_u64(&mut self, col_idx: usize, value: u64) {
         self.fields_written += 1;
         let r = self.row;
-        self.tile.col_status.0[r] = value;
-        if !is_bit_set(&self.tile.col_status_valid.0, r) {
-            set_bit(&mut self.tile.col_status_valid.0, r);
-            self.tile.status_count += 1;
-            self.tile.scalar_bitmaps_dirty = true;
+        if let Some(SoaColumnBuf::U64 {
+            values,
+            valid,
+            count,
+            dirty,
+        }) = self.tile.promoted.get_mut(col_idx)
+        {
+            values.0[r] = value;
+            if !is_bit_set(&valid.0, r) {
+                set_bit(&mut valid.0, r);
+                *count += 1;
+                *dirty = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set_i64(&mut self, col_idx: usize, value: i64) {
+        self.fields_written += 1;
+        let r = self.row;
+        if let Some(SoaColumnBuf::I64 {
+            values,
+            valid,
+            count,
+            dirty,
+        }) = self.tile.promoted.get_mut(col_idx)
+        {
+            values.0[r] = value;
+            if !is_bit_set(&valid.0, r) {
+                set_bit(&mut valid.0, r);
+                *count += 1;
+                *dirty = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set_f64(&mut self, col_idx: usize, value: f64) {
+        self.fields_written += 1;
+        let r = self.row;
+        if let Some(SoaColumnBuf::F64 {
+            values,
+            valid,
+            count,
+            dirty,
+        }) = self.tile.promoted.get_mut(col_idx)
+        {
+            values.0[r] = value;
+            if !is_bit_set(&valid.0, r) {
+                set_bit(&mut valid.0, r);
+                *count += 1;
+                *dirty = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set_bool(&mut self, col_idx: usize, value: bool) {
+        self.fields_written += 1;
+        let r = self.row;
+        if let Some(SoaColumnBuf::Bool {
+            values,
+            valid,
+            count,
+            dirty,
+        }) = self.tile.promoted.get_mut(col_idx)
+        {
+            if value {
+                set_bit(&mut values.0, r);
+            } else {
+                clear_bit(&mut values.0, r);
+            }
+            if !is_bit_set(&valid.0, r) {
+                set_bit(&mut valid.0, r);
+                *count += 1;
+                *dirty = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set_str(&mut self, col_idx: usize, value: &str) {
+        self.fields_written += 1;
+        if let Some(SoaColumnBuf::Utf8(s)) = self.tile.promoted.get_mut(col_idx) {
+            s.write_str_row(self.row, value);
+        }
+    }
+
+    #[inline]
+    pub fn set_fmt(&mut self, col_idx: usize, args: fmt::Arguments<'_>) {
+        self.fields_written += 1;
+        if let Some(SoaColumnBuf::Utf8(s)) = self.tile.promoted.get_mut(col_idx) {
+            s.write_fmt_row(self.row, args);
+        }
+    }
+
+    #[inline]
+    pub fn set_status(&mut self, value: u64) {
+        if let Some(idx) = self.tile.http_indices.status {
+            self.set_u64(usize::from(idx), value);
         }
     }
 
     #[inline]
     pub fn set_latency_us(&mut self, value: u64) {
-        self.fields_written += 1;
-        let r = self.row;
-        self.tile.col_latency_us.0[r] = value;
-        if !is_bit_set(&self.tile.col_latency_valid.0, r) {
-            set_bit(&mut self.tile.col_latency_valid.0, r);
-            self.tile.latency_count += 1;
-            self.tile.scalar_bitmaps_dirty = true;
+        if let Some(idx) = self.tile.http_indices.latency_us {
+            self.set_u64(usize::from(idx), value);
         }
     }
 
     #[inline]
     pub fn set_ok(&mut self, value: bool) {
-        self.fields_written += 1;
-        let r = self.row;
-        if value {
-            set_bit(&mut self.tile.col_ok_bits.0, r);
-        } else {
-            clear_bit(&mut self.tile.col_ok_bits.0, r);
-        }
-        if !is_bit_set(&self.tile.col_ok_valid.0, r) {
-            set_bit(&mut self.tile.col_ok_valid.0, r);
-            self.tile.ok_count += 1;
-            self.tile.scalar_bitmaps_dirty = true;
+        if let Some(idx) = self.tile.http_indices.ok {
+            self.set_bool(usize::from(idx), value);
         }
     }
 
     #[inline]
     pub fn set_route(&mut self, value: &str) {
-        self.fields_written += 1;
-        self.tile.route.write_str_row(self.row, value);
+        if let Some(idx) = self.tile.http_indices.route {
+            self.set_str(usize::from(idx), value);
+        }
     }
 
     #[inline]
     pub fn set_route_fmt(&mut self, args: fmt::Arguments<'_>) {
-        self.fields_written += 1;
-        self.tile.route.write_fmt_row(self.row, args);
+        if let Some(idx) = self.tile.http_indices.route {
+            self.set_fmt(usize::from(idx), args);
+        }
     }
 
     #[inline]
     pub fn set_user(&mut self, value: &str) {
-        self.fields_written += 1;
-        self.tile.user.write_str_row(self.row, value);
+        if let Some(idx) = self.tile.http_indices.user {
+            self.set_str(usize::from(idx), value);
+        }
     }
 
     #[inline]
     pub fn set_user_fmt(&mut self, args: fmt::Arguments<'_>) {
-        self.fields_written += 1;
-        self.tile.user.write_fmt_row(self.row, args);
+        if let Some(idx) = self.tile.http_indices.user {
+            self.set_fmt(usize::from(idx), args);
+        }
     }
 
     #[inline]
-    fn begin_extra_kv(&mut self, key: &str) {
+    fn prepare_extra_row(&mut self) {
         self.fields_written += 1;
-        let extra = &mut self.tile.extra;
         if !self.extra_started {
-            extra.backfill_to(self.row);
-            extra.bytes.push(b'{');
+            self.tile.extra.backfill_to(self.row);
             self.extra_started = true;
-        } else {
-            extra.bytes.push(b',');
-        }
-        extra.bytes.push(b'"');
-        append_json_escaped(&mut extra.bytes, key);
-        extra.bytes.extend_from_slice(b"\":");
-    }
-
-    #[inline]
-    pub fn push_extra_u64(&mut self, key: &str, value: u64) {
-        self.begin_extra_kv(key);
-        append_u64_decimal(&mut self.tile.extra.bytes, value);
-    }
-
-    #[inline]
-    pub fn push_extra_i64(&mut self, key: &str, value: i64) {
-        self.begin_extra_kv(key);
-        append_i64_decimal(&mut self.tile.extra.bytes, value);
-    }
-
-    #[inline]
-    pub fn push_extra_f64(&mut self, key: &str, value: f64) {
-        self.begin_extra_kv(key);
-        if value.is_finite() {
-            let mut w = Utf8VecWriter(&mut self.tile.extra.bytes);
-            let _ = write!(w, "{value:?}");
-        } else {
-            self.tile.extra.bytes.push(b'"');
-            let mut w = Utf8VecWriter(&mut self.tile.extra.bytes);
-            let _ = write!(w, "{value}");
-            self.tile.extra.bytes.push(b'"');
         }
     }
 
     #[inline]
-    pub fn push_extra_bool(&mut self, key: &str, value: bool) {
-        self.begin_extra_kv(key);
-        if value {
-            self.tile.extra.bytes.extend_from_slice(b"true");
-        } else {
-            self.tile.extra.bytes.extend_from_slice(b"false");
-        }
+    fn finish_extra_entry(&mut self, key_id: u16, tag: ExtraValueTag) {
+        let extra = &mut self.tile.extra;
+        let end = i32::try_from(extra.val_bytes.len()).expect("extra tile exceeded 2 GiB");
+        extra.key_ids.push(key_id);
+        extra.val_offsets.push(end);
+        extra.tags.push(tag as u8);
     }
 
     #[inline]
-    pub fn push_extra_str(&mut self, key: &str, value: &str) {
-        self.begin_extra_kv(key);
-        self.tile.extra.bytes.push(b'"');
-        append_json_escaped(&mut self.tile.extra.bytes, value);
-        self.tile.extra.bytes.push(b'"');
+    pub fn push_extra_u64(&mut self, key_id: u16, value: u64) {
+        self.prepare_extra_row();
+        append_u64_decimal(&mut self.tile.extra.val_bytes, value);
+        self.finish_extra_entry(key_id, ExtraValueTag::U64);
     }
 
     #[inline]
-    pub fn push_extra_debug(&mut self, key: &str, value: &dyn fmt::Debug) {
-        self.begin_extra_kv(key);
-        self.tile.extra.bytes.push(b'"');
-        let mut w = JsonEscapedWriter(&mut self.tile.extra.bytes);
-        let _ = write!(w, "{value:?}");
-        self.tile.extra.bytes.push(b'"');
+    pub fn push_extra_i64(&mut self, key_id: u16, value: i64) {
+        self.prepare_extra_row();
+        append_i64_decimal(&mut self.tile.extra.val_bytes, value);
+        self.finish_extra_entry(key_id, ExtraValueTag::I64);
     }
 
     #[inline]
-    pub fn push_extra_display(&mut self, key: &str, value: &dyn fmt::Display) {
-        self.begin_extra_kv(key);
-        self.tile.extra.bytes.push(b'"');
-        let mut w = JsonEscapedWriter(&mut self.tile.extra.bytes);
+    pub fn push_extra_f64(&mut self, key_id: u16, value: f64) {
+        self.prepare_extra_row();
+        let mut w = Utf8VecWriter(&mut self.tile.extra.val_bytes);
         let _ = write!(w, "{value}");
-        self.tile.extra.bytes.push(b'"');
+        self.finish_extra_entry(key_id, ExtraValueTag::F64);
+    }
+
+    #[inline]
+    pub fn push_extra_bool(&mut self, key_id: u16, value: bool) {
+        self.prepare_extra_row();
+        if value {
+            self.tile.extra.val_bytes.extend_from_slice(b"true");
+        } else {
+            self.tile.extra.val_bytes.extend_from_slice(b"false");
+        }
+        self.finish_extra_entry(key_id, ExtraValueTag::Bool);
+    }
+
+    #[inline]
+    pub fn push_extra_str(&mut self, key_id: u16, value: &str) {
+        self.prepare_extra_row();
+        self.tile.extra.val_bytes.extend_from_slice(value.as_bytes());
+        self.finish_extra_entry(key_id, ExtraValueTag::Utf8);
+    }
+
+    #[inline]
+    pub fn push_extra_debug(&mut self, key_id: u16, value: &dyn fmt::Debug) {
+        self.prepare_extra_row();
+        let mut w = Utf8VecWriter(&mut self.tile.extra.val_bytes);
+        let _ = write!(w, "{value:?}");
+        self.finish_extra_entry(key_id, ExtraValueTag::Utf8);
+    }
+
+    #[inline]
+    pub fn push_extra_display(&mut self, key_id: u16, value: &dyn fmt::Display) {
+        self.prepare_extra_row();
+        let mut w = Utf8VecWriter(&mut self.tile.extra.val_bytes);
+        let _ = write!(w, "{value}");
+        self.finish_extra_entry(key_id, ExtraValueTag::Utf8);
     }
 
     #[inline]
@@ -920,14 +1420,13 @@ impl<'a> RowWriter<'a> {
         if skip_if_empty && self.fields_written == 0 {
             return; // Drop runs rollback (a no-op since 0 fields written).
         }
-        if self.extra_started {
+        if self.extra_started && self.tile.extra.key_ids.len() > self.orig_extra_entries {
             let extra = &mut self.tile.extra;
-            extra.bytes.push(b'}');
-            let end = i32::try_from(extra.bytes.len()).expect("extra tile exceeded 2 GiB");
-            extra.offsets.0[self.row + 1] = end;
+            let end = i32::try_from(extra.key_ids.len()).expect("extra entries exceeded i32::MAX");
+            extra.row_offsets.0[self.row + 1] = end;
             extra.rows_filled = self.row + 1;
-            set_bit(&mut extra.valid.0, self.row);
-            extra.count += 1;
+            set_bit(&mut extra.row_valid.0, self.row);
+            extra.row_count += 1;
             extra.dirty = true;
         }
         if self.row == 0 {
@@ -945,28 +1444,22 @@ impl Drop for RowWriter<'_> {
             return;
         }
         let r = self.row;
-        clear_bit(&mut self.tile.col_status_valid.0, r);
-        clear_bit(&mut self.tile.col_latency_valid.0, r);
-        clear_bit(&mut self.tile.col_ok_valid.0, r);
-        clear_bit(&mut self.tile.col_ok_bits.0, r);
-        self.tile.status_count = self.orig_status_count;
-        self.tile.latency_count = self.orig_latency_count;
-        self.tile.ok_count = self.orig_ok_count;
-
-        clear_bit(&mut self.tile.route.valid.0, r);
-        self.tile.route.bytes.truncate(self.orig_route_len);
-        self.tile.route.count = self.orig_route_count;
-        self.tile.route.rows_filled = self.orig_route_filled;
-
-        clear_bit(&mut self.tile.user.valid.0, r);
-        self.tile.user.bytes.truncate(self.orig_user_len);
-        self.tile.user.count = self.orig_user_count;
-        self.tile.user.rows_filled = self.orig_user_filled;
-
-        clear_bit(&mut self.tile.extra.valid.0, r);
-        self.tile.extra.bytes.truncate(self.orig_extra_len);
-        self.tile.extra.count = self.orig_extra_count;
-        self.tile.extra.rows_filled = self.orig_extra_filled;
+        for col in &mut self.tile.promoted {
+            col.rollback_row(r);
+        }
+        clear_bit(&mut self.tile.extra.row_valid.0, r);
+        self.tile.extra.key_ids.truncate(self.orig_extra_entries);
+        self.tile
+            .extra
+            .val_offsets
+            .truncate(self.orig_extra_entries + 1);
+        self.tile
+            .extra
+            .val_bytes
+            .truncate(self.orig_extra_val_bytes);
+        self.tile.extra.tags.truncate(self.orig_extra_entries);
+        self.tile.extra.row_count = self.orig_extra_row_count;
+        self.tile.extra.rows_filled = self.orig_extra_rows_filled;
     }
 }
 
@@ -1034,12 +1527,17 @@ pub enum RecvTileResult {
 /// Per-CPU Direct SoA Micro-Tile Pool & Zero-Copy Arrow Recycler.
 pub struct SoaTilePool {
     pool_id: u64,
+    columns: Box<[SoaColumnSpec]>,
+    schema: SchemaRef,
+    http_indices: HttpColIndices,
+    promoted_by_name: HashMap<&'static str, (u16, SoaColumnType, u16)>,
     closed: ClosedFlag,
     gates: [GateStripe; GATE_STRIPES],
     slots: Box<[PerCpuSlot]>,
     free: FreePoolBox,
     ready: ReadyQueueBox,
     callsites: CallsiteTable,
+    extra_keys: ExtraKeyTable,
     policy: DeliveryPolicy,
     in_flight_batches: AtomicUsize,
     converting_tiles: AtomicUsize,
@@ -1050,18 +1548,49 @@ pub struct SoaTilePool {
 }
 
 impl SoaTilePool {
-    /// Create a new per-CPU SoA tile pool sized for `num_cpus` logical CPUs
-    /// with an explicit [`CapacityMode`].
+    /// Create a new per-CPU SoA tile pool with caller-configured promoted
+    /// `columns` (supporting `&[]` envelope-only tiles or any custom
+    /// `U64`/`I64`/`F64`/`Bool`/`Utf8` schema), sized for `num_cpus` logical
+    /// CPUs with an explicit [`CapacityMode`].
     ///
     /// All `num_cpus` per-CPU active slots start lazily empty (`None`) so idle
     /// CPUs strand `0` tiles; `initial_tiles` are placed directly into the
     /// shared free recycler and claimed on demand by active CPUs.
-    pub fn with_capacity_mode(
+    pub fn with_columns(
+        columns: &[SoaColumnSpec],
         num_cpus: usize,
         initial_tiles: usize,
         capacity: CapacityMode,
         policy: DeliveryPolicy,
     ) -> Arc<Self> {
+        assert!(
+            columns.len() <= u16::MAX as usize,
+            "SoaTilePool supports at most {} promoted columns",
+            u16::MAX
+        );
+        let extra_keys = ExtraKeyTable::new();
+        let mut promoted_by_name = HashMap::with_capacity(columns.len());
+        for (i, spec) in columns.iter().enumerate() {
+            assert!(
+                !matches!(
+                    spec.name,
+                    "timestamp" | "stamp" | "related" | "kind" | "level" | "callsite" | "extra"
+                ),
+                "promoted column `{}` collides with reserved envelope/extra column",
+                spec.name
+            );
+            let fallback_key_id = extra_keys.intern(spec.name);
+            let prev = promoted_by_name.insert(spec.name, (i as u16, spec.ty, fallback_key_id));
+            assert!(
+                prev.is_none(),
+                "duplicate promoted column `{}` in SoaTilePool::with_columns",
+                spec.name
+            );
+        }
+
+        let http_indices = HttpColIndices::from_columns(columns);
+        let schema = soa_schema_for(columns);
+
         let p = num_cpus.max(1);
         let (capacity, initial, reserve) = match capacity {
             CapacityMode::Capped(max_tiles) => {
@@ -1079,7 +1608,7 @@ impl SoaTilePool {
         let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
         let mut free_tiles = Vec::with_capacity(reserve);
         for id in 0..initial {
-            free_tiles.push(SoaTileData::new_boxed(id, pool_id));
+            free_tiles.push(SoaTileData::new_boxed(id, pool_id, columns, http_indices));
         }
 
         // Leave all P CPU slots lazily empty (`None`): idle CPUs strand 0 tiles,
@@ -1092,6 +1621,10 @@ impl SoaTilePool {
 
         Arc::new(Self {
             pool_id,
+            columns: columns.to_vec().into_boxed_slice(),
+            schema,
+            http_indices,
+            promoted_by_name,
             closed: ClosedFlag(AtomicBool::new(false)),
             gates: std::array::from_fn(|_| GateStripe(AtomicUsize::new(0))),
             slots: slots.into_boxed_slice(),
@@ -1115,6 +1648,7 @@ impl SoaTilePool {
                 count: AtomicUsize::new(0),
             },
             callsites: CallsiteTable::new(),
+            extra_keys,
             policy,
             in_flight_batches: AtomicUsize::new(0),
             converting_tiles: AtomicUsize::new(0),
@@ -1123,6 +1657,24 @@ impl SoaTilePool {
             dropped_events: AtomicU64::new(0),
             slot_contention_fallbacks: AtomicU64::new(0),
         })
+    }
+
+    /// Create a new per-CPU SoA tile pool with the standard HTTP promoted
+    /// columns ([`SoaColumnSpec::http_default`]), sized for `num_cpus` logical
+    /// CPUs with an explicit [`CapacityMode`].
+    pub fn with_capacity_mode(
+        num_cpus: usize,
+        initial_tiles: usize,
+        capacity: CapacityMode,
+        policy: DeliveryPolicy,
+    ) -> Arc<Self> {
+        Self::with_columns(
+            SoaColumnSpec::http_default(),
+            num_cpus,
+            initial_tiles,
+            capacity,
+            policy,
+        )
     }
 
     /// Create a new bounded per-CPU SoA tile pool sized for `num_cpus` logical
@@ -1312,17 +1864,58 @@ impl SoaTilePool {
         self.available_write_tiles() >= min_write_headroom
     }
 
+    /// Promoted column specifications configured on this pool.
+    #[inline]
+    pub fn columns(&self) -> &[SoaColumnSpec] {
+        &self.columns
+    }
+
+    /// Arrow [`SchemaRef`] emitted by [`SoaTileArrowConverter`] for this pool.
+    #[inline]
+    pub fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
     /// Approximate total heap memory currently allocated across all tiles in the pool.
     pub fn allocated_memory_bytes(&self) -> usize {
         let allocated = self.allocated_tiles();
-        let per_tile =
-            std::mem::size_of::<SoaTileData>() + ROUTE_STR_CAP + USER_STR_CAP + EXTRA_STR_CAP;
+        let promoted_per_tile: usize = self
+            .columns
+            .iter()
+            .map(|spec| SoaColumnBuf::per_tile_bytes_estimate(spec.ty))
+            .sum();
+        let per_tile = std::mem::size_of::<SoaTileData>()
+            + promoted_per_tile
+            + ExtraCol::per_tile_bytes_estimate();
         allocated * per_tile + self.slots.len() * std::mem::size_of::<PerCpuSlot>()
     }
 
     /// Compile and register a callsite plan once per unique [`SiteDescriptor`] pointer.
     pub fn get_or_register_site<S: SiteDescriptor>(&self, site: S) -> Arc<CallsitePlan> {
-        self.callsites.get_or_register_site(site)
+        self.callsites
+            .get_or_register_site(site, &self.promoted_by_name, &self.extra_keys)
+    }
+
+    /// Classify a dynamic field name against this pool's promoted columns or
+    /// intern it into the shared `extra` key dictionary.
+    #[inline]
+    pub fn classify_field(&self, name: &str) -> FieldTarget {
+        if let Some(&(col_idx, ty, fallback_key_id)) = self.promoted_by_name.get(name) {
+            FieldTarget::Promoted {
+                col_idx,
+                ty,
+                fallback_key_id,
+            }
+        } else {
+            FieldTarget::Extra(self.extra_keys.intern(name))
+        }
+    }
+
+    /// Intern an `extra` field name into this pool's shared key dictionary,
+    /// returning its compact `u16` symbol ID.
+    #[inline]
+    pub fn intern_extra_key(&self, name: &str) -> u16 {
+        self.extra_keys.intern(name)
     }
 
     /// Register a direct (non-`tracing`) callsite label into the shared callsite dictionary.
@@ -1336,6 +1929,14 @@ impl SoaTilePool {
 
     pub(crate) fn callsite_labels_snapshot(&self) -> (u64, Arc<StringArray>) {
         self.callsites.snapshot_labels()
+    }
+
+    pub(crate) fn extra_keys_version(&self) -> u64 {
+        self.extra_keys.version()
+    }
+
+    pub(crate) fn extra_keys_snapshot(&self) -> (u64, Arc<StringArray>) {
+        self.extra_keys.snapshot_values()
     }
 
     /// Acquire a fresh tile according to [`CapacityMode`] and [`DeliveryPolicy`]
@@ -1367,7 +1968,10 @@ impl SoaTilePool {
                 let id = guard.allocated;
                 guard.allocated += 1;
                 drop(guard);
-                return Ok((gate, SoaTileData::new_boxed(id, self.pool_id)));
+                return Ok((
+                    gate,
+                    SoaTileData::new_boxed(id, self.pool_id, &self.columns, self.http_indices),
+                ));
             }
             if self.policy == DeliveryPolicy::Observability {
                 return Err(Refusal::Full);
@@ -2108,36 +2712,64 @@ impl Drop for TileGuard {
     }
 }
 
-/// Arrow schema for Per-CPU Direct SoA Micro-Tiles.
-pub fn soa_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
-        Field::new("timestamp", DataType::UInt64, false),
-        Field::new("stamp", DataType::UInt64, false),
-        Field::new("related", DataType::UInt64, false),
-        Field::new("kind", DataType::UInt8, false),
-        Field::new("level", DataType::UInt8, false),
+fn extra_struct_fields() -> Fields {
+    Fields::from(vec![
         Field::new(
-            "callsite",
+            "key_sym",
             DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8)),
             false,
         ),
-        Field::new("status", DataType::UInt64, true),
-        Field::new("latency_us", DataType::UInt64, true),
-        Field::new("ok", DataType::Boolean, true),
-        Field::new("route", DataType::Utf8, true),
-        Field::new("user", DataType::Utf8, true),
-        Field::new("extra", DataType::Utf8, true),
-    ]))
+        Field::new("val", DataType::Utf8, false),
+        Field::new("tag", DataType::UInt8, false),
+    ])
+}
+
+/// Arrow schema for Per-CPU Direct SoA Micro-Tiles with caller-configured
+/// promoted `columns` and the unified flat typed `extra` column
+/// (`List<Struct<key_sym: Dictionary(UInt16, Utf8), val: Utf8, tag: UInt8>>`).
+pub fn soa_schema_for(columns: &[SoaColumnSpec]) -> SchemaRef {
+    let mut fields = Vec::with_capacity(7 + columns.len());
+    fields.push(Field::new("timestamp", DataType::UInt64, false));
+    fields.push(Field::new("stamp", DataType::UInt64, false));
+    fields.push(Field::new("related", DataType::UInt64, false));
+    fields.push(Field::new("kind", DataType::UInt8, false));
+    fields.push(Field::new("level", DataType::UInt8, false));
+    fields.push(Field::new(
+        "callsite",
+        DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8)),
+        false,
+    ));
+    for spec in columns {
+        fields.push(Field::new(spec.name, spec.ty.arrow_type(), true));
+    }
+    let extra_item_field = Arc::new(Field::new(
+        "item",
+        DataType::Struct(extra_struct_fields()),
+        true,
+    ));
+    fields.push(Field::new("extra", DataType::List(extra_item_field), true));
+    Arc::new(Schema::new(fields))
+}
+
+/// Default HTTP Arrow schema for Per-CPU Direct SoA Micro-Tiles
+/// (`SoaColumnSpec::http_default()` + unified flat typed `extra`).
+pub fn soa_schema() -> SchemaRef {
+    soa_schema_for(SoaColumnSpec::http_default())
 }
 
 /// Zero-copy consumer converting sealed [`SoaTileData`] directly into Arrow
 /// [`RecordBatch`]es without copying any column buffers.
 pub struct SoaTileArrowConverter {
     schema: SchemaRef,
+    extra_struct_fields: Fields,
+    extra_item_field: Arc<Field>,
+    extra_type: DataType,
     calibration: ClockCalibration,
     pool: Arc<SoaTilePool>,
     cached_callsite_ver: u64,
     cached_callsite_values: Arc<StringArray>,
+    cached_extra_keys_ver: u64,
+    cached_extra_keys_values: Arc<StringArray>,
     total_rows: usize,
     total_batches: usize,
     active_wire_bytes: usize,
@@ -2145,17 +2777,35 @@ pub struct SoaTileArrowConverter {
 
 impl SoaTileArrowConverter {
     pub fn new(pool: Arc<SoaTilePool>, calibration: ClockCalibration) -> Self {
-        let (ver, values) = pool.callsite_labels_snapshot();
+        let (cs_ver, cs_values) = pool.callsite_labels_snapshot();
+        let (ek_ver, ek_values) = pool.extra_keys_snapshot();
+        let extra_struct_fields = extra_struct_fields();
+        let extra_item_field = Arc::new(Field::new(
+            "item",
+            DataType::Struct(extra_struct_fields.clone()),
+            true,
+        ));
+        let extra_type = DataType::List(extra_item_field.clone());
+        let schema = pool.schema().clone();
         Self {
-            schema: soa_schema(),
+            schema,
+            extra_struct_fields,
+            extra_item_field,
+            extra_type,
             calibration,
             pool,
-            cached_callsite_ver: ver,
-            cached_callsite_values: values,
+            cached_callsite_ver: cs_ver,
+            cached_callsite_values: cs_values,
+            cached_extra_keys_ver: ek_ver,
+            cached_extra_keys_values: ek_values,
             total_rows: 0,
             total_batches: 0,
             active_wire_bytes: 0,
         }
+    }
+
+    pub fn schema(&self) -> &SchemaRef {
+        &self.schema
     }
 
     pub fn total_rows(&self) -> usize {
@@ -2181,6 +2831,17 @@ impl SoaTileArrowConverter {
         Arc::clone(&self.cached_callsite_values)
     }
 
+    #[inline]
+    fn current_extra_key_values(&mut self) -> Arc<StringArray> {
+        let ver = self.pool.extra_keys_version();
+        if ver != self.cached_extra_keys_ver {
+            let (new_ver, values) = self.pool.extra_keys_snapshot();
+            self.cached_extra_keys_ver = new_ver;
+            self.cached_extra_keys_values = values;
+        }
+        Arc::clone(&self.cached_extra_keys_values)
+    }
+
     /// Checked zero-copy conversion verifying `tile.pool_id() == self.pool.pool_id()`
     /// BEFORE interpreting `site_ids` or binding tile recycling to this converter's pool.
     pub fn try_convert(
@@ -2200,24 +2861,22 @@ impl SoaTileArrowConverter {
         let len = tile.len;
         assert!(len > 0 && len <= TILE_ROWS);
 
-        tile.finalize_string_offsets();
+        tile.finalize_offsets();
         self.active_wire_bytes += tile.active_bytes();
 
         // In-place auto-vectorizable raw ticks -> monotonic ns while `&mut`.
         self.calibration
             .convert_in_place_mono_ns(&mut tile.timestamps.0[..len]);
 
-        let status_count = tile.status_count;
-        let latency_count = tile.latency_count;
-        let ok_count = tile.ok_count;
-        let route_count = tile.route.count;
-        let user_count = tile.user.count;
-        let extra_count = tile.extra.count;
-        let route_byte_len = tile.route.bytes.len();
-        let user_byte_len = tile.user.bytes.len();
-        let extra_byte_len = tile.extra.bytes.len();
+        let extra_entry_count = tile.extra.key_ids.len();
+        let extra_row_count = tile.extra.row_count;
 
         let callsite_values = self.current_callsite_values();
+        let extra_key_values = if extra_entry_count > 0 {
+            Some(self.current_extra_key_values())
+        } else {
+            None
+        };
 
         // Freeze tile into immutable Arc<TileGuard>; all Arrow Buffers share this owner!
         let guard = TileGuard::new(tile, Arc::clone(&pool));
@@ -2225,27 +2884,29 @@ impl SoaTileArrowConverter {
         let t = guard.tile_ref();
         let bitmap_byte_len = len.div_ceil(8);
 
+        let mut cols: Vec<ArrayRef> = Vec::with_capacity(7 + t.promoted.len());
+
         // 1. Core envelope columns (100% zero-copy)
-        let ts_arr = UInt64Array::new(
+        cols.push(Arc::new(UInt64Array::new(
             ScalarBuffer::new(zero_copy::slice_buffer(&guard, &t.timestamps.0[..len]), 0, len),
             None,
-        );
-        let stamp_arr = UInt64Array::new(
+        )));
+        cols.push(Arc::new(UInt64Array::new(
             ScalarBuffer::new(zero_copy::slice_buffer(&guard, &t.stamps.0[..len]), 0, len),
             None,
-        );
-        let related_arr = UInt64Array::new(
+        )));
+        cols.push(Arc::new(UInt64Array::new(
             ScalarBuffer::new(zero_copy::slice_buffer(&guard, &t.related.0[..len]), 0, len),
             None,
-        );
-        let kind_arr = UInt8Array::new(
+        )));
+        cols.push(Arc::new(UInt8Array::new(
             ScalarBuffer::new(zero_copy::slice_buffer(&guard, &t.kinds.0[..len]), 0, len),
             None,
-        );
-        let level_arr = UInt8Array::new(
+        )));
+        cols.push(Arc::new(UInt8Array::new(
             ScalarBuffer::new(zero_copy::slice_buffer(&guard, &t.levels.0[..len]), 0, len),
             None,
-        );
+        )));
         let site_keys = UInt16Array::new(
             ScalarBuffer::new(zero_copy::slice_buffer(&guard, &t.site_ids.0[..len]), 0, len),
             None,
@@ -2253,76 +2914,77 @@ impl SoaTileArrowConverter {
         let callsite_arr =
             DictionaryArray::<UInt16Type>::try_new(site_keys, callsite_values as ArrayRef)
                 .expect("valid zero-copy callsite dict");
+        cols.push(Arc::new(callsite_arr));
 
-        // 2. Known-key typed scalar columns (100% zero-copy)
-        let status_col = build_zero_copy_u64_col(
-            &guard,
-            &t.col_status.0[..len],
-            &t.col_status_valid.0[..bitmap_byte_len],
-            len,
-            status_count,
-        );
-        let latency_col = build_zero_copy_u64_col(
-            &guard,
-            &t.col_latency_us.0[..len],
-            &t.col_latency_valid.0[..bitmap_byte_len],
-            len,
-            latency_count,
-        );
-        let ok_col: ArrayRef = if ok_count == 0 {
-            new_null_array(&DataType::Boolean, len)
-        } else {
-            let nulls = if ok_count == len {
+        // 2. Caller-configured promoted columns (100% zero-copy)
+        for col_buf in &t.promoted {
+            cols.push(col_buf.build_zero_copy(&guard, len, bitmap_byte_len));
+        }
+
+        // 3. Unified flat typed `extra` column (100% zero-copy; 0 allocs when empty)
+        let extra_col: ArrayRef = if let Some(key_values) = extra_key_values {
+            let key_ids_arr = UInt16Array::new(
+                ScalarBuffer::new(
+                    zero_copy::slice_buffer(&guard, &t.extra.key_ids[..extra_entry_count]),
+                    0,
+                    extra_entry_count,
+                ),
+                None,
+            );
+            let key_dict =
+                DictionaryArray::<UInt16Type>::try_new(key_ids_arr, key_values as ArrayRef)
+                    .expect("valid zero-copy extra key dict");
+
+            let val_off_buf =
+                zero_copy::slice_buffer(&guard, &t.extra.val_offsets[..=extra_entry_count]);
+            let val_offsets = OffsetBuffer::new(ScalarBuffer::<i32>::new(
+                val_off_buf,
+                0,
+                extra_entry_count + 1,
+            ));
+            let val_bytes = zero_copy::slice_buffer(&guard, &t.extra.val_bytes);
+            let val_arr = StringArray::try_new(val_offsets, val_bytes, None)
+                .expect("valid zero-copy extra val StringArray");
+
+            let tag_arr = UInt8Array::new(
+                ScalarBuffer::new(
+                    zero_copy::slice_buffer(&guard, &t.extra.tags[..extra_entry_count]),
+                    0,
+                    extra_entry_count,
+                ),
+                None,
+            );
+
+            let struct_arr = StructArray::try_new(
+                self.extra_struct_fields.clone(),
+                vec![Arc::new(key_dict), Arc::new(val_arr), Arc::new(tag_arr)],
+                None,
+            )
+            .expect("valid zero-copy extra StructArray");
+
+            let row_off_buf = zero_copy::slice_buffer(&guard, &t.extra.row_offsets.0[..=len]);
+            let row_offsets =
+                OffsetBuffer::new(ScalarBuffer::<i32>::new(row_off_buf, 0, len + 1));
+            let nulls = if extra_row_count == len {
                 None
             } else {
                 let valid_buf =
-                    zero_copy::slice_buffer(&guard, &t.col_ok_valid.0[..bitmap_byte_len]);
+                    zero_copy::slice_buffer(&guard, &t.extra.row_valid.0[..bitmap_byte_len]);
                 Some(NullBuffer::new(BooleanBuffer::new(valid_buf, 0, len)))
             };
-            let bits_buf = zero_copy::slice_buffer(&guard, &t.col_ok_bits.0[..bitmap_byte_len]);
-            Arc::new(BooleanArray::new(BooleanBuffer::new(bits_buf, 0, len), nulls))
+            Arc::new(
+                ListArray::try_new(
+                    self.extra_item_field.clone(),
+                    row_offsets,
+                    Arc::new(struct_arr),
+                    nulls,
+                )
+                .expect("valid zero-copy extra ListArray"),
+            )
+        } else {
+            new_null_array(&self.extra_type, len)
         };
-
-        // 3. Known-key + dynamic string columns (100% zero-copy StringArray!)
-        let route_col = build_zero_copy_string_col(
-            &guard,
-            &t.route.offsets.0[..=len],
-            &t.route.bytes[..route_byte_len],
-            &t.route.valid.0[..bitmap_byte_len],
-            len,
-            route_count,
-        );
-        let user_col = build_zero_copy_string_col(
-            &guard,
-            &t.user.offsets.0[..=len],
-            &t.user.bytes[..user_byte_len],
-            &t.user.valid.0[..bitmap_byte_len],
-            len,
-            user_count,
-        );
-        let extra_col = build_zero_copy_string_col(
-            &guard,
-            &t.extra.offsets.0[..=len],
-            &t.extra.bytes[..extra_byte_len],
-            &t.extra.valid.0[..bitmap_byte_len],
-            len,
-            extra_count,
-        );
-
-        let cols: Vec<ArrayRef> = vec![
-            Arc::new(ts_arr),
-            Arc::new(stamp_arr),
-            Arc::new(related_arr),
-            Arc::new(kind_arr),
-            Arc::new(level_arr),
-            Arc::new(callsite_arr),
-            status_col,
-            latency_col,
-            ok_col,
-            route_col,
-            user_col,
-            extra_col,
-        ];
+        cols.push(extra_col);
 
         // Drop local guard; only Arrow Buffers inside `batch` now pin `TileGuard`.
         drop(guard);
@@ -2365,6 +3027,50 @@ fn build_zero_copy_u64_col(
         Some(NullBuffer::new(BooleanBuffer::new(valid_buf, 0, len)))
     };
     Arc::new(UInt64Array::new(
+        ScalarBuffer::new(zero_copy::slice_buffer(guard, values_slice), 0, len),
+        nulls,
+    ))
+}
+
+fn build_zero_copy_i64_col(
+    guard: &Arc<TileGuard>,
+    values_slice: &[i64],
+    valid_slice: &[u8],
+    len: usize,
+    present_count: usize,
+) -> ArrayRef {
+    if present_count == 0 {
+        return new_null_array(&DataType::Int64, len);
+    }
+    let nulls = if present_count == len {
+        None
+    } else {
+        let valid_buf = zero_copy::slice_buffer(guard, valid_slice);
+        Some(NullBuffer::new(BooleanBuffer::new(valid_buf, 0, len)))
+    };
+    Arc::new(Int64Array::new(
+        ScalarBuffer::new(zero_copy::slice_buffer(guard, values_slice), 0, len),
+        nulls,
+    ))
+}
+
+fn build_zero_copy_f64_col(
+    guard: &Arc<TileGuard>,
+    values_slice: &[f64],
+    valid_slice: &[u8],
+    len: usize,
+    present_count: usize,
+) -> ArrayRef {
+    if present_count == 0 {
+        return new_null_array(&DataType::Float64, len);
+    }
+    let nulls = if present_count == len {
+        None
+    } else {
+        let valid_buf = zero_copy::slice_buffer(guard, valid_slice);
+        Some(NullBuffer::new(BooleanBuffer::new(valid_buf, 0, len)))
+    };
+    Arc::new(Float64Array::new(
         ScalarBuffer::new(zero_copy::slice_buffer(guard, values_slice), 0, len),
         nulls,
     ))

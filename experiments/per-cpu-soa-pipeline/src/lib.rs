@@ -50,17 +50,17 @@ pub use flight_recorder::{
     spawn_flight_recorder_consumer,
 };
 pub use frontends::{
-    SoaDirectSink, SoaTracingLayer, SoaTracingSubscriber, SoaWeaveSpan, emit_direct_http,
-    emit_direct_mixed, emit_direct_poll, emit_direct_scalar, reset_thread_state,
-    set_global_soa_direct, with_local_soa_direct,
+    DropUnknowns, ExtraPolicy, LosslessTypedExtra, SoaDirectSink, SoaTracingLayer,
+    SoaTracingSubscriber, SoaWeaveSpan, emit_direct_http, emit_direct_mixed, emit_direct_poll,
+    emit_direct_scalar, reset_thread_state, set_global_soa_direct, with_local_soa_direct,
 };
 pub use soa_pool::{
     CallsitePlan, CapacityMode, DeliveryPolicy, FieldTarget, QuietSweep, RecvTileResult, Refusal,
-    SoaConsumerStats, SoaTileArrowConverter, SoaTileData, SoaTilePool, TILE_ROWS,
-    TileOriginMismatch, headroom_batch_tap, headroom_owned_batch_tap, soa_schema,
-    spawn_arrow_consumer,
+    SoaColumnSpec, SoaColumnType, SoaConsumerStats, SoaTileArrowConverter, SoaTileData,
+    SoaTilePool, TILE_ROWS, TileOriginMismatch, headroom_batch_tap, headroom_owned_batch_tap,
+    soa_schema, soa_schema_for, spawn_arrow_consumer,
 };
 pub use trace_arrow::{
     BatchTap, BatchTapHandle, BatchTapLease, BatchTapReceiver, BatchTapSender, BatchTapStats,
-    BatchTapStatsSnapshot, batch_tap,
+    BatchTapStatsSnapshot, ExtraValueTag, batch_tap, decode_extra_row,
 };

@@ -3,15 +3,16 @@
 use arrow_array::{
     Array, ArrayRef, RecordBatch,
     cast::AsArray,
-    types::{UInt8Type, UInt16Type, UInt64Type},
+    types::{Float64Type, Int64Type, UInt8Type, UInt16Type, UInt64Type},
 };
 use per_cpu_soa_pipeline::{
-    BatchTapLease, CapacityMode, DeliveryPolicy, LEVEL_ERROR, LEVEL_INFO, LEVEL_TRACE,
-    RecvTileResult, Refusal, SoaDirectSink, SoaFlightRecorder, SoaFlightRecorderConfig,
-    SoaTileArrowConverter, SoaTilePool, SoaTracingLayer, SoaTracingSubscriber, SoaWeaveSpan,
-    TILE_ROWS, batch_tap, cpu_probe, emit_direct_mixed, headroom_batch_tap,
-    headroom_owned_batch_tap, num_logical_cpus, probe_rseq, reset_thread_state,
-    spawn_arrow_consumer, spawn_flight_recorder_consumer, with_local_soa_direct,
+    BatchTapLease, CapacityMode, DeliveryPolicy, DropUnknowns, ExtraValueTag, LEVEL_ERROR,
+    LEVEL_INFO, LEVEL_TRACE, RecvTileResult, Refusal, SoaColumnSpec, SoaDirectSink,
+    SoaFlightRecorder, SoaFlightRecorderConfig, SoaTileArrowConverter, SoaTilePool,
+    SoaTracingLayer, SoaTracingSubscriber, SoaWeaveSpan, TILE_ROWS, batch_tap, cpu_probe,
+    decode_extra_row, emit_direct_mixed, headroom_batch_tap, headroom_owned_batch_tap,
+    num_logical_cpus, probe_rseq, reset_thread_state, spawn_arrow_consumer,
+    spawn_flight_recorder_consumer, with_local_soa_direct,
 };
 use std::{
     collections::HashSet,
@@ -53,7 +54,7 @@ struct DecodedRow {
     ok: Option<bool>,
     route: Option<String>,
     user: Option<String>,
-    extra: Option<String>,
+    extra: Option<Vec<(String, String, ExtraValueTag)>>,
 }
 
 fn decode_batches(batches: &[RecordBatch]) -> Vec<DecodedRow> {
@@ -77,10 +78,16 @@ fn decode_batches(batches: &[RecordBatch]) -> Vec<DecodedRow> {
         let ok = b.column_by_name("ok").unwrap().as_boolean();
         let route = b.column_by_name("route").unwrap().as_string::<i32>();
         let user = b.column_by_name("user").unwrap().as_string::<i32>();
-        let extra = b.column_by_name("extra").unwrap().as_string::<i32>();
+        let extra = b.column_by_name("extra").unwrap();
 
         for r in 0..b.num_rows() {
             let cs_key = callsite_dict.keys().value(r) as usize;
+            let decoded_extra = (!extra.is_null(r)).then(|| {
+                decode_extra_row(extra, r)
+                    .into_iter()
+                    .map(|(k, v, tag)| (k.to_owned(), v.to_owned(), tag))
+                    .collect()
+            });
             out.push(DecodedRow {
                 stamp: stamps.value(r),
                 related: relateds.value(r),
@@ -92,11 +99,15 @@ fn decode_batches(batches: &[RecordBatch]) -> Vec<DecodedRow> {
                 ok: (!ok.is_null(r)).then(|| ok.value(r)),
                 route: (!route.is_null(r)).then(|| route.value(r).to_owned()),
                 user: (!user.is_null(r)).then(|| user.value(r).to_owned()),
-                extra: (!extra.is_null(r)).then(|| extra.value(r).to_owned()),
+                extra: decoded_extra,
             });
         }
     }
     out
+}
+
+fn ex(k: &str, v: &str, tag: ExtraValueTag) -> (String, String, ExtraValueTag) {
+    (k.to_owned(), v.to_owned(), tag)
 }
 
 fn emit_sample_tracing_workload() {
@@ -150,7 +161,10 @@ fn verify_sample_workload_rows(rows: &[DecodedRow]) {
     assert_eq!(open_outer.latency_us, None);
     assert_eq!(open_outer.ok, None);
     assert_eq!(open_outer.user, None);
-    assert_eq!(open_outer.extra.as_deref(), Some(r#"{"region":"us-east"}"#));
+    assert_eq!(
+        open_outer.extra.as_deref(),
+        Some(&[ex("region", "us-east", ExtraValueTag::Utf8)][..])
+    );
     assert!(open_outer.callsite.ends_with("::http_request"));
 
     let enter_outer = &rows[1];
@@ -167,7 +181,10 @@ fn verify_sample_workload_rows(rows: &[DecodedRow]) {
     );
     assert_eq!(open_inner.user.as_deref(), Some("alice"));
     assert_eq!(open_inner.route, None);
-    assert_eq!(open_inner.extra.as_deref(), Some(r#"{"shard":7}"#));
+    assert_eq!(
+        open_inner.extra.as_deref(),
+        Some(&[ex("shard", "7", ExtraValueTag::U64)][..])
+    );
 
     let enter_inner = &rows[3];
     assert_eq!(enter_inner.kind, Kind::Enter as u8);
@@ -185,11 +202,19 @@ fn verify_sample_workload_rows(rows: &[DecodedRow]) {
     assert_eq!(ev.ok, Some(true));
     assert_eq!(ev.route.as_deref(), Some("/api/v1/orders"));
     assert_eq!(ev.user.as_deref(), Some("alice"));
-    let extra = ev.extra.as_deref().expect("dynamic extra JSON must be populated");
-    assert!(extra.contains(r#""region":"us-east""#), "extra={extra}");
-    assert!(extra.contains(r#""retries":3"#), "extra={extra}");
-    assert!(extra.contains(r#""msg":"hello""#), "extra={extra}");
-    assert!(extra.contains(r#""err":"CustomErr { code: 42 }""#), "extra={extra}");
+    let extra = ev
+        .extra
+        .as_deref()
+        .expect("dynamic typed extra must be populated");
+    assert_eq!(
+        extra,
+        &[
+            ex("region", "us-east", ExtraValueTag::Utf8),
+            ex("retries", "3", ExtraValueTag::U64),
+            ex("msg", "hello", ExtraValueTag::Utf8),
+            ex("err", "CustomErr { code: 42 }", ExtraValueTag::Utf8),
+        ]
+    );
 
     let rec = &rows[5];
     assert_eq!(rec.kind, Kind::Record as u8);
@@ -541,7 +566,7 @@ fn soa_flight_recorder_zero_copy_pre_error_recovery() {
     assert_eq!(error_rows[0].route.as_deref(), Some("/boom"));
     assert_eq!(
         error_rows[0].extra.as_deref(),
-        Some(r#"{"reason":"db_timeout"}"#)
+        Some(&[ex("reason", "db_timeout", ExtraValueTag::Utf8)][..])
     );
 
     let recycled_before_drop = pool.recycled_tiles();
@@ -583,7 +608,7 @@ fn soa_tile_arc_lifecycle_safety() {
     assert_eq!(pool.in_flight_batches(), 1);
     assert_eq!(pool.recycled_tiles(), 0);
 
-    // Clone a single zero-copy ArrayRef (the `extra` StringArray) and drop the full RecordBatch.
+    // Clone a single zero-copy ArrayRef (the typed `extra` ListArray) and drop the full RecordBatch.
     let cloned_extra: ArrayRef = Arc::clone(batch.column_by_name("extra").unwrap());
     let cloned_route: ArrayRef = Arc::clone(batch.column_by_name("route").unwrap());
     drop(batch);
@@ -596,7 +621,10 @@ fn soa_tile_arc_lifecycle_safety() {
     );
     assert_eq!(pool.recycled_tiles(), 0);
     assert_eq!(cloned_route.as_string::<i32>().value(0), "/lifecycle/check");
-    assert_eq!(cloned_extra.as_string::<i32>().value(0), r#"{"tag":"pinned"}"#);
+    assert_eq!(
+        decode_extra_row(&cloned_extra, 0),
+        vec![("tag", "pinned", ExtraValueTag::Utf8)]
+    );
 
     drop(cloned_route);
     assert_eq!(
@@ -669,7 +697,13 @@ fn soa_weave_span_and_flight_recorder_background_consumer() {
     assert_eq!(rows[1].user.as_deref(), Some("carol"));
     assert_eq!(
         rows[1].extra.as_deref(),
-        Some(r#"{"region":"eu-west","retries":2,"msg":"overload"}"#)
+        Some(
+            &[
+                ex("region", "eu-west", ExtraValueTag::Utf8),
+                ex("retries", "2", ExtraValueTag::U64),
+                ex("msg", "overload", ExtraValueTag::Utf8),
+            ][..]
+        )
     );
     assert_eq!(rows[2].kind, Kind::Close as u8);
     assert_eq!(rows[2].related, rows[0].stamp);
@@ -913,7 +947,15 @@ fn verify_typed_mismatch_and_valid_rows(rows: &[DecodedRow]) {
     assert_eq!(mismatch.user, None);
     assert_eq!(
         mismatch.extra.as_deref(),
-        Some(r#"{"status":-3,"latency_us":-7.5,"ok":42,"route":-99,"custom_neg":-99}"#)
+        Some(
+            &[
+                ex("status", "-3", ExtraValueTag::I64),
+                ex("latency_us", "-7.5", ExtraValueTag::F64),
+                ex("ok", "42", ExtraValueTag::U64),
+                ex("route", "-99", ExtraValueTag::I64),
+                ex("custom_neg", "-99", ExtraValueTag::I64),
+            ][..]
+        )
     );
 
     // Row 1: Normal valid values populate typed columns cleanly while `custom_neg` goes to `extra`.
@@ -924,9 +966,12 @@ fn verify_typed_mismatch_and_valid_rows(rows: &[DecodedRow]) {
     assert_eq!(valid.ok, Some(true));
     assert_eq!(valid.route.as_deref(), Some("/checkout"));
     assert_eq!(valid.user, None);
-    assert_eq!(valid.extra.as_deref(), Some(r#"{"custom_neg":-99}"#));
+    assert_eq!(
+        valid.extra.as_deref(),
+        Some(&[ex("custom_neg", "-99", ExtraValueTag::I64)][..])
+    );
 
-    // Row 2: String/bool/non-finite f64 mismatches stay NULL in typed columns and valid JSON in `extra`.
+    // Row 2: String/bool/non-finite f64 mismatches stay NULL in typed columns and typed in `extra`.
     let edge = &rows[2];
     assert_eq!(edge.status, None);
     assert_eq!(edge.latency_us, None);
@@ -936,7 +981,15 @@ fn verify_typed_mismatch_and_valid_rows(rows: &[DecodedRow]) {
     assert_eq!(
         edge.extra.as_deref(),
         Some(
-            r#"{"status":"timeout","latency_us":"NaN","ok":"inf","route":true,"user":-5,"neg_inf":"-inf","whole_f":2.0}"#
+            &[
+                ex("status", "timeout", ExtraValueTag::Utf8),
+                ex("latency_us", "NaN", ExtraValueTag::F64),
+                ex("ok", "inf", ExtraValueTag::F64),
+                ex("route", "true", ExtraValueTag::Bool),
+                ex("user", "-5", ExtraValueTag::I64),
+                ex("neg_inf", "-inf", ExtraValueTag::F64),
+                ex("whole_f", "2", ExtraValueTag::F64),
+            ][..]
         )
     );
 
@@ -947,7 +1000,17 @@ fn verify_typed_mismatch_and_valid_rows(rows: &[DecodedRow]) {
     assert_eq!(wide.ok, None);
     assert_eq!(
         wide.extra.as_deref(),
-        Some(r#"{"status":"340282366920938463463374607431768211455","latency_us":"-1","ok":0}"#)
+        Some(
+            &[
+                ex(
+                    "status",
+                    "340282366920938463463374607431768211455",
+                    ExtraValueTag::Utf8,
+                ),
+                ex("latency_us", "-1", ExtraValueTag::Utf8),
+                ex("ok", "0", ExtraValueTag::I64),
+            ][..]
+        )
     );
 }
 
@@ -1588,7 +1651,7 @@ fn close_fences_in_flight_debug_formatter_and_rejects_post_close_writes() {
     assert_eq!(rows[0].status, Some(200));
     assert_eq!(
         rows[0].extra.as_deref(),
-        Some(r#"{"detail":"in-flight-ok"}"#)
+        Some(&[ex("detail", "in-flight-ok", ExtraValueTag::Utf8)][..])
     );
 
     // Calling `flush_all()` after EOF must yield ZERO rows.
@@ -1686,7 +1749,7 @@ fn close_fences_in_flight_debug_formatter_and_rejects_post_close_writes() {
         assert_eq!(rows[1].status, Some(201));
         assert_eq!(
             rows[1].extra.as_deref(),
-            Some(r#"{"detail":"in-flight-ok"}"#)
+            Some(&[ex("detail", "in-flight-ok", ExtraValueTag::Utf8)][..])
         );
 
         pool.flush_all();
@@ -2042,10 +2105,16 @@ fn unwinding_debug_formatter_returns_tile_credit_without_leak() {
     assert_eq!(rows.len(), 2, "expected only the 2 committed rows, got {rows:#?}");
     assert_eq!(rows[0].status, Some(200));
     assert_eq!(rows[0].route.as_deref(), Some("/recovered"));
-    assert_eq!(rows[0].extra.as_deref(), Some(r#"{"tag":"first"}"#));
+    assert_eq!(
+        rows[0].extra.as_deref(),
+        Some(&[ex("tag", "first", ExtraValueTag::Utf8)][..])
+    );
     assert_eq!(rows[1].status, Some(201));
     assert_eq!(rows[1].route.as_deref(), Some("/after-hot-unwind"));
-    assert_eq!(rows[1].extra.as_deref(), Some(r#"{"tag":"second"}"#));
+    assert_eq!(
+        rows[1].extra.as_deref(),
+        Some(&[ex("tag", "second", ExtraValueTag::Utf8)][..])
+    );
 
     drop(batches);
     assert_eq!(pool.in_flight_batches(), 0);
@@ -2277,7 +2346,7 @@ fn cross_pool_tile_rejected_without_corrupting_credits_or_sites() {
 }
 
 #[test]
-fn json_escapes_control_characters_losslessly() {
+fn typed_extra_preserves_control_characters_verbatim() {
     struct RawCtrlDebug;
     impl fmt::Debug for RawCtrlDebug {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2312,30 +2381,19 @@ fn json_escapes_control_characters_losslessly() {
     let rows = decode_batches(&[batch]);
     assert_eq!(rows.len(), 1);
 
-    let extra = rows[0].extra.as_deref().expect("extra JSON must be present");
-    assert!(
-        !extra.contains("a?b"),
-        "control char 0x01 must NOT be lossily replaced with '?': {extra}"
-    );
-    assert!(
-        extra.contains(r#""ctrl":"a\u0001b""#),
-        "expected \\u0001 escape in {extra}"
-    );
-    assert!(
-        extra.contains(r#""nul":"nul\u0000end""#),
-        "expected \\u0000 escape in {extra}"
-    );
-    assert!(
-        extra.contains(r#""low":"\u0007\u0008\u000b\u000c\u001f""#),
-        "expected lowercase \\u00XX escapes in {extra}"
-    );
-    assert!(
-        extra.contains(r#""std_esc":"\n\r\t\"\\""#),
-        "expected standard JSON escapes in {extra}"
-    );
-    assert!(
-        extra.contains(r#""dbg_ctrl":"a\u0001b""#),
-        "expected lossless \\u0001 debug escape in {extra}"
+    let extra = rows[0]
+        .extra
+        .as_deref()
+        .expect("typed extra must be present");
+    assert_eq!(
+        extra,
+        &[
+            ex("ctrl", ctrl_str, ExtraValueTag::Utf8),
+            ex("nul", nul_str, ExtraValueTag::Utf8),
+            ex("low", low_ctrls, ExtraValueTag::Utf8),
+            ex("std_esc", std_esc, ExtraValueTag::Utf8),
+            ex("dbg_ctrl", "a\u{0001}b", ExtraValueTag::Utf8),
+        ]
     );
 }
 
@@ -2484,4 +2542,225 @@ fn quiet_lane0_recovers_parent_across_all_three_publication_orders() {
     run_order(PubOrder::ProcessBeforeClose);
     run_order(PubOrder::CloseFirst);
     run_order(PubOrder::RotateZeroAgeFirst);
+}
+
+#[test]
+fn custom_column_schema_and_envelope_only_tiles() {
+    // 1. Envelope-only (`&[]` promoted columns) + typed `extra` + SoaFlightRecorder without `latency_us`.
+    {
+        reset_thread_state();
+        let pool = SoaTilePool::with_columns(
+            &[],
+            1,
+            4,
+            CapacityMode::Capped(4),
+            DeliveryPolicy::Authoritative,
+        );
+        assert!(pool.columns().is_empty());
+        assert_eq!(pool.schema().fields().len(), 7); // 6 envelope + extra
+
+        let batches = Arc::new(Mutex::new(Vec::<RecordBatch>::new()));
+        let batches_bg = Arc::clone(&batches);
+        let mut recorder = SoaFlightRecorder::new(
+            Arc::clone(&pool),
+            ClockCalibration::identity(0),
+            SoaFlightRecorderConfig {
+                pre_trigger_tiles: 2,
+                post_trigger_tiles: 0,
+                error_level_threshold: LEVEL_ERROR,
+                latency_threshold: Some(100), // absent latency_us column must not panic!
+            },
+            move |b| batches_bg.lock().unwrap().push(b),
+        );
+
+        let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool), NoClock, true);
+        let dispatch = dispatcher::Dispatch::new(subscriber);
+        dispatcher::with_default(&dispatch, || {
+            tracing::info!(pos = 3_i64, cnt = 3_u64, note = "a\u{0001}b");
+            tracing::error!(status = 503_u64, ok = false);
+        });
+
+        pool.flush_and_close();
+        while let Some(tile) = pool.recv_tile() {
+            recorder.on_tile(tile);
+        }
+        let stats = recorder.finish();
+        assert_eq!(stats.triggers_fired, 1);
+        assert_eq!(stats.metrics.error_events, 1);
+        assert_eq!(stats.metrics.latency_samples, 0);
+
+        let emitted = batches.lock().unwrap();
+        assert_eq!(emitted.len(), 1);
+        let batch = &emitted[0];
+        assert_eq!(batch.num_columns(), 7);
+        assert_eq!(batch.num_rows(), 2);
+        let extra = batch.column_by_name("extra").unwrap();
+        assert_eq!(
+            decode_extra_row(extra, 0),
+            vec![
+                ("pos", "3", ExtraValueTag::I64),
+                ("cnt", "3", ExtraValueTag::U64),
+                ("note", "a\u{0001}b", ExtraValueTag::Utf8),
+            ]
+        );
+        assert_eq!(
+            decode_extra_row(extra, 1),
+            vec![
+                ("status", "503", ExtraValueTag::U64),
+                ("ok", "false", ExtraValueTag::Bool),
+            ]
+        );
+        drop(emitted);
+        batches.lock().unwrap().clear();
+        assert_eq!(pool.in_flight_batches(), 0);
+    }
+
+    // 2. Custom `[SoaColumnSpec::i64("delta"), SoaColumnSpec::f64("ratio")]` schema
+    //    verifying exact Arrow column types + `I64(3)` vs `U64(3)` preservation.
+    {
+        reset_thread_state();
+        let custom_cols = [SoaColumnSpec::i64("delta"), SoaColumnSpec::f64("ratio")];
+        let pool = SoaTilePool::with_columns(
+            &custom_cols,
+            1,
+            4,
+            CapacityMode::Capped(4),
+            DeliveryPolicy::Authoritative,
+        );
+        assert_eq!(pool.columns(), &custom_cols);
+        assert_eq!(pool.schema().fields().len(), 9); // 6 envelope + delta + ratio + extra
+
+        let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool), NoClock, true);
+        let dispatch = dispatcher::Dispatch::new(subscriber);
+        dispatcher::with_default(&dispatch, || {
+            tracing::info!(delta = -42_i64, ratio = 0.75_f64, pos = 3_i64, cnt = 3_u64);
+            // Mismatched types on promoted columns route losslessly into `extra`.
+            tracing::info!(delta = "not_an_int", ratio = 12_u64, pos = 3_i64, cnt = 3_u64);
+        });
+
+        pool.flush_and_close();
+        let mut converter =
+            SoaTileArrowConverter::new(Arc::clone(&pool), ClockCalibration::identity(0));
+        let tile = pool.recv_tile().expect("tile present");
+        let batch = converter.convert(tile);
+
+        assert_eq!(batch.num_rows(), 2);
+        assert_eq!(batch.num_columns(), 9);
+        assert!(batch.column_by_name("status").is_none());
+
+        let delta = batch
+            .column_by_name("delta")
+            .unwrap()
+            .as_primitive::<Int64Type>();
+        let ratio = batch
+            .column_by_name("ratio")
+            .unwrap()
+            .as_primitive::<Float64Type>();
+        let extra = batch.column_by_name("extra").unwrap();
+
+        assert!(!delta.is_null(0));
+        assert_eq!(delta.value(0), -42);
+        assert!(!ratio.is_null(0));
+        assert_eq!(ratio.value(0), 0.75);
+        assert_eq!(
+            decode_extra_row(extra, 0),
+            vec![
+                ("pos", "3", ExtraValueTag::I64),
+                ("cnt", "3", ExtraValueTag::U64),
+            ]
+        );
+
+        assert!(delta.is_null(1));
+        assert!(ratio.is_null(1));
+        assert_eq!(
+            decode_extra_row(extra, 1),
+            vec![
+                ("delta", "not_an_int", ExtraValueTag::Utf8),
+                ("ratio", "12", ExtraValueTag::U64),
+                ("pos", "3", ExtraValueTag::I64),
+                ("cnt", "3", ExtraValueTag::U64),
+            ]
+        );
+
+        drop(batch);
+        assert_eq!(pool.in_flight_batches(), 0);
+        assert_eq!(pool.free_tiles(), 4);
+    }
+}
+
+#[test]
+fn drop_unknowns_extra_policy_skips_extras_and_emits_null_extra_column() {
+    let run_case = |use_layer: bool| {
+        reset_thread_state();
+        let pool = SoaTilePool::new(1, 4, 4, DeliveryPolicy::Authoritative);
+
+        let emit = || {
+            tracing::info!(
+                status = 200_u64,
+                latency_us = 55_u64,
+                ok = true,
+                route = "/fast",
+                user = "alice",
+                region = "us-east",
+                retries = 4_u64,
+                note = "should-be-dropped",
+            );
+            // Type mismatch on promoted `status` must ALSO be dropped under `DropUnknowns`.
+            tracing::info!(
+                status = -3_i64,
+                latency_us = 10_u64,
+                ok = false,
+                extra_only = "dropped",
+            );
+        };
+
+        if use_layer {
+            let layer = SoaTracingLayer::new(Arc::clone(&pool), NoClock, true)
+                .with_extra_policy::<DropUnknowns>();
+            let subscriber = tracing_subscriber::registry().with(layer);
+            let dispatch = dispatcher::Dispatch::new(subscriber);
+            dispatcher::with_default(&dispatch, emit);
+        } else {
+            let subscriber = SoaTracingSubscriber::new(Arc::clone(&pool), NoClock, true)
+                .with_extra_policy::<DropUnknowns>();
+            let dispatch = dispatcher::Dispatch::new(subscriber);
+            dispatcher::with_default(&dispatch, emit);
+        }
+
+        pool.flush_and_close();
+        let mut converter =
+            SoaTileArrowConverter::new(Arc::clone(&pool), ClockCalibration::identity(0));
+        let tile = pool.recv_tile().expect("tile present");
+        let batch = converter.convert(tile);
+
+        assert_eq!(batch.num_rows(), 2);
+        let extra_col = batch.column_by_name("extra").unwrap();
+        assert_eq!(
+            extra_col.null_count(),
+            batch.num_rows(),
+            "DropUnknowns must emit an all-null extra column"
+        );
+        assert!(decode_extra_row(extra_col, 0).is_empty());
+        assert!(decode_extra_row(extra_col, 1).is_empty());
+
+        let rows = decode_batches(&[batch]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].status, Some(200));
+        assert_eq!(rows[0].latency_us, Some(55));
+        assert_eq!(rows[0].ok, Some(true));
+        assert_eq!(rows[0].route.as_deref(), Some("/fast"));
+        assert_eq!(rows[0].user.as_deref(), Some("alice"));
+        assert_eq!(rows[0].extra, None);
+
+        assert_eq!(rows[1].status, None);
+        assert_eq!(rows[1].latency_us, Some(10));
+        assert_eq!(rows[1].ok, Some(false));
+        assert_eq!(rows[1].extra, None);
+
+        assert_eq!(pool.in_flight_batches(), 0);
+        assert_eq!(pool.free_tiles(), 4);
+    };
+
+    run_case(false);
+    run_case(true);
 }
