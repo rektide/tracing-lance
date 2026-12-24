@@ -14,6 +14,7 @@ sources:
   - { resource: 'agy://2daac561-947c-492b-9738-a8ab46fb426e', title: 'toolkit-review0 Step 5 verification: upgraded to producer-free Row/Column decoders with ExtraValueTag & repeated-occurrence preservation, added hardened symbolic completeness verifier, added Exercise 5 post-producer-death reader + 3 negative proofs, tightened Ex2 barrier & paced/unpaced controls and Ex4 3 publication-order + combined 3-tile headroom controls' }
   - { resource: 'agy://bff7383b-af40-40a3-b8fb-efad607adeb8', title: 'Wired Layer::on_follows_from in trace-capture and verified Row matches Column with full 8/8 PASS on Exercise 5' }
   - { resource: 'agy://bd8123ae-6d66-4a52-b445-c6d627cfff13', title: 'Added graduated Row RingweaveSubscriber (zero-Registry) alongside Row TracingLayer and Column in Exercise 5 with full 8/8 PASS and negative verifier proofs' }
+  - { resource: 'agy://3c2cfdc6-676e-410b-ac90-1c7a32a57efa', title: 'Unified Column extra onto List<Struct<key_sym: Dictionary(UInt16, Utf8), val: Utf8, tag: UInt8>> with configurable SoaColumnSpec and ExtraPolicy, deleted hand-rolled JSON parser from model.rs, and verified I64(3) vs U64(3) parity across Row and Column' }
   - { resource: /crates/capture/src/lib.rs, title: 'Row TracingLayer zero-alloc capture and EmitSink trait with Layer::on_follows_from emitting inline ScalarTag::U64 follows_from records' }
   - { resource: /crates/capture/src/subscriber.rs, title: 'Graduated zero-Registry RingweaveSubscriber parameterized over EmitSink with callsite metadata recovery, clone tracking, and record_follows_from' }
   - { resource: /design/architecture/crossroads0.gpt63a.md, title: 'Specification of the 4 shared adversarial recording comparisons' }
@@ -24,8 +25,8 @@ sources:
   - { resource: /crates/arrow/src/lib.rs, title: 'Row ArrowProcessor self-contained extra Dictionary(UInt16, Utf8) + ExtraValueTag, decode_extra_row, and opt-in max_batch_age on_idle flushing' }
   - { resource: /crates/arrow/src/tap.rs, title: 'Seam #2 BatchTap / wrap_batch_tap zero-copy Arc<RecordBatch> optional consumer tap with headroom gating' }
   - { resource: /crates/driver/src/lib.rs, title: 'DriverHandle ParkedWake on_idle dispatch and error/shutdown propagation' }
-  - { resource: /experiments/per-cpu-soa-pipeline/src/soa_pool.rs, title: 'Column per-CPU SoaTilePool with lazy CPU slots, exact CapacityMode::Capped / Uncapped, unwind-safe checkout, TileOriginMismatch origin binding, single-owner available_write_tiles, lossless \\u00XX JSON escaping, and headroom_batch_tap' }
-  - { resource: /experiments/per-cpu-soa-pipeline/src/frontends.rs, title: 'Column lossless typed-field mismatch routing into extra JSON and record_follows_from support' }
+  - { resource: /experiments/per-cpu-soa-pipeline/src/soa_pool.rs, title: 'Column per-CPU SoaTilePool with caller-configured SoaColumnSpec promoted columns, unified flat typed extra (List<Struct<key_sym: Dictionary(UInt16, Utf8), val: Utf8, tag: UInt8>>), lazy CPU slots, exact CapacityMode::Capped / Uncapped, unwind-safe checkout, TileOriginMismatch origin binding, single-owner available_write_tiles, and headroom_batch_tap' }
+  - { resource: /experiments/per-cpu-soa-pipeline/src/frontends.rs, title: 'Column lossless typed-field mismatch routing into unified typed extra, compile-time ExtraPolicy (LosslessTypedExtra / DropUnknowns), and record_follows_from support' }
   - { resource: /experiments/per-cpu-soa-pipeline/src/flight_recorder.rs, title: 'Column SoaFlightRecorder with opt-in with_pool_trigger_sweep, unresolved incident parent resolution across publication orders, with_max_tile_age, with_pool_write_headroom, and spawn' }
 ---
 
@@ -39,13 +40,16 @@ checks** against both embedded assemblies:
 2. **Column Assembly**: [`experiments/per-cpu-soa-pipeline`](../per-cpu-soa-pipeline/README.md)
 
 No shared internal batch type is forced and **no producer-side dictionaries are
-borrowed**. Each assembly emits its native Arrow `RecordBatch`es, which
-[`src/model.rs`](src/model.rs) decodes independently (`normalize_row_batches` /
-`try_normalize_row_batches` with zero `SymbolDict` parameter;
-`normalize_column_batches` with full `\uXXXX` JSON unescaping) into
-`NormalizedObservation` with ordered field occurrence vectors
-(`Vec<(String, TypedValue)>`) and verifies via `verify_completeness` and the
-hardened order-independent `verify_symbolic_completeness`.
+borrowed**. Each assembly emits its native Arrow `RecordBatch`es sharing the
+unified self-contained flat typed `extra` schema
+(`List<Struct<key_sym: Dictionary(UInt16, Utf8), val: Utf8, tag: UInt8>>`),
+which [`src/model.rs`](src/model.rs) decodes independently via one shared
+producer-free `trace_arrow::decode_extra_row` + `ExtraValueTag` path
+(`try_normalize_row_batches` / `try_normalize_column_batches`, with zero
+`SymbolDict` parameter and zero JSON parsing) into `NormalizedObservation` with
+ordered field occurrence vectors (`Vec<(String, TypedValue)>`) and verifies via
+`verify_completeness` and the hardened order-independent
+`verify_symbolic_completeness`.
 
 ## `toolkit-review0` Resolution Summary (Steps 1–5)
 
@@ -53,8 +57,8 @@ hardened order-independent `verify_symbolic_completeness`.
 |---|---|
 | **§1 Progress, finality & portability** (Steps 1, 2, 4: `f93a8ffc`, `81317dc5`, `0a00c866`) | `trace-cpu-hint` tests honor `Cpus_allowed_list` and `rseq` fallback; Row fixes spill rollover retirement, closed-stripe CAS, reader abort vs seal, and driver panic/shutdown handling; Column closes admission with offer-gate fencing, unwind-safe `CheckedOutTile`, and credit-waiter partial publication. |
 | **§2 Single-owner headroom & Ex2 pacing/barrier transparency** (Steps 4–5) | Column `with_pool_write_headroom(1)` + `headroom_batch_tap(pool, 1, ...)` share `SoaTilePool::available_write_tiles()` as single ground truth — all 3 combined 3-tile retention cases (`nothing` / `first lease` / `cloned column with lease dropped`) now achieve **`2` triggers and `0` drops** in Ex4d. Ex2 now uses explicit `Arc<Barrier>` gates proving the optional worker is actively holding its batch/lease at the sample instant, and runs **both** `paced (20ms yield)` (`5,120` rows, `0` drops) and `unpaced (tight loop)` (`3,072` rows, `2,048` drops) Observability controls transparently. |
-| **§3 Interpretation travels with the bytes** (Steps 3–5: `cf0537be`, `0a00c866`, Step 5) | Row `ArrowProcessor` embeds `Dictionary(UInt16, Utf8)` + `ExtraValueTag` directly in `extra` (`decode_extra_row`); `normalize_row_batches` takes **zero `SymbolDict`**, cross-producer symbol-0 collisions (`cost` vs `count`) decode cleanly after both producers drop, and bare `UInt16` `extra.key_sym` fails with `Err(DecodeError::MissingExtraDictionary)`. Ex3c Row `status:u64` schema now passes with **`0` mismatches** (`status = I64(-3)`, `custom_neg = I64(-99)`, typed `status` column `NULL`). Column binds tiles to `pool_id` (`TileOriginMismatch`) and derives sweep/headroom from the recorder's own pool. |
-| **§4 Hardened completeness, control-char fidelity & all 3 publication orders** (Steps 4–5) | Added `SymbolicExpected` / `ExpectedLink::{None, Span(&'static str)}` / `verify_symbolic_completeness` tracking `wrong_parent_links`, `missing_fields`, and `unexpected_fields` over ordered `Vec<(String, TypedValue)>`. Column JSON escapes & unescapes `\u00XX` control chars (`a\u{0001}b`) losslessly. Ex4a verifies `with_pool_trigger_sweep()` across all **3** publication orders (`process_before_close`, `close_first`, `rotate_zero_age_first`) — all export `3,074` rows with parent `Open` and **`0` broken links**. |
+| **§3 Interpretation travels with the bytes** (Steps 3–5 + unified Column `extra`) | Both Row (`ArrowProcessor`) and Column (`SoaTilePool`) embed `Dictionary(UInt16, Utf8)` + `ExtraValueTag` directly in `extra` (`decode_extra_row`); both normalizers share one producer-free decoder with **zero `SymbolDict`** and zero JSON parsing, cross-producer symbol-0 collisions (`cost` vs `count`) decode cleanly after both producers drop, and bare `UInt16` `extra.key_sym` fails with `Err(DecodeError::MissingExtraDictionary)`. Ex3c now passes with **`0` mismatches** on both Row (`status:u64`) and Column, preserving `status = I64(-3)`, `custom_neg = I64(-99)`, AND distinct positive `pos = I64(3)` vs `cnt = U64(3)` identically. Column binds tiles to `pool_id` (`TileOriginMismatch`) and derives sweep/headroom from the recorder's own pool. |
+| **§4 Hardened completeness, control-char fidelity & all 3 publication orders** (Steps 4–5 + unified Column `extra`) | Added `SymbolicExpected` / `ExpectedLink::{None, Span(&'static str)}` / `verify_symbolic_completeness` tracking `wrong_parent_links`, `missing_fields`, and `unexpected_fields` over ordered `Vec<(String, TypedValue)>`. Both Row and Column store control chars (`a\u{0001}b`) verbatim as raw UTF-8 in `extra.val` with zero JSON escaping/unescaping. Ex4a verifies `with_pool_trigger_sweep()` across all **3** publication orders (`process_before_close`, `close_first`, `rotate_zero_age_first`) — all export `3,074` rows with parent `Open` and **`0` broken links**. |
 | **Suggested Next Turn — Exercise 5 Independent Post-Producer-Death Reader** (Step 5 + `863eec60` + `RingweaveSubscriber`) | Opens `req_a` + `req_b`, records `req_b.follows_from(&req_a)`, moves `req_a` to another OS worker/CPU (`Cpus_allowed_list`), updates `stage` twice (`parsed`, `routed`), emits quiet `ERROR` with `status = -3_i64` and `payload = "a\u{0001}b"`, **explicitly drops all producers/pools/drivers/subscribers/`ArrowProcessor`s BEFORE decoding**, and proves all 3 negative verifier controls fail cleanly (substituted & cleared `0` parent, omitted & unexpected field, bare-`UInt16` missing dictionary). **Row (`TracingLayer + Registry`), graduated Row (`RingweaveSubscriber`, zero-`Registry`), AND Column all pass the full 8/8 contract** (`follows_from = true`, `missing_events = 0`, `wrong_parent_links = 0`). |
 
 ## Current Scorecard (Release Run)
@@ -71,7 +75,7 @@ Observed on Linux x86-64 (Ex1 spread `[0, 1, 2, 3]`, Ex4 migration
 | **Ex2** Slow optional export / pinned `ArrayRef` (50 ms, barrier-verified) | `FanOut` **BLOCKS** (`0` rows, `50.4 ms`); **`NonBlockingTap`**: PASS (`1984` rows, `0.04 ms`, `barrier-held=true`, `8/8` blocks free); **`BatchTap`**: PASS (`31 b / 1984 r`, `0.03 ms`, `barrier-held=true`, `8/8` blocks free) | `Capped(4)` unguarded: `1` pin=`185 KiB` (progress `5120`); `4` pins exhaust (`52.1 ms` Auth / `2048` Obs drops); Uncapped: PASS (`2048 r`, `0.02 ms`); **`Capped(4)` + `headroom_batch_tap(2)`**: Auth PASS (`5120 r`, `1.03 ms`, `0` drops) / Obs paced (20ms yield) PASS (`5120 r`, `1.09 ms`, `0` drops) / Obs unpaced (tight loop) FAIL (`3072 r`, `0.02 ms`, `2048` drops) |
 | **Ex3a** Stalled required consumer (30 ms, capped `Authoritative`) | PASS (blocked `30.4 ms`, `1024/1024`, `0` drops) | PASS (blocked `30.8 ms`, `4096/4096`, `0` drops) |
 | **Ex3b** >1,024-block backlog stress (20,000 rows + spill, reader stopped) | Capped `max=1024`: FAIL (`16384/20000`, `3616` drops); Uncapped: PASS (`20000/20000`, `0` drops, `1250` blocks / `2` segs, wave2 reuse=`Some(true)`) | Capped `max=2048`: PASS (`20000/20000`, `0` drops, `20` tiles); Uncapped `new_uncapped(4, 2)`: PASS (`20000/20000`, `0` drops, `20` tiles / `3708 KiB`, wave2 reuse=`Some(true)`) |
-| **Ex3c** Strict typed value fidelity (`status = -3_i64`, `custom_neg = -99_i64`, producer-free) | PASS w/ `i64` schema (`0` mismatches); PASS w/ `status:u64` schema (`0` mismatches; typed `status` NULL=`Some(true)`, `status=Some(I64(-3))` & `custom_neg=Some(I64(-99))` lossless via `ExtraValueTag`) | PASS (`0` mismatches; typed `status` NULL=`Some(true)`, `status=Some(I64(-3))` & `custom_neg=Some(I64(-99))` lossless in `extra`) |
+| **Ex3c** Strict typed value fidelity (`status = -3_i64`, `custom_neg = -99_i64`, `pos = 3_i64` vs `cnt = 3_u64`, producer-free) | PASS w/ `i64` schema (`0` mismatches); PASS w/ `status:u64` schema (`0` mismatches; typed `status` NULL=`Some(true)`, `status=Some(I64(-3))`, `pos=Some(I64(3))`, `cnt=Some(U64(3))` lossless via `ExtraValueTag`) | PASS (`0` mismatches; typed `status` NULL=`Some(true)`, `status=Some(I64(-3))`, `pos=Some(I64(3))`, `cnt=Some(U64(3))` lossless via unified `ExtraValueTag`) |
 | **Ex4a** Two-CPU quiet-lane migration (complete recording) | PASS (`3074/3074`, `open=true`, `err=true`, `close=true`, `broken=0`) | PASS (`3074/3074`, `open=true`, `err=true`, `close=true`, `broken=0`) |
 | **Ex4a** Two-CPU quiet-lane migration (triggered, all 3 publication orders) | PASS (exported `3072`, error parent `found=true`, `broken=0`) | Default: PASS (`broken=0`, late-resolved=`1`); Flush-on-move: PASS; **`with_pool_trigger_sweep()` all 3 orders**: PASS (`process_before_close=PASS`, `close_first=PASS`, `rotate_zero_age_first=PASS`; all `0` broken links) |
 | **Ex4b** Lone `ERROR` visibility without explicit flush (50 ms window) | Default (`max_batch_age=None`): Transport PASS (`Some(9) us`), Arrow[64] FAIL; Opt-in (`max_batch_age=10ms`): Arrow[64] PASS (`Some(10347) us`, `1` row) | Default (no `max_tile_age`): FAIL; Opt-in (`max_tile_age=10ms`): PASS (`Some(10144) us`, `1` row) |
@@ -123,11 +127,11 @@ Observed on Linux x86-64 (Ex1 spread `[0, 1, 2, 3]`, Ex4 migration
 | 3b Bounded control (+spill) | Column (capped `max=2048`, `1024`-row tiles) | `20` tiles | `3707 KiB` | `20000/20000` | `0` | true | PASS |
 | 3b Uncapped stress (+spill) | Column (`new_uncapped(4, 2)`, `1024`-row tiles) | `20` tiles | `3708 KiB` | `20000/20000` | `0` | true (wave2 reuse=`Some(true)`) | PASS |
 
-#### 3c — Typed Value Fidelity (`status = -3_i64, latency_us = 42_u64, ok = true, custom_neg = -99_i64, route = "/checkout"`)
+#### 3c — Typed Value Fidelity (`status = -3_i64, latency_us = 42_u64, ok = true, custom_neg = -99_i64, pos = 3_i64, cnt = 3_u64, route = "/checkout"`)
 
-- **Column (`SoaTracingSubscriber`):** **PASS (`0` mismatches)** — typed `UInt64` `status` column stays `NULL` (`Some(true)`), while `extra` JSON preserves exact `I64(-3)` and `I64(-99)`.
-- **Row (`ArrowProcessor` `status:u64` schema):** **PASS (`0` mismatches)** — self-contained `extra` (`Dictionary(UInt16, Utf8)` + `ExtraValueTag::I64`) preserves exact `I64(-3)` and `I64(-99)` with zero `SymbolDict`, while typed `UInt64` `status` column stays `NULL` (`Some(true)`).
-- **Row (`ArrowProcessor` `i64`-typed schema):** **PASS (`0` mismatches)** — typed `Int64` `status` column populated directly (`typed_status_col_null = Some(false)`).
+- **Column (`SoaTracingSubscriber`):** **PASS (`0` mismatches)** — typed `UInt64` `status` column stays `NULL` (`Some(true)`), while unified flat typed `extra` (`Dictionary(UInt16, Utf8)` + `ExtraValueTag`) preserves exact `I64(-3)`, `I64(-99)`, `pos = I64(3)`, and `cnt = U64(3)` with zero JSON serialization or parsing.
+- **Row (`ArrowProcessor` `status:u64` schema):** **PASS (`0` mismatches)** — self-contained `extra` (`Dictionary(UInt16, Utf8)` + `ExtraValueTag`) preserves exact `I64(-3)`, `I64(-99)`, `pos = I64(3)`, and `cnt = U64(3)` with zero `SymbolDict`, while typed `UInt64` `status` column stays `NULL` (`Some(true)`).
+- **Row (`ArrowProcessor` `i64`-typed schema):** **PASS (`0` mismatches)** — typed `Int64` `status` column populated directly (`typed_status_col_null = Some(false)`), with `pos = I64(3)` and `cnt = U64(3)` preserved distinctly in `extra`.
 
 ### Exercise 4 — Two-CPU Quiet-Lane Migration, Lone `ERROR`, Headroom, and Forced Gap
 
@@ -182,8 +186,8 @@ Observed on Linux x86-64 (Ex1 spread `[0, 1, 2, 3]`, Ex4 migration
 | **1b. Cleared parent** (`req_a` error -> `0`) | PASS (`complete=false`, `wrong_parent_links=1`) | PASS (`complete=false`, `wrong_parent_links=1`) | PASS (`complete=false`, `wrong_parent_links=1`) |
 | **2a. Omitted field** (drop `payload` on error) | PASS (`complete=false`, `missing_fields=1`) | PASS (`complete=false`, `missing_fields=1`) | PASS (`complete=false`, `missing_fields=1`) |
 | **2b. Unexpected field** (inject `injected=999`) | PASS (`complete=false`, `unexpected_fields=1`) | PASS (`complete=false`, `unexpected_fields=1`) | PASS (`complete=false`, `unexpected_fields=1`) |
-| **3. Missing / unbound `extra` dictionary** (bare `UInt16`) | PASS (`Err(DecodeError::MissingExtraDictionary)`) | PASS (shared `ArrowProcessor` schema) | N/A (Column uses self-contained JSON string) |
-| **Cross-producer symbol 0 isolation** (`cost` vs `count`, both dropped) | PASS | PASS (shared `ArrowProcessor` schema) | N/A (Column uses string keys in JSON) |
+| **3. Missing / unbound `extra` dictionary** (bare `UInt16`) | PASS (`Err(DecodeError::MissingExtraDictionary)`) | PASS (shared `ArrowProcessor` schema) | PASS (shared unified `extra` decoder) |
+| **Cross-producer symbol 0 isolation** (`cost` vs `count`, both dropped) | PASS | PASS (shared `ArrowProcessor` schema) | PASS (shared self-contained `Dictionary(UInt16, Utf8)` `extra`) |
 
 ## Reproduction (Offline)
 

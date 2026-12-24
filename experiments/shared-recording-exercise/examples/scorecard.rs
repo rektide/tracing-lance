@@ -151,19 +151,21 @@ fn main() {
         sc.ex3.uncapped_col.second_wave_reused_cleanly,
     );
     println!(
-        "| **Ex3c** Strict typed value fidelity (`status = -3_i64`, `custom_neg = -99_i64`, producer-free) | {} w/ `i64` schema ({} mismatches); {} w/ `status:u64` schema ({} mismatches; typed `status` NULL={:?}, `status={:?}` & `custom_neg={:?}` lossless via `ExtraValueTag`) | {} ({} mismatches; typed `status` NULL={:?}, `status={:?}` & `custom_neg={:?}` lossless in `extra`) |",
+        "| **Ex3c** Strict typed value fidelity (`status = -3_i64`, `custom_neg = -99_i64`, `pos = 3_i64` vs `cnt = 3_u64`, producer-free) | {} w/ `i64` schema ({} mismatches); {} w/ `status:u64` schema ({} mismatches; typed `status` NULL={:?}, `status={:?}`, `pos={:?}`, `cnt={:?}` lossless via `ExtraValueTag`) | {} ({} mismatches; typed `status` NULL={:?}, `status={:?}`, `pos={:?}`, `cnt={:?}` lossless via unified `ExtraValueTag`) |",
         pass_fail(sc.ex3.fidelity_row_lossless_schema.completeness.complete),
         sc.ex3.fidelity_row_lossless_schema.completeness.field_mismatches,
         pass_fail(sc.ex3.fidelity_row_matching_soa_schema.completeness.complete),
         sc.ex3.fidelity_row_matching_soa_schema.completeness.field_mismatches,
         sc.ex3.fidelity_row_matching_soa_schema.typed_status_col_null,
         sc.ex3.fidelity_row_matching_soa_schema.field("status"),
-        sc.ex3.fidelity_row_matching_soa_schema.field("custom_neg"),
+        sc.ex3.fidelity_row_matching_soa_schema.field("pos"),
+        sc.ex3.fidelity_row_matching_soa_schema.field("cnt"),
         pass_fail(sc.ex3.fidelity_col.completeness.complete),
         sc.ex3.fidelity_col.completeness.field_mismatches,
         sc.ex3.fidelity_col.typed_status_col_null,
         sc.ex3.fidelity_col.field("status"),
-        sc.ex3.fidelity_col.field("custom_neg"),
+        sc.ex3.fidelity_col.field("pos"),
+        sc.ex3.fidelity_col.field("cnt"),
     );
     println!(
         "| **Ex4a** Two-CPU quiet-lane migration (complete recording) | {} ({}/3074, open={}, err={}, close={}, broken={}) | {} ({}/3074, open={}, err={}, close={}, broken={}) |",
@@ -500,7 +502,7 @@ fn main() {
     );
 
     println!();
-    println!("### 3c — Typed Value Fidelity (`status = -3_i64, latency_us = 42_u64, ok = true, custom_neg = -99_i64, route = \"/checkout\"`)");
+    println!("### 3c — Typed Value Fidelity (`status = -3_i64, latency_us = 42_u64, ok = true, custom_neg = -99_i64, pos = 3_i64, cnt = 3_u64, route = \"/checkout\"`)");
     println!();
     for f in [
         &sc.ex3.fidelity_col,
@@ -508,13 +510,15 @@ fn main() {
         &sc.ex3.fidelity_row_lossless_schema,
     ] {
         println!(
-            "- **{}**: {} (`mismatches = {}`, `typed_status_col_null = {:?}`, `status = {:?}`, `custom_neg = {:?}`)",
+            "- **{}**: {} (`mismatches = {}`, `typed_status_col_null = {:?}`, `status = {:?}`, `custom_neg = {:?}`, `pos = {:?}`, `cnt = {:?}`)",
             f.assembly,
             pass_fail(f.completeness.complete),
             f.completeness.field_mismatches,
             f.typed_status_col_null,
             f.field("status"),
             f.field("custom_neg"),
+            f.field("pos"),
+            f.field("cnt"),
         );
         for d in &f.completeness.mismatch_details {
             println!("  - `{d}`");
@@ -703,13 +707,15 @@ fn main() {
         np.unexpected_field_col.unexpected_fields,
     );
     println!(
-        "| **3. Missing / unbound `extra` dictionary** (bare `UInt16`) | {} (`{}`) | {} (shared `ArrowProcessor` schema) | N/A (Column uses self-contained JSON string) |",
+        "| **3. Missing / unbound `extra` dictionary** (bare `UInt16`) | {} (`{}`) | {} (shared `ArrowProcessor` schema) | {} (shared unified `extra` decoder) |",
         pass_fail(np.missing_dictionary_rejected),
         np.missing_dictionary_error,
         pass_fail(np.missing_dictionary_rejected),
+        pass_fail(np.missing_dictionary_rejected),
     );
     println!(
-        "| **Cross-producer symbol 0 isolation** (`cost` vs `count`, both dropped) | {} | {} (shared `ArrowProcessor` schema) | N/A (Column uses string keys in JSON) |",
+        "| **Cross-producer symbol 0 isolation** (`cost` vs `count`, both dropped) | {} | {} (shared `ArrowProcessor` schema) | {} (shared self-contained `Dictionary(UInt16, Utf8)` `extra`) |",
+        pass_fail(np.cross_producer_symbol_isolation_ok),
         pass_fail(np.cross_producer_symbol_isolation_ok),
         pass_fail(np.cross_producer_symbol_isolation_ok),
     );

@@ -2040,6 +2040,8 @@ fn fidelity_expected() -> Vec<ExpectedObservation> {
             ("latency_us".to_owned(), TypedValue::U64(42)),
             ("ok".to_owned(), TypedValue::Bool(true)),
             ("custom_neg".to_owned(), TypedValue::I64(-99)),
+            ("pos".to_owned(), TypedValue::I64(3)),
+            ("cnt".to_owned(), TypedValue::U64(3)),
             ("route".to_owned(), TypedValue::Str("/checkout".to_owned())),
         ],
     }]
@@ -2052,6 +2054,8 @@ fn emit_fidelity_event() {
         latency_us = 42_u64,
         ok = true,
         custom_neg = -99_i64,
+        pos = 3_i64,
+        cnt = 3_u64,
         route = "/checkout"
     );
 }

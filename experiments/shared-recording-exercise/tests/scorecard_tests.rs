@@ -11,8 +11,11 @@
 
 use arrow_array::{
     ArrayRef, BooleanArray, DictionaryArray, RecordBatch, StringArray, UInt8Array, UInt16Array,
-    UInt64Array, types::UInt16Type,
+    UInt64Array,
+    builder::{ListBuilder, StringBuilder, StringDictionaryBuilder, StructBuilder, UInt8Builder},
+    types::UInt16Type,
 };
+use arrow_schema::{DataType, Field, Fields};
 use per_cpu_soa_pipeline::soa_schema;
 use shared_recording_exercise::{
     exercises::{
@@ -24,6 +27,7 @@ use shared_recording_exercise::{
     },
 };
 use std::sync::Arc;
+use trace_arrow::ExtraValueTag;
 
 #[test]
 fn exercise_1_burst_spread_vs_single_cpu() {
@@ -344,8 +348,9 @@ fn exercise_3_stalled_required_consumer_and_value_fidelity() {
     assert!(r.uncapped_col.completeness.complete);
 
     // 3c: Strict typed value fidelity!
-    // Column preserves negative `status = -3_i64` losslessly in `extra` JSON
-    // while leaving the typed `UInt64` `status` column NULL.
+    // Column preserves negative `status = -3_i64` AND distinct positive `pos = 3_i64`
+    // vs `cnt = 3_u64` losslessly in the unified typed `extra` column while leaving
+    // the typed `UInt64` `status` column NULL.
     assert!(r.fidelity_col.completeness.complete);
     assert_eq!(r.fidelity_col.completeness.field_mismatches, 0);
     assert_eq!(r.fidelity_col.typed_status_col_null, Some(true));
@@ -354,11 +359,11 @@ fn exercise_3_stalled_required_consumer_and_value_fidelity() {
         r.fidelity_col.field("custom_neg"),
         Some(&TypedValue::I64(-99))
     );
+    assert_eq!(r.fidelity_col.field("pos"), Some(&TypedValue::I64(3)));
+    assert_eq!(r.fidelity_col.field("cnt"), Some(&TypedValue::U64(3)));
 
-    // Row with `status: u64` schema now ALSO passes with 0 mismatches!
-    // Mismatched `status = -3_i64` and unknown `custom_neg = -99_i64` route into
-    // self-contained `extra` with `ExtraValueTag::I64` and decode losslessly without
-    // any `SymbolDict` while keeping the typed `UInt64` `status` column NULL.
+    // Row with `status: u64` schema ALSO passes with 0 mismatches and identical
+    // `I64(3)` vs `U64(3)` fidelity via the shared `ExtraValueTag` decoder!
     assert!(r.fidelity_row_matching_soa_schema.completeness.complete);
     assert_eq!(
         r.fidelity_row_matching_soa_schema
@@ -378,8 +383,16 @@ fn exercise_3_stalled_required_consumer_and_value_fidelity() {
         r.fidelity_row_matching_soa_schema.field("custom_neg"),
         Some(&TypedValue::I64(-99))
     );
+    assert_eq!(
+        r.fidelity_row_matching_soa_schema.field("pos"),
+        Some(&TypedValue::I64(3))
+    );
+    assert_eq!(
+        r.fidelity_row_matching_soa_schema.field("cnt"),
+        Some(&TypedValue::U64(3))
+    );
 
-    // Row with `i64`-typed schema also recovers all 5 fields losslessly.
+    // Row with `i64`-typed schema also recovers all 7 fields losslessly.
     assert!(r.fidelity_row_lossless_schema.completeness.complete);
     assert_eq!(
         r.fidelity_row_lossless_schema.completeness.field_mismatches,
@@ -392,6 +405,14 @@ fn exercise_3_stalled_required_consumer_and_value_fidelity() {
     assert_eq!(
         r.fidelity_row_lossless_schema.field("custom_neg"),
         Some(&TypedValue::I64(-99))
+    );
+    assert_eq!(
+        r.fidelity_row_lossless_schema.field("pos"),
+        Some(&TypedValue::I64(3))
+    );
+    assert_eq!(
+        r.fidelity_row_lossless_schema.field("cnt"),
+        Some(&TypedValue::U64(3))
     );
 }
 
@@ -677,12 +698,59 @@ fn exercise_5_independent_post_producer_death_reader_and_negative_proofs() {
 }
 
 #[test]
-fn repeated_field_occurrences_and_json_control_escapes_preserved() {
+fn repeated_field_occurrences_control_chars_and_i64_vs_u64_preserved() {
     let callsite = DictionaryArray::<UInt16Type>::try_new(
         UInt16Array::from(vec![0u16]),
         Arc::new(StringArray::from(vec!["acme::evt"])),
     )
     .expect("valid callsite dict");
+
+    let extra_struct_fields = Fields::from(vec![
+        Field::new(
+            "key_sym",
+            DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8)),
+            false,
+        ),
+        Field::new("val", DataType::Utf8, false),
+        Field::new("tag", DataType::UInt8, false),
+    ]);
+    let extra_item_field = Arc::new(Field::new(
+        "item",
+        DataType::Struct(extra_struct_fields.clone()),
+        true,
+    ));
+    let struct_builder = StructBuilder::new(
+        extra_struct_fields,
+        vec![
+            Box::new(StringDictionaryBuilder::<UInt16Type>::new()),
+            Box::new(StringBuilder::new()),
+            Box::new(UInt8Builder::new()),
+        ],
+    );
+    let mut list_builder = ListBuilder::new(struct_builder).with_field(extra_item_field);
+    {
+        let sb = list_builder.values();
+        for (k, v, tag) in [
+            ("tag", "v1", ExtraValueTag::Utf8),
+            ("ctrl", "a\u{0001}b\u{0000}c\u{001f}d", ExtraValueTag::Utf8),
+            ("tag", "v2", ExtraValueTag::Utf8),
+            ("pos", "3", ExtraValueTag::I64),
+            ("cnt", "3", ExtraValueTag::U64),
+        ] {
+            sb.field_builder::<StringDictionaryBuilder<UInt16Type>>(0)
+                .unwrap()
+                .append_value(k);
+            sb.field_builder::<StringBuilder>(1)
+                .unwrap()
+                .append_value(v);
+            sb.field_builder::<UInt8Builder>(2)
+                .unwrap()
+                .append_value(tag as u8);
+            sb.append(true);
+        }
+    }
+    list_builder.append(true);
+    let extra_list = list_builder.finish();
 
     let batch = RecordBatch::try_new(
         soa_schema(),
@@ -698,9 +766,7 @@ fn repeated_field_occurrences_and_json_control_escapes_preserved() {
             Arc::new(BooleanArray::from(vec![None::<bool>])) as ArrayRef,
             Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef,
             Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef,
-            Arc::new(StringArray::from(vec![Some(
-                r#"{"tag":"v1","ctrl":"a\u0001b\u0000c\u001fd","tag":"v2"}"#,
-            )])) as ArrayRef,
+            Arc::new(extra_list) as ArrayRef,
         ],
     )
     .expect("valid column batch");
@@ -716,6 +782,8 @@ fn repeated_field_occurrences_and_json_control_escapes_preserved() {
                 TypedValue::Str("a\u{0001}b\u{0000}c\u{001f}d".to_owned())
             ),
             ("tag".to_owned(), TypedValue::Str("v2".to_owned())),
+            ("pos".to_owned(), TypedValue::I64(3)),
+            ("cnt".to_owned(), TypedValue::U64(3)),
         ]
     );
     assert_eq!(
@@ -725,6 +793,8 @@ fn repeated_field_occurrences_and_json_control_escapes_preserved() {
             &TypedValue::Str("v2".to_owned())
         ]
     );
+    assert_eq!(obs[0].field("pos"), Some(&TypedValue::I64(3)));
+    assert_eq!(obs[0].field("cnt"), Some(&TypedValue::U64(3)));
 
     let expected_exact = vec![SymbolicExpected {
         sym_id: None,
@@ -741,6 +811,8 @@ fn repeated_field_occurrences_and_json_control_escapes_preserved() {
                 TypedValue::Str("a\u{0001}b\u{0000}c\u{001f}d".to_owned()),
             ),
             ("tag".to_owned(), TypedValue::Str("v2".to_owned())),
+            ("pos".to_owned(), TypedValue::I64(3)),
+            ("cnt".to_owned(), TypedValue::U64(3)),
         ],
         reject_unexpected_fields: true,
     }];
@@ -748,7 +820,7 @@ fn repeated_field_occurrences_and_json_control_escapes_preserved() {
 
     // Dropping the second repeated `tag` occurrence MUST fail with `missing_fields == 1`.
     let mut missing_dup = obs.clone();
-    missing_dup[0].fields.pop();
+    missing_dup[0].fields.remove(2);
     let rep_missing = verify_symbolic_completeness(&expected_exact, &missing_dup, 0);
     assert!(!rep_missing.complete);
     assert_eq!(rep_missing.missing_fields, 1);

@@ -276,15 +276,16 @@ fn decode_tagged_extra_value(
     }
 }
 
-/// Fallible, producer-free normalizer for Row (`trace-arrow::ArrowProcessor`)
-/// Arrow `RecordBatch`es.
+/// Fallible, producer-free normalizer for self-contained Arrow `RecordBatch`es
+/// produced by either the Row (`trace-arrow::ArrowProcessor`) or Column
+/// (`per-cpu-soa-pipeline`) assembly.
 ///
-/// Requires NO `SymbolDict` or `ArrowProcessor`: decodes `extra` strictly from
-/// each batch's self-contained `Dictionary(UInt16, Utf8)` + `ExtraValueTag`
-/// via [`trace_arrow::decode_extra_row`]. Returns
+/// Requires NO `SymbolDict`, `ArrowProcessor`, or `SoaTilePool`: decodes `extra`
+/// strictly from each batch's self-contained `Dictionary(UInt16, Utf8)` +
+/// `ExtraValueTag` via [`trace_arrow::decode_extra_row`]. Returns
 /// [`DecodeError::MissingExtraDictionary`] if `extra.key_sym` is bare `UInt16`
 /// (or non-dictionary).
-pub fn try_normalize_row_batches(
+fn try_normalize_batches(
     batches: &[RecordBatch],
 ) -> Result<Vec<NormalizedObservation>, DecodeError> {
     let mut out = Vec::new();
@@ -515,6 +516,20 @@ pub fn try_normalize_row_batches(
     Ok(out)
 }
 
+/// Fallible, producer-free normalizer for Row (`trace-arrow::ArrowProcessor`)
+/// Arrow `RecordBatch`es.
+///
+/// Requires NO `SymbolDict` or `ArrowProcessor`: decodes `extra` strictly from
+/// each batch's self-contained `Dictionary(UInt16, Utf8)` + `ExtraValueTag`
+/// via [`trace_arrow::decode_extra_row`]. Returns
+/// [`DecodeError::MissingExtraDictionary`] if `extra.key_sym` is bare `UInt16`
+/// (or non-dictionary).
+pub fn try_normalize_row_batches(
+    batches: &[RecordBatch],
+) -> Result<Vec<NormalizedObservation>, DecodeError> {
+    try_normalize_batches(batches)
+}
+
 /// Normalize Arrow `RecordBatch`es produced by the Row assembly
 /// (`trace-arrow::ArrowProcessor`) using ONLY the self-contained batches
 /// (zero producer or `SymbolDict` references).
@@ -522,291 +537,20 @@ pub fn normalize_row_batches(batches: &[RecordBatch]) -> Vec<NormalizedObservati
     try_normalize_row_batches(batches).expect("valid self-contained row RecordBatches")
 }
 
+/// Fallible, producer-free normalizer for Column (`per-cpu-soa-pipeline`)
+/// Arrow `RecordBatch`es using the exact same `trace_arrow::decode_extra_row` +
+/// `ExtraValueTag` decoder as Row.
+pub fn try_normalize_column_batches(
+    batches: &[RecordBatch],
+) -> Result<Vec<NormalizedObservation>, DecodeError> {
+    try_normalize_batches(batches)
+}
+
 /// Normalize Arrow `RecordBatch`es produced by the Column assembly
-/// (`per-cpu-soa-pipeline`) using ONLY the exported batches.
+/// (`per-cpu-soa-pipeline`) using ONLY the exported batches via the shared
+/// `trace_arrow::decode_extra_row` + `ExtraValueTag` path.
 pub fn normalize_column_batches(batches: &[RecordBatch]) -> Vec<NormalizedObservation> {
-    let mut out = Vec::new();
-    for batch in batches {
-        let stamps = batch
-            .column_by_name("stamp")
-            .expect("column batch has stamp")
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .expect("stamp is UInt64");
-        let relateds = batch
-            .column_by_name("related")
-            .expect("column batch has related")
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .expect("related is UInt64");
-        let kinds = batch
-            .column_by_name("kind")
-            .expect("column batch has kind")
-            .as_any()
-            .downcast_ref::<UInt8Array>()
-            .expect("kind is UInt8");
-        let levels = batch
-            .column_by_name("level")
-            .expect("column batch has level")
-            .as_any()
-            .downcast_ref::<UInt8Array>()
-            .expect("level is UInt8");
-        let callsite_dict = batch
-            .column_by_name("callsite")
-            .expect("column batch has callsite")
-            .as_any()
-            .downcast_ref::<DictionaryArray<UInt16Type>>()
-            .expect("callsite is Dictionary<UInt16, Utf8>");
-        let callsite_vals = callsite_dict
-            .values()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("callsite dict values are Utf8");
-
-        let status = batch
-            .column_by_name("status")
-            .expect("column batch has status")
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .expect("status is UInt64");
-        let latency_us = batch
-            .column_by_name("latency_us")
-            .expect("column batch has latency_us")
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .expect("latency_us is UInt64");
-        let ok = batch
-            .column_by_name("ok")
-            .expect("column batch has ok")
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .expect("ok is Boolean");
-        let route = batch
-            .column_by_name("route")
-            .expect("column batch has route")
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("route is Utf8");
-        let user = batch
-            .column_by_name("user")
-            .expect("column batch has user")
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("user is Utf8");
-        let extra = batch
-            .column_by_name("extra")
-            .expect("column batch has extra")
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("extra is Utf8");
-
-        for row in 0..batch.num_rows() {
-            let cs_key = usize::from(callsite_dict.keys().value(row));
-            let (target, name) = split_callsite(callsite_vals.value(cs_key));
-            let mut fields = Vec::new();
-
-            if !status.is_null(row) {
-                fields.push(("status".to_owned(), TypedValue::U64(status.value(row))));
-            }
-            if !latency_us.is_null(row) {
-                fields.push((
-                    "latency_us".to_owned(),
-                    TypedValue::U64(latency_us.value(row)),
-                ));
-            }
-            if !ok.is_null(row) {
-                fields.push(("ok".to_owned(), TypedValue::Bool(ok.value(row))));
-            }
-            if !route.is_null(row) {
-                fields.push((
-                    "route".to_owned(),
-                    TypedValue::Str(route.value(row).to_owned()),
-                ));
-            }
-            if !user.is_null(row) {
-                fields.push((
-                    "user".to_owned(),
-                    TypedValue::Str(user.value(row).to_owned()),
-                ));
-            }
-            if !extra.is_null(row) {
-                parse_flat_json_object(extra.value(row), &mut fields);
-            }
-
-            out.push(NormalizedObservation {
-                kind: NormalizedKind::from_u8(kinds.value(row)),
-                level: levels.value(row),
-                target,
-                name,
-                stamp: stamps.value(row),
-                related: relateds.value(row),
-                fields,
-            });
-        }
-    }
-    out
-}
-
-/// Minimal, zero-dependency, 100%-safe parser for `per-cpu-soa-pipeline`'s flat
-/// JSON `extra` column (`{"k":val,...}`), preserving repeated key occurrences
-/// in exact order and accurately unescaping `\uXXXX` control characters.
-fn parse_flat_json_object(input: &str, out: &mut Vec<(String, TypedValue)>) {
-    let bytes = input.as_bytes();
-    let mut i = 0;
-
-    let skip_ws = |idx: &mut usize| {
-        while *idx < bytes.len() && bytes[*idx].is_ascii_whitespace() {
-            *idx += 1;
-        }
-    };
-
-    skip_ws(&mut i);
-    if i >= bytes.len() || bytes[i] != b'{' {
-        return;
-    }
-    i += 1;
-
-    loop {
-        skip_ws(&mut i);
-        if i >= bytes.len() || bytes[i] == b'}' {
-            break;
-        }
-        let Some(key) = parse_json_string(bytes, &mut i) else {
-            break;
-        };
-        skip_ws(&mut i);
-        if i >= bytes.len() || bytes[i] != b':' {
-            break;
-        }
-        i += 1;
-        skip_ws(&mut i);
-        if i >= bytes.len() {
-            break;
-        }
-
-        let val = match bytes[i] {
-            b'"' => {
-                let Some(s) = parse_json_string(bytes, &mut i) else {
-                    break;
-                };
-                Some(TypedValue::Str(s))
-            }
-            b't' if input[i..].starts_with("true") => {
-                i += 4;
-                Some(TypedValue::Bool(true))
-            }
-            b'f' if input[i..].starts_with("false") => {
-                i += 5;
-                Some(TypedValue::Bool(false))
-            }
-            b'n' if input[i..].starts_with("null") => {
-                i += 4;
-                None
-            }
-            b'-' | b'0'..=b'9' => {
-                let start = i;
-                while i < bytes.len()
-                    && !matches!(bytes[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
-                {
-                    i += 1;
-                }
-                let raw = &input[start..i];
-                if raw.contains('.') || raw.contains('e') || raw.contains('E') {
-                    raw.parse::<f64>().ok().map(TypedValue::F64)
-                } else if raw.starts_with('-') {
-                    raw.parse::<i64>().ok().map(TypedValue::I64)
-                } else {
-                    raw.parse::<u64>().ok().map(TypedValue::U64)
-                }
-            }
-            _ => break,
-        };
-
-        if let Some(v) = val {
-            out.push((key, v));
-        }
-
-        skip_ws(&mut i);
-        if i < bytes.len() && bytes[i] == b',' {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-}
-
-fn parse_json_string(bytes: &[u8], i: &mut usize) -> Option<String> {
-    if *i >= bytes.len() || bytes[*i] != b'"' {
-        return None;
-    }
-    *i += 1;
-    let mut out = String::new();
-    while *i < bytes.len() {
-        let b = bytes[*i];
-        *i += 1;
-        match b {
-            b'"' => return Some(out),
-            b'\\' => {
-                if *i >= bytes.len() {
-                    return None;
-                }
-                let esc = bytes[*i];
-                *i += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000C}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        if *i + 4 > bytes.len() {
-                            return None;
-                        }
-                        let hex = std::str::from_utf8(&bytes[*i..*i + 4]).ok()?;
-                        let code = u16::from_str_radix(hex, 16).ok()?;
-                        *i += 4;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            if *i + 6 <= bytes.len()
-                                && bytes[*i] == b'\\'
-                                && bytes[*i + 1] == b'u'
-                            {
-                                let low_hex =
-                                    std::str::from_utf8(&bytes[*i + 2..*i + 6]).ok()?;
-                                let low = u16::from_str_radix(low_hex, 16).ok()?;
-                                if (0xDC00..=0xDFFF).contains(&low) {
-                                    *i += 6;
-                                    let cp = 0x10000
-                                        + (((u32::from(code) - 0xD800) << 10)
-                                            | (u32::from(low) - 0xDC00));
-                                    out.push(char::from_u32(cp)?);
-                                    continue;
-                                }
-                            }
-                            return None;
-                        }
-                        out.push(char::from_u32(u32::from(code))?);
-                    }
-                    other => out.push(other as char),
-                }
-            }
-            other => {
-                // Valid UTF-8 slice up to the next quote or backslash.
-                let start = *i - 1;
-                while *i < bytes.len() && bytes[*i] != b'"' && bytes[*i] != b'\\' {
-                    *i += 1;
-                }
-                if let Ok(chunk) = std::str::from_utf8(&bytes[start..*i]) {
-                    out.push_str(chunk);
-                } else {
-                    out.push(other as char);
-                }
-            }
-        }
-    }
-    None
+    try_normalize_column_batches(batches).expect("valid self-contained column RecordBatches")
 }
 
 /// Count parent/subject references (`related != 0`) whose `Open` stamp is absent
