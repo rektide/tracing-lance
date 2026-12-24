@@ -1599,6 +1599,104 @@ fn close_fences_in_flight_debug_formatter_and_rejects_post_close_writes() {
     drop(batches);
     assert_eq!(pool.in_flight_batches(), 0);
     assert_eq!(pool.free_tiles(), 4);
+
+    // Part 2: Fast-path second-row `Debug` formatter (holding `slot.tile` lock
+    // with NO rollover gate guard) must ALSO be fenced before consumer EOF!
+    {
+        let pool = SoaTilePool::new(1, 4, 4, DeliveryPolicy::Authoritative);
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let pool_writer = Arc::clone(&pool);
+        let entered_w = Arc::clone(&entered);
+        let release_w = Arc::clone(&release);
+        let writer_handle = thread::spawn(move || {
+            reset_thread_state();
+            let subscriber = SoaTracingSubscriber::new(pool_writer, NoClock, true);
+            let dispatch = dispatcher::Dispatch::new(subscriber);
+            let paused = PausedDebug {
+                entered: entered_w,
+                release: release_w,
+            };
+            dispatcher::with_default(&dispatch, || {
+                // Row 1 installs an active tile into slot 0 (cold path).
+                tracing::info!(status = 200_u64, detail = "row1-installed");
+                // Row 2 hits the fast path directly inside `slot[0].tile.try_lock()`!
+                tracing::info!(status = 201_u64, detail = ?paused);
+            });
+        });
+
+        {
+            let (mu, cv) = &*entered;
+            let mut inside = mu.lock().unwrap();
+            while !*inside {
+                inside = cv.wait(inside).unwrap();
+            }
+        }
+
+        let pool_closer = Arc::clone(&pool);
+        let close_handle = thread::spawn(move || {
+            pool_closer.flush_and_close();
+        });
+
+        while !pool.is_closed() {
+            thread::yield_now();
+        }
+
+        // Consumer MUST NOT observe EOF while fast-path `Debug` formatter holds `slot[0]`.
+        assert!(
+            matches!(
+                pool.recv_tile_timeout(Duration::from_millis(10)),
+                RecvTileResult::Timeout
+            ),
+            "EOF must not be signaled while a fast-path Debug formatter holds slot.tile"
+        );
+
+        // Post-close emit must refuse immediately with `Refusal::Closed`.
+        let direct_site = pool.register_direct_site("test::close_fast", "late", LEVEL_INFO);
+        let direct_res =
+            pool.emit_row(0, 1, 0, Kind::Event, LEVEL_INFO, direct_site, false, |w| {
+                w.set_status(409);
+            });
+        assert_eq!(direct_res, Err(Refusal::Closed));
+        assert_eq!(pool.dropped_events(), 1);
+
+        // Release fast-path `Debug` formatter.
+        {
+            let (mu, cv) = &*release;
+            *mu.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        writer_handle.join().expect("fast-path writer thread panicked");
+        close_handle.join().expect("fast-path closer thread panicked");
+
+        let mut converter =
+            SoaTileArrowConverter::new(Arc::clone(&pool), ClockCalibration::identity(0));
+        let mut batches = Vec::new();
+        while let Some(tile) = pool.recv_tile() {
+            batches.push(converter.convert(tile));
+        }
+        let rows = decode_batches(&batches);
+        assert_eq!(
+            rows.len(),
+            2,
+            "expected both installed row 1 and in-flight fast-path row 2 before EOF, got {rows:#?}"
+        );
+        assert_eq!(rows[0].status, Some(200));
+        assert_eq!(rows[1].status, Some(201));
+        assert_eq!(
+            rows[1].extra.as_deref(),
+            Some(r#"{"detail":"in-flight-ok"}"#)
+        );
+
+        pool.flush_all();
+        assert!(pool.try_recv_tile().is_none(), "no rows may appear after EOF");
+        assert!(pool.recv_tile().is_none(), "consumer must remain at EOF");
+
+        drop(batches);
+        assert_eq!(pool.in_flight_batches(), 0);
+        assert_eq!(pool.free_tiles(), 4);
+    }
 }
 
 #[test]
@@ -1785,6 +1883,103 @@ fn authoritative_backpressure_keeps_full_tiles_without_one_row_storm() {
     assert_eq!(pool.credit_waiter_count(), 0);
     assert_eq!(pool.free_tiles(), MAX_TILES);
     assert_eq!(pool.available_write_tiles(), MAX_TILES);
+
+    // Part 2: 16T fast zero-copy Arrow consumer under Capped(48) (Bench 3 shape)
+    // must keep batch count tight (~total_rows / 1024, NOT 2.1x-2.6x inflated).
+    {
+        const PRODUCERS_16: usize = 16;
+        const MAX_TILES_48: usize = 48;
+        const ROWS_PER_T: usize = 32_768; // 524,288 total rows = 512 full tiles
+        const TOTAL_16: usize = PRODUCERS_16 * ROWS_PER_T;
+        const EXPECTED_FULL_TILES: usize = TOTAL_16 / TILE_ROWS; // 512
+
+        let pool = SoaTilePool::for_host(MAX_TILES_48, MAX_TILES_48, DeliveryPolicy::Authoritative);
+        let full_16 = Arc::new(AtomicUsize::new(0));
+        let one_row_16 = Arc::new(AtomicUsize::new(0));
+        let mid_16 = Arc::new(AtomicUsize::new(0));
+        let full_16_bg = Arc::clone(&full_16);
+        let one_row_16_bg = Arc::clone(&one_row_16);
+        let mid_16_bg = Arc::clone(&mid_16);
+        let consumer = spawn_arrow_consumer(
+            Arc::clone(&pool),
+            ClockCalibration::identity(0),
+            move |batch| {
+                let n = batch.num_rows();
+                if n == TILE_ROWS {
+                    full_16_bg.fetch_add(1, Ordering::Relaxed);
+                } else if n == 1 {
+                    one_row_16_bg.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    mid_16_bg.fetch_add(1, Ordering::Relaxed);
+                }
+                std::hint::black_box(n);
+            },
+        );
+
+        let barrier = Arc::new(Barrier::new(PRODUCERS_16));
+        let mut hs = Vec::with_capacity(PRODUCERS_16);
+        for tid in 0..PRODUCERS_16 {
+            let p = Arc::clone(&pool);
+            let b = Arc::clone(&barrier);
+            hs.push(thread::spawn(move || {
+                reset_thread_state();
+                let sub = SoaTracingSubscriber::new(p, NoClock, false);
+                let dispatch = dispatcher::Dispatch::new(sub);
+                b.wait();
+                dispatcher::with_default(&dispatch, || {
+                    for i in 0..ROWS_PER_T {
+                        tracing::info!(
+                            status = 200_u64,
+                            latency_us = ((tid * ROWS_PER_T + i) & 0xffff) as u64,
+                            ok = true,
+                            route = "/bench3/fast-consumer",
+                        );
+                    }
+                });
+            }));
+        }
+        for h in hs {
+            h.join().expect("16T producer thread panicked");
+        }
+        pool.flush_and_close();
+        let stats = consumer.join().expect("16T consumer thread panicked");
+        let avg = stats.total_rows as f64 / stats.total_batches as f64;
+        eprintln!(
+            "authoritative_16t_capped48: rows={}, batches={} (ideal={}, full={}, one_row={}, mid={}), avg_rows_per_tile={:.2}, fallbacks={}",
+            stats.total_rows,
+            stats.total_batches,
+            EXPECTED_FULL_TILES,
+            full_16.load(Ordering::Relaxed),
+            one_row_16.load(Ordering::Relaxed),
+            mid_16.load(Ordering::Relaxed),
+            avg,
+            pool.slot_contention_fallbacks(),
+        );
+
+        let mid = mid_16.load(Ordering::Relaxed);
+        assert_eq!(pool.dropped_events(), 0);
+        assert_eq!(stats.total_rows, TOTAL_16);
+        assert!(
+            mid <= pool.num_cpu_slots() * 2,
+            "16T Capped(48) partial mid-sized tile storm: mid={mid} (expected <= {})",
+            pool.num_cpu_slots() * 2,
+        );
+        assert!(
+            stats.total_batches <= EXPECTED_FULL_TILES + pool.num_cpu_slots() + 128,
+            "16T Capped(48) batch count inflated to {} (expected ~{}, avg {:.2} rows/tile)",
+            stats.total_batches,
+            EXPECTED_FULL_TILES,
+            avg,
+        );
+        assert!(
+            avg >= 800.0,
+            "16T Capped(48) avg rows/tile dropped to {:.2} across {} batches",
+            avg,
+            stats.total_batches,
+        );
+        assert_eq!(pool.in_flight_batches(), 0);
+        assert_eq!(pool.free_tiles(), MAX_TILES_48);
+    }
 }
 
 #[test]
