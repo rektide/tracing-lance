@@ -1,7 +1,7 @@
 ---
 type: Navigation
 title: Multicore collection — architecture reading map
-description: Where to resume after graduation, choose a recording exercise, find current repair cases and trace the earlier experiments.
+description: Explore future uses, run the Lance example, find current repair cases and trace the earlier experiments.
 resource: /design/architecture/index.md
 status: draft
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-22 }
@@ -11,6 +11,9 @@ sources:
   - { resource: 'agy://ceca1498-5254-4280-a45c-24d2097fd1d9', title: 'Added toolkit-synthesis0.gemini-4-neon.md to the architecture reading map' }
   - { resource: /design/architecture/toolkit-synthesis0.gemini-4-neon.md, title: 'Flagship-plus-peer toolkit synthesis, seven-layer swappable decision stack, trade-off matrix, and graduation criteria' }
   - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Connect the shared exercise and graduation reviews to the repair register, new boundary probes and forward design' }
+  - { resource: 'opencode://ses_d568a10d6ffeJvE8K8sbHWVKZ2', title: 'Connect the next-acts exploration, neighboring emitters and the runnable Lance tour to the post-graduation map' }
+  - { resource: /design/architecture/next-acts0.gpt63a.md, title: 'Event-sourced objects, decision replay and shared stream processing' }
+  - { resource: /design/sinks/lance-tour0.gpt63a.md, title: 'Current retained-WAL integration and separate stock table example' }
   - { resource: /design/architecture/after-graduation0.gpt63a.md, title: 'Readiness and limits of the maintained crates at b784ed44' }
   - { resource: /design/architecture/recording-horizons0.gpt63a.md, title: 'Request history, replayable analysis and authoritative stream proposals' }
   - { resource: /crates/lance/Cargo.toml, title: Separate maintained Lance workspace }
@@ -28,9 +31,11 @@ sources:
 
 ## Where to resume
 
-1. **[After graduation at `b784ed44`](after-graduation0.gpt63a.md)** — which guarantees to use now, why two writers lost a shared view of their log, and why six recovered observations could still answer a request query incorrectly.
-2. **[Record once, ask a better question tomorrow](recording-horizons0.gpt63a.md)** — a request across two starts, an analysis added after capture, and [an authoritative stream](recording-horizons0.gpt63a.md#the-authoritative-companion) that can answer a timed-out caller.
-3. **[Open repairs](defects.md#reproduce-and-close)** — [replay](defects.md#replay-and-recovery), [capture and incidents](defects.md#complete-recording-and-incident-selection), [writer progress](defects.md#writer-progress-and-ownership), [topology](defects.md#topology-and-cooperative-workers) and [commands for both workspaces](defects.md#verify-permanent-suites).
+1. **[What else could we build?](next-acts0.gpt63a.md)** — objects that explain their state, replaying decisions under a different rule, [Kubeless and Journallogue recordings](next-acts0.gpt63a.md#what-other-programs-can-already-tell-us), and [running many computations close to the writers](next-acts0.gpt63a.md#move-the-question-to-the-data).
+2. **[Where Lance starts](../sinks/lance-tour0.gpt63a.md)** — [run the example](../sinks/lance-tour0.gpt63a.md#try-it) to see how a recording can be ahead of its queryable table, what a receipt covers and who saves the cursor.
+3. **[Record once, ask a better question tomorrow](recording-horizons0.gpt63a.md)** — a request across two starts, an analysis added after capture, and [an authoritative stream](recording-horizons0.gpt63a.md#the-authoritative-companion) that can answer a timed-out caller.
+4. **[After graduation at `b784ed44`](after-graduation0.gpt63a.md)** — the original writer and cross-run join failures. See [subsequent fixes](defects.md#closed) for local retained WAL at `c7887e6a`.
+5. **[Repair register](defects.md#reproduce-and-close)** — [capture and incidents](defects.md#complete-recording-and-incident-selection), [writer progress](defects.md#writer-progress-and-ownership), [topology](defects.md#topology-and-cooperative-workers) and [commands for both workspaces](defects.md#verify-permanent-suites).
 
 ## Earlier decisions and evidence
 

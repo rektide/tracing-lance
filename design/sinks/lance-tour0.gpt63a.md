@@ -77,7 +77,10 @@ is application code: fold, `Dataset::write` then `append`, read the transaction,
 query, accept. Only **revision and balance** go into the table. It's a
 projection, not an archive of the input. You could throw it away and
 recompute it from the retained log. You couldn't reconstruct all the
-original `tracing` metadata from it.
+original `tracing` metadata from it. The [decision replay thought
+experiment](../architecture/next-acts0.gpt63a.md#a-laboratory-for-changing-software)
+adds a customer whose **rejected** request changes the answer under a
+different stock policy.
 
 ### The files tell the same story
 
