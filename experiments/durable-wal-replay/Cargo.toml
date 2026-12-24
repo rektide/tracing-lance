@@ -26,5 +26,6 @@ trace-event = { path = "../../crates/event" }
 trace-lease = { path = "../../crates/lease" }
 
 [dev-dependencies]
+arrow-data = "=58.4.2"
 libc = "=0.2.191"
 per-cpu-soa-pipeline = { path = "../per-cpu-soa-pipeline" }

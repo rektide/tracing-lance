@@ -11,13 +11,18 @@
 //!
 //! Part 2: Production batch sizes (`1,024` and `16,384` rows/batch, 16T emitters)
 //! comparing graduated Row (`RingweaveSubscriber + trace-lease + ArrowProcessor`)
-//! vs. Column (`SoaTracingSubscriber + SoaTilePool`) across four real sinks:
+//! vs. Column (`SoaTracingSubscriber + SoaTilePool`) under equal backpressure
+//! capacity (`max_blocks = 256` vs. `max_tiles = cpus + 256`) across five real sinks:
 //!   1. In-memory null sink (collection + Arrow build ceiling)
 //!   2. Arrow IPC WAL (`Buffered` — page cache)
 //!   3. Arrow IPC WAL (`SyncData` — real `fdatasync` durability)
-//!   4. Real Lance `14.0.3` MemWAL (`ShardWriter::put`)
+//!   4. Real Lance `14.0.3` MemWAL pure WAL (`enable_memtable = false`, zero-copy)
+//!   5. Real Lance `14.0.3` MemWAL + live MemTable (`enable_memtable = true`,
+//!      explicit buffer detach on Column so MemTable cannot pin `SoaTilePool` tiles)
 
-use arrow_array::RecordBatch;
+use arrow_array::{ArrayRef, RecordBatch, make_array};
+use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
+use arrow_data::ArrayData;
 use durable_wal_replay::{
     TempScratchDir, http_known_keys,
     ipc_wal::{IpcWalWriter, SyncMode},
@@ -86,7 +91,8 @@ enum BenchSinkKind {
     Null,
     IpcBuffered,
     IpcSyncData,
-    LanceMemWal,
+    LancePureWal,
+    LanceMemTable,
 }
 
 impl BenchSinkKind {
@@ -95,9 +101,46 @@ impl BenchSinkKind {
             Self::Null => "Null (in-mem ceiling)",
             Self::IpcBuffered => "IPC WAL (Buffered)",
             Self::IpcSyncData => "IPC WAL (SyncData)",
-            Self::LanceMemWal => "Lance 14.0.3 MemWAL",
+            Self::LancePureWal => "Lance 14.0.3 (WAL)",
+            Self::LanceMemTable => "Lance 14.0.3 (MemTbl)",
         }
     }
+}
+
+/// Deep-copy all Arrow buffers inside `data` into standalone heap-allocated
+/// Arrow [`Buffer`]s, severing any custom-allocation `Arc<TileGuard>` pins so
+/// a long-lived retaining sink (such as Lance's active `MemTable`) cannot hold
+/// bounded `SoaTilePool` write tiles hostage.
+fn detach_array_data(data: &ArrayData) -> ArrayData {
+    let buffers: Vec<Buffer> = data
+        .buffers()
+        .iter()
+        .map(|b| Buffer::from_slice_ref(b.as_slice()))
+        .collect();
+    let nulls = data.nulls().map(|n| {
+        let copied = Buffer::from_slice_ref(n.buffer().as_slice());
+        NullBuffer::new(BooleanBuffer::new(copied, n.offset(), n.len()))
+    });
+    let child_data: Vec<ArrayData> = data.child_data().iter().map(detach_array_data).collect();
+    ArrayData::builder(data.data_type().clone())
+        .len(data.len())
+        .offset(data.offset())
+        .buffers(buffers)
+        .nulls(nulls)
+        .child_data(child_data)
+        .build()
+        .expect("detached ArrayData remains valid")
+}
+
+/// Copy `batch` into standalone owned Arrow buffers, releasing any zero-copy
+/// `SoaTilePool` `TileGuard` pins immediately once the source batch drops.
+fn detach_record_batch(batch: &RecordBatch) -> RecordBatch {
+    let cols: Vec<ArrayRef> = batch
+        .columns()
+        .iter()
+        .map(|col| make_array(detach_array_data(&col.to_data())))
+        .collect();
+    RecordBatch::try_new(batch.schema(), cols).expect("detached RecordBatch matches schema")
 }
 
 struct SmallFlushRow {
@@ -382,7 +425,7 @@ fn bench_row_production(
                 ipc_bytes_bg.store(w.bytes_written() as usize, Ordering::Relaxed);
             })
         }
-        BenchSinkKind::LanceMemWal => {
+        BenchSinkKind::LancePureWal | BenchSinkKind::LanceMemTable => {
             let schema = ArrowProcessor::new(&known, batch_size, |_| {})
                 .schema()
                 .clone();
@@ -391,7 +434,7 @@ fn bench_row_production(
                 max_wal_flush_interval: Duration::from_millis(5),
                 max_memtable_rows: 10_000_000,
                 max_memtable_size: 512 * 1024 * 1024,
-                enable_memtable: true,
+                enable_memtable: matches!(sink_kind, BenchSinkKind::LanceMemTable),
             };
             let w = rt
                 .block_on(LanceWalWriter::open(tmp.path(), "bench-row", schema, lcfg))
@@ -434,7 +477,7 @@ fn bench_row_production(
         h.join().unwrap();
     }
     let emit_ms = t0.elapsed().as_secs_f64() * 1_000.0;
-    let _proc = driver.shutdown();
+    drop(driver.shutdown());
     let e2e_s = t0.elapsed().as_secs_f64();
     let e2e_ms = e2e_s * 1_000.0;
 
@@ -445,7 +488,7 @@ fn bench_row_production(
         BenchSinkKind::IpcBuffered | BenchSinkKind::IpcSyncData => {
             ipc_bytes.load(Ordering::Relaxed) as u64
         }
-        BenchSinkKind::LanceMemWal => {
+        BenchSinkKind::LancePureWal | BenchSinkKind::LanceMemTable => {
             let b = dir_total_bytes(&tmp.path().join("_mem_wal")).unwrap();
             if let Some(w) = lance_holder.lock().unwrap().take() {
                 rt.block_on(w.abort()).unwrap();
@@ -478,11 +521,8 @@ fn bench_column_production(
 ) -> ProdBenchRow {
     let tmp = TempScratchDir::new("bench-col-prod").unwrap();
     let cpus = num_logical_cpus();
-    // Size `max_tiles` above the benchmark burst so prototype `SoaTilePool`'s
-    // `credit_waiters > 0` single-row partial rotation does not degenerate
-    // 16,384-row grouped WAL flushes into 1-row tiles under backpressure.
-    let burst_tiles = (threads * reqs_per_thread * 5).div_ceil(1024);
-    let max_tiles = cpus + burst_tiles.max(256) + 64;
+    // Match Row's `max_blocks = 256` backpressure budget above the per-CPU active tiles.
+    let max_tiles = cpus + 256;
     let pool = SoaTilePool::new(cpus, cpus + 64, max_tiles, ColPolicy::Authoritative);
 
     let rows_out = Arc::new(AtomicUsize::new(0));
@@ -495,8 +535,8 @@ fn bench_column_production(
     let ipc_bytes_bg = Arc::clone(&ipc_bytes);
 
     // Cap pinned zero-copy tile batches well below `max_tiles = cpus + 256`
-    // so rotated partial tiles under Authoritative backpressure can never pin
-    // the entire pool waiting to reach `batch_size`.
+    // so grouped zero-copy batches waiting to reach `batch_size` cannot pin
+    // the entire pool under Authoritative backpressure.
     let max_pinned = 64usize;
     let consumer = match sink_kind {
         BenchSinkKind::Null => {
@@ -525,14 +565,15 @@ fn bench_column_production(
                 grouper.push(batch);
             })
         }
-        BenchSinkKind::LanceMemWal => {
+        BenchSinkKind::LancePureWal | BenchSinkKind::LanceMemTable => {
+            let enable_memtable = matches!(sink_kind, BenchSinkKind::LanceMemTable);
             let schema = per_cpu_soa_pipeline::soa_schema();
             let lcfg = LanceWalConfig {
                 max_wal_buffer_size: 1,
                 max_wal_flush_interval: Duration::from_millis(5),
                 max_memtable_rows: 10_000_000,
                 max_memtable_size: 512 * 1024 * 1024,
-                enable_memtable: true,
+                enable_memtable,
             };
             let w = rt
                 .block_on(LanceWalWriter::open(tmp.path(), "bench-col", schema, lcfg))
@@ -542,9 +583,22 @@ fn bench_column_production(
             let handle = rt.handle().clone();
             let mut grouper =
                 GroupFlusher::new(batch_size, max_pinned, flushes_bg, rows_bg, move |batches| {
+                    let to_write = if enable_memtable {
+                        // Detach from zero-copy `Arc<TileGuard>` buffers before handing
+                        // batches to Lance's long-lived `MemTable` so tiles recycle
+                        // immediately instead of pinning the bounded `SoaTilePool`.
+                        let detached: Vec<RecordBatch> =
+                            batches.iter().map(detach_record_batch).collect();
+                        drop(batches);
+                        detached
+                    } else {
+                        // Pure WAL mode drops each `RecordBatch` right after persisting
+                        // the WAL entry, keeping the path 100% zero-copy.
+                        batches
+                    };
                     let mut g = holder_bg.lock().unwrap();
                     let w = g.as_mut().unwrap();
-                    let _ = handle.block_on(w.put_batches(batches)).unwrap();
+                    let _ = handle.block_on(w.put_batches(to_write)).unwrap();
                 });
             spawn_arrow_consumer(Arc::clone(&pool), clock.calibration(), move |batch| {
                 grouper.push(batch);
@@ -579,12 +633,19 @@ fn bench_column_production(
     let e2e_s = t0.elapsed().as_secs_f64();
     let e2e_ms = e2e_s * 1_000.0;
 
+    // Verify BEFORE dropping/aborting Lance that zero TileGuards remain pinned!
+    assert_eq!(
+        pool.in_flight_batches(),
+        0,
+        "all SoaTilePool TileGuards must be recycled before sink teardown"
+    );
+
     let wal_bytes = match sink_kind {
         BenchSinkKind::Null => 0u64,
         BenchSinkKind::IpcBuffered | BenchSinkKind::IpcSyncData => {
             ipc_bytes.load(Ordering::Relaxed) as u64
         }
-        BenchSinkKind::LanceMemWal => {
+        BenchSinkKind::LancePureWal | BenchSinkKind::LanceMemTable => {
             let b = dir_total_bytes(&tmp.path().join("_mem_wal")).unwrap();
             if let Some(w) = lance_holder.lock().unwrap().take() {
                 rt.block_on(w.abort()).unwrap();
@@ -595,9 +656,14 @@ fn bench_column_production(
 
     let rows = rows_out.load(Ordering::Relaxed);
     let flushes = flushes_out.load(Ordering::Relaxed).max(1);
+    let assembly = if matches!(sink_kind, BenchSinkKind::LanceMemTable) {
+        "Column (SoaTilePool+detach)"
+    } else {
+        "Column (SoaTilePool)"
+    };
     ProdBenchRow {
         batch_size,
-        assembly: "Column (SoaTilePool)",
+        assembly,
         sink: sink_kind.label(),
         emit_ms,
         e2e_ms,
@@ -650,7 +716,8 @@ fn main() {
         BenchSinkKind::Null,
         BenchSinkKind::IpcBuffered,
         BenchSinkKind::IpcSyncData,
-        BenchSinkKind::LanceMemWal,
+        BenchSinkKind::LancePureWal,
+        BenchSinkKind::LanceMemTable,
     ];
 
     // 1,024 rows/batch: 16T * 3,277 reqs * 5 rows = 262,160 rows (~256 batches)

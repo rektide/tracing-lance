@@ -12,6 +12,8 @@ sources:
     title: Parent session directing durable WAL replay experiment, SIGKILL proofs, and benchmarks
   - resource: agy://74660297-bcef-4e09-8bcb-43b835ae29d6
     title: Subagent session fixing multi-process test & Lance replay bugs, running idle-CPU release benchmarks, and authoring this report
+  - resource: agy://59160480-c10c-4086-8605-2ba2b4e922bc
+    title: Subagent session running equal-capacity Row vs. Column benchmarks (max_blocks = 256 vs. max_tiles = cpus + 256), identifying the Zero-Copy TileGuard x Lance MemTable pinning law, and measuring pure-WAL vs. detached-MemTable throughput
   - resource: /experiments/durable-wal-replay/src/ipc_wal.rs
     title: Checksummed framed Arrow IPC WAL writer and producer-free checkpoint reader
   - resource: /experiments/durable-wal-replay/src/lance_wal.rs
@@ -89,62 +91,72 @@ with zero `cargo clippy --all-targets --offline -- -D warnings` diagnostics:
 
 Measured in release mode on an idle 16-logical-CPU Linux host (`16T` HTTP emitters,
 `5 rows/req` = span Open/Enter/Exit/Close + Event; `262,160` rows at batch `1,024`
-and `524,320` rows at batch `16,384`).
+and `524,320` rows at batch `16,384`). Part 2 gives both pipelines an **equal
+authoritative backpressure budget**: Row `max_blocks = 256` vs. Column
+`max_tiles = cpus + 256` (`272` on 16 CPUs, i.e. 256 buffer tiles above the 16
+active per-CPU slots).
 
 ### Part 1: Small Idle Flushes (`1` row/flush & `16` rows/flush — Small-File WAL Amplification)
 
 | rows / flush | Sink | Flushes | µs / flush | M rows/s | WAL B/row | Total WAL B |
 | ---: | :--- | ---: | ---: | ---: | ---: | ---: |
-| 1 | IPC WAL (Buffered) | 512 | 35.2 | 0.0284 | 4,328.0 | 2,215,936 |
-| 1 | IPC WAL (SyncData) | 64 | 20,096.9 | 0.0000 | 4,328.0 | 276,992 |
-| 1 | Lance 14.0.3 MemWAL | 64 | 488.1 | 0.0020 | 4,552.0 | 291,328 |
-| 16 | IPC WAL (Buffered) | 512 | 28.2 | 0.5680 | 294.5 | 2,412,544 |
-| 16 | IPC WAL (SyncData) | 64 | 5,417.5 | 0.0030 | 294.5 | 301,568 |
-| 16 | Lance 14.0.3 MemWAL | 64 | 412.8 | 0.0388 | 308.5 | 315,904 |
+| 1 | IPC WAL (Buffered) | 512 | 28.2 | 0.0355 | 4,328.0 | 2,215,936 |
+| 1 | IPC WAL (SyncData) | 64 | 15,080.9 | 0.0001 | 4,328.0 | 276,992 |
+| 1 | Lance 14.0.3 MemWAL | 64 | 400.2 | 0.0025 | 4,552.0 | 291,328 |
+| 16 | IPC WAL (Buffered) | 512 | 28.7 | 0.5574 | 294.5 | 2,412,544 |
+| 16 | IPC WAL (SyncData) | 64 | 21,747.1 | 0.0007 | 294.5 | 301,568 |
+| 16 | Lance 14.0.3 MemWAL | 64 | 394.8 | 0.0405 | 308.5 | 315,904 |
 
-### Part 2: Production Batch Sizes (`1,024` & `16,384` rows/batch, `16T` Emitters: Row vs. Column)
+### Part 2: Production Batch Sizes (`1,024` & `16,384` rows/batch, `16T` Emitters: Equal-Capacity Row vs. Column)
 
 | Batch | Assembly | Sink | M rows/s | µs / flush | emit ms | e2e ms | WAL B/row |
 | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| 1,024 | Row (`RingweaveSubscriber`) | Null (in-mem ceiling) | 10.21 | 99.9 | 7.8 | 25.7 | 0.0 |
-| 1,024 | Column (`SoaTilePool`) | Null (in-mem ceiling) | 41.96 | 24.5 | 6.1 | 6.2 | 0.0 |
-| 1,024 | Row (`RingweaveSubscriber`) | IPC WAL (Buffered) | 4.60 | 221.7 | 8.3 | 57.0 | 58.3 |
-| 1,024 | Column (`SoaTilePool`) | IPC WAL (Buffered) | 7.12 | 143.8 | 6.6 | 36.8 | 69.6 |
-| 1,024 | Row (`RingweaveSubscriber`) | IPC WAL (SyncData) | 0.14 | 7,084.1 | 100.4 | 1,820.6 | 58.3 |
-| 1,024 | Column (`SoaTilePool`) | IPC WAL (SyncData) | 0.04 | 27,337.0 | 12.2 | 6,998.3 | 69.6 |
-| 1,024 | Row (`RingweaveSubscriber`) | Lance 14.0.3 MemWAL | 1.68 | 607.4 | 11.6 | 156.1 | 58.6 |
-| 1,024 | Column (`SoaTilePool`) | Lance 14.0.3 MemWAL | 2.72 | 378.9 | 6.7 | 96.2 | 70.7 |
-| 16,384 | Row (`RingweaveSubscriber`) | Null (in-mem ceiling) | 12.19 | 1,303.6 | 24.1 | 43.0 | 0.0 |
-| 16,384 | Column (`SoaTilePool`) | Null (in-mem ceiling) | 43.29 | 367.0 | 12.0 | 12.1 | 0.0 |
-| 16,384 | Row (`RingweaveSubscriber`) | IPC WAL (Buffered) | 4.46 | 3,560.3 | 51.2 | 117.5 | 55.1 |
-| 16,384 | Column (`SoaTilePool`) | IPC WAL (Buffered) | 8.11 | 2,020.2 | 12.7 | 64.6 | 68.8 |
-| 16,384 | Row (`RingweaveSubscriber`) | IPC WAL (SyncData) | 0.65 | 24,627.8 | 445.6 | 812.7 | 55.1 |
-| 16,384 | Column (`SoaTilePool`) | IPC WAL (SyncData) | 0.71 | 23,208.9 | 7.1 | 742.7 | 68.6 |
-| 16,384 | Row (`RingweaveSubscriber`) | Lance 14.0.3 MemWAL | 6.43 | 2,471.6 | 45.8 | 81.6 | 55.2 |
-| 16,384 | Column (`SoaTilePool`) | Lance 14.0.3 MemWAL | 12.21 | 1,342.3 | 8.5 | 43.0 | 68.8 |
+| 1,024 | Row (`RingweaveSubscriber`) | Null (in-mem ceiling) | 9.71 | 105.0 | 7.7 | 27.0 | 0.0 |
+| 1,024 | Column (`SoaTilePool`) | Null (in-mem ceiling) | 38.52 | 26.7 | 6.7 | 6.8 | 0.0 |
+| 1,024 | Row (`RingweaveSubscriber`) | IPC WAL (Buffered) | 4.92 | 207.4 | 7.7 | 53.3 | 58.3 |
+| 1,024 | Column (`SoaTilePool`) | IPC WAL (Buffered) | 8.06 | 127.1 | 7.0 | 32.5 | 69.6 |
+| 1,024 | Row (`RingweaveSubscriber`) | IPC WAL (SyncData) | 0.05 | 22,203.8 | 1,639.2 | 5,706.4 | 58.3 |
+| 1,024 | Column (`SoaTilePool`) | IPC WAL (SyncData) | 0.05 | 21,900.8 | 264.5 | 5,584.7 | 69.8 |
+| 1,024 | Row (`RingweaveSubscriber`) | Lance 14.0.3 (WAL) | 0.73 | 1,396.3 | 42.2 | 358.9 | 58.3 |
+| 1,024 | Column (`SoaTilePool`) | Lance 14.0.3 (WAL) | 1.16 | 885.1 | 10.7 | 225.7 | 70.3 |
+| 1,024 | Row (`RingweaveSubscriber`) | Lance 14.0.3 (MemTbl) | 1.74 | 586.6 | 13.9 | 150.7 | 58.6 |
+| 1,024 | Column (`SoaTilePool+detach`) | Lance 14.0.3 (MemTbl) | 2.17 | 471.4 | 8.6 | 120.7 | 70.6 |
+| 16,384 | Row (`RingweaveSubscriber`) | Null (in-mem ceiling) | 10.96 | 1,450.0 | 29.2 | 47.8 | 0.0 |
+| 16,384 | Column (`SoaTilePool`) | Null (in-mem ceiling) | 38.64 | 411.2 | 13.4 | 13.6 | 0.0 |
+| 16,384 | Row (`RingweaveSubscriber`) | IPC WAL (Buffered) | 5.64 | 2,816.9 | 53.5 | 93.0 | 55.1 |
+| 16,384 | Column (`SoaTilePool`) | IPC WAL (Buffered) | 9.14 | 1,737.5 | 33.0 | 57.3 | 68.7 |
+| 16,384 | Row (`RingweaveSubscriber`) | IPC WAL (SyncData) | 0.62 | 25,649.6 | 434.4 | 846.4 | 55.1 |
+| 16,384 | Column (`SoaTilePool`) | IPC WAL (SyncData) | 0.56 | 28,393.7 | 413.1 | 937.0 | 68.7 |
+| 16,384 | Row (`RingweaveSubscriber`) | Lance 14.0.3 (WAL) | 5.40 | 2,943.1 | 57.2 | 97.1 | 55.1 |
+| 16,384 | Column (`SoaTilePool`) | Lance 14.0.3 (WAL) | 10.43 | 1,523.8 | 31.4 | 50.3 | 68.7 |
+| 16,384 | Row (`RingweaveSubscriber`) | Lance 14.0.3 (MemTbl) | 4.31 | 3,684.9 | 64.2 | 121.6 | 55.2 |
+| 16,384 | Column (`SoaTilePool+detach`) | Lance 14.0.3 (MemTbl) | 4.66 | 3,514.8 | 65.8 | 112.5 | 68.9 |
 
 ## Architectural Takeaways
 
 1. **Real `fdatasync` completely dominates collection (`IPC WAL SyncData`)**:
-   - Per-flush `fdatasync` costs **5.4–27.3 ms** on local disk, collapsing both
-     Row and Column pipelines to **0.04–0.14 M rows/s** at `1,024` rows/batch and
-     **0.65–0.71 M rows/s** at `16,384` rows/batch.
-   - Increasing batch size from `1,024` to `16,384` delivers **5–18×** more durable
-     throughput — far more than any Row vs. Column collection optimization when
-     strict per-batch `fdatasync` is required.
+   - Per-flush `fdatasync` costs **15.1–28.4 ms** on local disk, collapsing both
+     Row and Column pipelines to **0.05 M rows/s** at `1,024` rows/batch and
+     **0.56–0.62 M rows/s** at `16,384` rows/batch (virtual parity).
+   - Increasing batch size from `1,024` to `16,384` delivers **~11–12×** more
+     durable throughput — far more than any Row vs. Column collection optimization
+     when strict per-batch `fdatasync` is required.
 
-2. **Without per-batch `fdatasync`, the 3.6–4.1× in-memory Column lead compresses to 1.55–1.90×**:
-   - In memory (`Null`), `SoaTilePool` leads `RingweaveSubscriber` by **3.55–4.11×**
-     (`41.96–43.29` vs. `10.21–12.19 M rows/s`).
-   - Through real WAL serialization, the gap shrinks to **1.55–1.82×** on
-     `IPC WAL (Buffered)` (`7.12–8.11` vs. `4.46–4.60 M rows/s`) and
-     **1.62–1.90×** on `Lance 14.0.3 MemWAL` (`2.72–12.21` vs. `1.68–6.43 M rows/s`).
-   - At `16,384` rows/batch, `Lance 14.0.3 MemWAL` reaches **6.43 M rows/s** (Row)
-     and **12.21 M rows/s** (Column) — outperforming single-file `IPC WAL (Buffered)`
-     because Lance writes per-entry WAL objects atomically without re-framing into a
-     single growing stream (note: on local filesystem, `ObjectStore::put_if_not_exists`
-     uses atomic temp-file publish without calling `fdatasync` per entry, explaining
-     its `~413–488 µs` small-flush latency vs. `5.4–20.1 ms` for `SyncData`).
+2. **Without per-batch `fdatasync`, the 3.5–4.0× in-memory Column lead compresses to 1.6–1.9× on streaming WALs and 1.08–1.25× on retaining MemTables**:
+   - In memory (`Null`), zero-copy `SoaTilePool` leads `RingweaveSubscriber` by
+     **3.53–3.97×** (`38.52–38.64` vs. `9.71–10.96 M rows/s`).
+   - Through streaming WAL serialization that drops each `RecordBatch` immediately
+     after write, the gap narrows to **1.62–1.64×** on `IPC WAL (Buffered)`
+     (`8.06–9.14` vs. `4.92–5.64 M rows/s`) and **1.59–1.93×** on pure-WAL
+     `Lance 14.0.3 (WAL)` (`enable_memtable = false`: `1.16–10.43` vs.
+     `0.73–5.40 M rows/s`).
+   - Through a retaining `Lance 14.0.3 (MemTbl)` (`enable_memtable = true`) under
+     equal bounded pool capacity, mandatory Column buffer detachment compresses
+     the lead further to **1.25×** at `1,024` (`2.17` vs. `1.74 M rows/s`) and
+     **1.08×** at `16,384` (`4.66` vs. `4.31 M rows/s`).
+   - Note on local-disk Lance latency: `ObjectStore::put_if_not_exists` uses
+     atomic temp-file publish without calling `fdatasync` per entry, explaining
+     its `~395–400 µs` small-flush latency vs. `15.1–21.7 ms` for `SyncData`.
 
 3. **Small-file WAL amplification makes idle flush policy first-order**:
    - Flushing `1` row/entry costs **4,328 B/row** (IPC) / **4,552 B/row** (Lance) —
@@ -155,24 +167,46 @@ and `524,320` rows at batch `16,384`).
 4. **Dictionary encoding makes Row ~20% smaller on disk than prototype Column**:
    - `ArrowProcessor` dictionary-encodes `route` and `user` (`Dictionary(UInt16, Utf8)`),
      producing **55.1–58.6 B/row** vs. prototype `SoaTilePool`'s flat `Utf8`
-     `StringArray`s (**68.6–70.7 B/row**).
+     `StringArray`s (**68.7–70.6 B/row**).
 
-5. **Concrete integration findings from running real durability & crash tests**:
-   - **Lance `14.0.3` `_tombstone` column**: `ShardWriter::put` injects an internal
+5. **Zero-Copy `TileGuard` × Retaining `MemTable` Pinning Law**:
+   - Gating `SoaTilePool` partial-tile credit rotation on an empty ready queue
+     (`needs_credit_rotation()`) completely eliminated the earlier 1-row
+     partial-tile storm under tight equal capacity `max_tiles = cpus + 256`
+     across Null, IPC Buffered, IPC SyncData (`33` full flushes, `68.7 B/row`),
+     and pure-WAL Lance `14.0.3 (WAL)`.
+   - However, running tight `max_tiles = cpus + 256` (`272`) directly against
+     Lance `14.0.3` with `enable_memtable = true` (`max_memtable_rows = 10_000_000`)
+     uncovered a fundamental resource-ownership invariant: `SoaTilePool` builds
+     zero-copy Arrow `RecordBatch`es backed by `Buffer::from_custom_allocation(..., Arc<TileGuard>)`,
+     so a tile only recycles when all Arrow buffers referencing it drop. Because
+     Lance's `ShardWriter::put` retains owned `RecordBatch`es inside its active
+     in-memory `MemTable` until MemTable freeze or shutdown, passing raw
+     `TileGuard`-backed batches into a live MemTable pins every written tile
+     indefinitely — deadlocking `16,384 | Column` (`512` tiles > `272`) after
+     exactly `16` WAL entries (`256` pinned tiles + `16` active/pending tiles =
+     `272 == max_tiles`).
+   - **Rule for bounded zero-copy pools:** A capped `Authoritative` zero-copy
+     pool can only remain zero-copy into **non-retaining streaming sinks** (such
+     as `IPC WAL` or Lance `enable_memtable = false`, verified by
+     `assert_eq!(pool.in_flight_batches(), 0)` before sink teardown). Any
+     **long-lived retaining sink** (such as Lance's active `MemTable`) must either
+     detach/copy buffers into standalone Arrow allocations before handoff
+     (`SoaTilePool+detach` in [`examples/bench.rs`](/experiments/durable-wal-replay/examples/bench.rs),
+     also verified at `0` pinned `TileGuard`s before `abort()`) or bound the sink's
+     retention strictly below `max_tiles - cpus`. Row (`ArrowProcessor`) never
+     hits this hazard because its emitted `RecordBatch`es already own standalone
+     Arrow buffers independent of `trace-lease` blocks.
+
+6. **Additional Lance `14.0.3` integration findings**:
+   - **Internal `_tombstone` column**: `ShardWriter::put` injects an internal
      `_tombstone: Boolean` column into persisted WAL batches that `WalTailer::read_entry`
      exposes verbatim; `LanceWalReader` zero-copy projects it out so downstream
      decoders see the exact user schema.
-   - **Lance `14.0.3` MemTable headroom invariant**: `max_memtable_size` must remain
-     strictly below `max_unflushed_memtable_bytes` (default `1 GiB`) minus in-memory
-     index reservation (`32 KiB` at `max_memtable_rows = 10_000_000`); `examples/bench.rs`
+   - **MemTable headroom invariant**: `max_memtable_size` must remain strictly
+     below `max_unflushed_memtable_bytes` (default `1 GiB`) minus in-memory index
+     reservation (`32 KiB` at `max_memtable_rows = 10_000_000`); `examples/bench.rs`
      configures `512 MiB`.
-   - **Prototype `SoaTilePool` + grouped WAL backpressure**: In
-     `experiments/per-cpu-soa-pipeline`, `SoaTilePool` publishes tiles after 1 row
-     whenever `credit_waiters > 0`, which interacts poorly with a multi-tile
-     `GroupFlusher` pinning zero-copy `RecordBatch`es when `max_tiles` saturates.
-     `examples/bench.rs` guards `GroupFlusher` with a pinned-batch cap (`max_pinned = 64`)
-     and sizes `SoaTilePool` with burst headroom; any future graduation of `SoaTilePool`
-     should gate credit-waiter partial rotation on `is_ready_queue_empty()`.
 
 ## Reproduction Commands
 
