@@ -21,6 +21,7 @@ use std::{
     sync::{
         Arc, Barrier, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -2763,4 +2764,325 @@ fn drop_unknowns_extra_policy_skips_extras_and_emits_null_extra_column() {
 
     run_case(false);
     run_case(true);
+}
+
+fn parse_cpu_list(list: &str) -> Option<Vec<usize>> {
+    let mut cpus = Vec::new();
+    for part in list.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part.split_once('-') {
+            Some((lo, hi)) => {
+                let lo = lo.trim().parse::<usize>().ok()?;
+                let hi = hi.trim().parse::<usize>().ok()?;
+                if lo > hi {
+                    return None;
+                }
+                cpus.extend(lo..=hi);
+            }
+            None => cpus.push(part.parse::<usize>().ok()?),
+        }
+    }
+    if cpus.is_empty() {
+        return None;
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    Some(cpus)
+}
+
+struct TestAffinityGuard {
+    original: Vec<usize>,
+}
+
+impl TestAffinityGuard {
+    fn capture() -> Self {
+        #[cfg(target_os = "linux")]
+        if let Ok(status) = std::fs::read_to_string("/proc/thread-self/status")
+            && let Some(line) = status
+                .lines()
+                .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+            && let Some(cpus) = parse_cpu_list(line)
+        {
+            return Self { original: cpus };
+        }
+        Self {
+            original: (0..num_logical_cpus()).collect(),
+        }
+    }
+
+    fn available_cpus(&self) -> &[usize] {
+        &self.original
+    }
+
+    fn pin_to(&self, cpu: usize) {
+        cpu_probe::pin_current_thread(&[cpu]).expect("pin_current_thread failed");
+    }
+}
+
+impl Drop for TestAffinityGuard {
+    fn drop(&mut self) {
+        if !self.original.is_empty() {
+            let _ = cpu_probe::pin_current_thread(&self.original);
+        }
+    }
+}
+
+#[test]
+fn pinned_optional_array_does_not_stop_other_cpu() {
+    const WAIT: Duration = Duration::from_secs(1);
+    let g = TestAffinityGuard::capture();
+    let [a, b, ..] = g.available_cpus() else {
+        panic!("pinned_optional_array_does_not_stop_other_cpu requires at least two allowed CPUs");
+    };
+    let (a, b) = (*a, *b);
+
+    // Slots are indexed by cpu_id % slots. Use distinct slots even on sparse cpusets.
+    let p = SoaTilePool::new(b + 1, 2, 2, DeliveryPolicy::Authoritative);
+    let (tx, rx) = batch_tap(1);
+    let h = spawn_arrow_consumer(
+        Arc::clone(&p),
+        ClockCalibration::identity(0),
+        headroom_batch_tap(Arc::clone(&p), 1, drop, tx),
+    );
+    let d = dispatcher::Dispatch::new(SoaTracingSubscriber::new(Arc::clone(&p), NoClock, true));
+
+    g.pin_to(a);
+    dispatcher::with_default(&d, || tracing::info!(status = 1_u64));
+    p.flush_all();
+
+    // Hold a cloned optional Arrow column (keeping tile 1 pinned in `in_flight_batches`)
+    // while dropping the BatchTapLease so `rx.in_flight() == 0`.
+    let column = rx.recv_timeout(WAIT).expect("first batch tapped").column(0).clone();
+    assert_eq!(rx.in_flight(), 0);
+    assert_eq!(p.in_flight_batches(), 1);
+
+    // Leave a quiet partial tile on CPU `a`.
+    dispatcher::with_default(&d, || tracing::info!(status = 2_u64));
+
+    // A writer on CPU `b` must rotate CPU `a`'s quiet partial automatically via
+    // credit relief and proceed without external rotation while `column` remains pinned.
+    let (done, finish) = mpsc::channel();
+    let writer = thread::spawn(move || {
+        cpu_probe::pin_current_thread(&[b]).expect("pin writer to CPU b");
+        dispatcher::with_default(&d, || tracing::info!(status = 3_u64));
+        done.send(()).unwrap();
+    });
+
+    let progress = finish.recv_timeout(WAIT);
+    let waiters = p.credit_waiter_count();
+    if progress.is_err() {
+        p.rotate_aged_tiles(Duration::ZERO);
+        finish.recv_timeout(WAIT).unwrap();
+    }
+    writer.join().expect("writer thread panicked");
+    p.flush_and_close();
+    assert_eq!(h.join().expect("consumer panicked").total_rows, 3);
+    drop(column);
+    assert_eq!(p.in_flight_batches(), 0);
+    assert_eq!(p.free_tiles(), 2);
+    assert_eq!(p.dropped_events(), 0);
+    assert!(
+        progress.is_ok(),
+        "writer on CPU b stalled behind pinned optional array (waiters={waiters})"
+    );
+}
+
+struct PausedFormatter(Arc<Barrier>, Arc<Barrier>);
+impl fmt::Debug for PausedFormatter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.wait();
+        self.1.wait();
+        f.write_str("ready")
+    }
+}
+
+#[test]
+fn slow_formatter_does_not_block_unrelated_peer_with_spares() {
+    const WAIT: Duration = Duration::from_secs(1);
+
+    // 1. Uncapped Observability with 1 CPU slot and 3 spare tiles: peer writes
+    //    into a spare tile immediately without blocking on the paused formatter.
+    {
+        let p = SoaTilePool::new_uncapped(1, 4, DeliveryPolicy::Observability);
+        let d = dispatcher::Dispatch::new(SoaTracingSubscriber::new(Arc::clone(&p), NoClock, true));
+        let d1 = d.clone();
+        let enter = Arc::new(Barrier::new(2));
+        let leave = Arc::new(Barrier::new(2));
+        let pause = PausedFormatter(Arc::clone(&enter), Arc::clone(&leave));
+
+        let first = thread::spawn(move || {
+            dispatcher::with_default(&d1, || {
+                tracing::info!(status = 1_u64);
+                tracing::info!(name = ?pause);
+            });
+        });
+        enter.wait();
+
+        let (tx, rx) = mpsc::channel();
+        let peer = thread::spawn(move || {
+            dispatcher::with_default(&d, || {
+                tracing::info!(status = 2_u64);
+                tx.send(()).unwrap();
+            });
+        });
+
+        let progress = rx.recv_timeout(WAIT);
+        let spare = p.free_tiles();
+        leave.wait();
+        first.join().expect("first writer panicked");
+        peer.join().expect("peer writer panicked");
+
+        p.flush_and_close();
+        let mut seen = 0usize;
+        while let Some(tile) = p.recv_tile() {
+            seen += tile.len();
+            p.return_healthy_tile(tile);
+        }
+        assert!(
+            progress.is_ok(),
+            "peer waited for paused formatter with {spare} spare tiles"
+        );
+        assert_eq!(seen as u64 + p.dropped_events(), 3);
+        assert_eq!(p.dropped_events(), 0, "spares available must absorb peer emit cleanly");
+    }
+
+    // 2. Capped(1) Observability with 0 spare tiles: peer still returns promptly
+    //    with an explicit accounted refusal (`dropped_events == 1`) instead of blocking.
+    {
+        let p = SoaTilePool::new(1, 1, 1, DeliveryPolicy::Observability);
+        let d = dispatcher::Dispatch::new(SoaTracingSubscriber::new(Arc::clone(&p), NoClock, true));
+        let d1 = d.clone();
+        let enter = Arc::new(Barrier::new(2));
+        let leave = Arc::new(Barrier::new(2));
+        let pause = PausedFormatter(Arc::clone(&enter), Arc::clone(&leave));
+
+        let first = thread::spawn(move || {
+            dispatcher::with_default(&d1, || {
+                tracing::info!(status = 1_u64);
+                tracing::info!(name = ?pause);
+            });
+        });
+        enter.wait();
+
+        let (tx, rx) = mpsc::channel();
+        let peer = thread::spawn(move || {
+            dispatcher::with_default(&d, || {
+                tracing::info!(status = 2_u64);
+                tx.send(()).unwrap();
+            });
+        });
+
+        let progress = rx.recv_timeout(WAIT);
+        leave.wait();
+        first.join().expect("first writer panicked");
+        peer.join().expect("peer writer panicked");
+
+        p.flush_and_close();
+        let mut seen = 0usize;
+        while let Some(tile) = p.recv_tile() {
+            seen += tile.len();
+            p.return_healthy_tile(tile);
+        }
+        assert!(
+            progress.is_ok(),
+            "Observability peer blocked on paused formatter even with 0 spares"
+        );
+        assert_eq!(seen as u64 + p.dropped_events(), 3);
+        assert_eq!(p.dropped_events(), 1);
+    }
+}
+
+#[test]
+fn cancelled_read_drop_and_unwind_return_tile_capacity() {
+    const WAIT: Duration = Duration::from_secs(1);
+
+    // 1. Ordinary `drop()` of a raw read tile on a 1-tile Observability budget.
+    {
+        let p = SoaTilePool::new(1, 1, 1, DeliveryPolicy::Observability);
+        tracing::subscriber::with_default(
+            SoaTracingSubscriber::new(Arc::clone(&p), NoClock, true),
+            || {
+                tracing::info!(status = 200_u64);
+                p.flush_all();
+                let tile = p.try_recv_tile().expect("first tile ready");
+                assert_eq!(p.allocated_tiles(), 1);
+                assert_eq!(p.available_write_tiles(), 0);
+                drop(tile);
+                assert_eq!(p.allocated_tiles(), 0);
+                assert_eq!(p.available_write_tiles(), 1);
+                tracing::info!(status = 201_u64);
+            },
+        );
+        p.flush_and_close();
+        assert_eq!(p.dropped_events(), 0);
+        let tile = p.try_recv_tile().expect("second tile delivered after drop");
+        assert_eq!(tile.len(), 1);
+        p.return_healthy_tile(tile);
+        assert_eq!(p.free_tiles(), 1);
+        assert_eq!(p.allocated_tiles(), 1);
+    }
+
+    // 2. Stack unwind (`panic!`) while holding a raw read tile on a 1-tile budget.
+    {
+        let p = SoaTilePool::new(1, 1, 1, DeliveryPolicy::Observability);
+        tracing::subscriber::with_default(
+            SoaTracingSubscriber::new(Arc::clone(&p), NoClock, true),
+            || {
+                tracing::info!(status = 300_u64);
+                p.flush_all();
+                let tile = p.try_recv_tile().expect("first tile ready");
+                let res = panic::catch_unwind(AssertUnwindSafe(move || {
+                    let _held = tile;
+                    panic!("simulated reader unwind");
+                }));
+                assert!(res.is_err());
+                assert_eq!(p.allocated_tiles(), 0);
+                assert_eq!(p.available_write_tiles(), 1);
+                tracing::info!(status = 301_u64);
+            },
+        );
+        p.flush_and_close();
+        assert_eq!(p.dropped_events(), 0);
+        let tile = p.try_recv_tile().expect("second tile delivered after unwind");
+        assert_eq!(tile.len(), 1);
+        p.return_healthy_tile(tile);
+        assert_eq!(p.free_tiles(), 1);
+        assert_eq!(p.allocated_tiles(), 1);
+    }
+
+    // 3. Dropping a raw read tile wakes a parked Authoritative writer immediately.
+    {
+        let p = SoaTilePool::new(1, 1, 1, DeliveryPolicy::Authoritative);
+        let d = dispatcher::Dispatch::new(SoaTracingSubscriber::new(Arc::clone(&p), NoClock, true));
+        dispatcher::with_default(&d, || tracing::info!(status = 400_u64));
+        p.flush_all();
+        let tile = p.try_recv_tile().expect("first tile ready");
+
+        let (done, finish) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            dispatcher::with_default(&d, || tracing::info!(status = 401_u64));
+            done.send(()).unwrap();
+        });
+
+        let deadline = Instant::now() + WAIT;
+        while p.credit_waiter_count() == 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(p.credit_waiter_count(), 1);
+
+        drop(tile);
+        finish
+            .recv_timeout(WAIT)
+            .expect("dropping raw read tile must wake parked Authoritative writer");
+        writer.join().expect("writer thread panicked");
+
+        p.flush_and_close();
+        assert_eq!(p.dropped_events(), 0);
+        let tile2 = p.try_recv_tile().expect("second tile delivered");
+        assert_eq!(tile2.len(), 1);
+        p.return_healthy_tile(tile2);
+    }
 }
