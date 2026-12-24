@@ -281,12 +281,17 @@ fn main() {
         sc.ex4.forced_gap_col.missing_open_report.broken_parent_links,
     );
     println!(
-        "| **Ex5** Independent post-producer-death reader + hardened symbolic verifier | Full 8/8: {} ({}/8, producer dropped before decode, `follows_from={}`, `status={:?}`, `payload={:?}`) | Full 8/8: {} ({}/8, producer dropped before decode, `follows_from={}`, `status={:?}`, `payload={:?}`) |",
+        "| **Ex5** Independent post-producer-death reader + hardened symbolic verifier | `TracingLayer`: {} ({}/8, `follows_from={}`, `status={:?}`, `payload={:?}`); **`RingweaveSubscriber` (zero-`Registry`)**: {} ({}/8, `follows_from={}`, `status={:?}`, `payload={:?}`) | Full 8/8: {} ({}/8, producer dropped before decode, `follows_from={}`, `status={:?}`, `payload={:?}`) |",
         pass_fail(sc.ex5.row.full_contract_report.complete),
         sc.ex5.row.observations_decoded,
         sc.ex5.row.follows_from_observed,
         sc.ex5.row.error_status_observed,
         sc.ex5.row.error_payload_observed,
+        pass_fail(sc.ex5.row_subscriber.full_contract_report.complete),
+        sc.ex5.row_subscriber.observations_decoded,
+        sc.ex5.row_subscriber.follows_from_observed,
+        sc.ex5.row_subscriber.error_status_observed,
+        sc.ex5.row_subscriber.error_payload_observed,
         pass_fail(sc.ex5.col.full_contract_report.complete),
         sc.ex5.col.observations_decoded,
         sc.ex5.col.follows_from_observed,
@@ -621,7 +626,7 @@ fn main() {
     println!();
     println!("| Assembly | Producer Dropped Before Decode | Batches | Decoded Obs | Full 8/8 (w/ `follows_from`) | Core 7/7 | `stage` Updates | Error `status` / `payload` | Notes |");
     println!("|---|---|---:|---:|---|---|---|---|---|");
-    for a in [&sc.ex5.row, &sc.ex5.col] {
+    for a in [&sc.ex5.row, &sc.ex5.row_subscriber, &sc.ex5.col] {
         let core_cell = if a.full_contract_report.complete {
             "N/A (full 8/8 PASS)"
         } else {
@@ -647,51 +652,65 @@ fn main() {
     println!();
     println!("### Ex5 Negative Verifier & Dictionary Proofs");
     println!();
-    println!("| Negative Proof | Row Verdict | Column Verdict |");
-    println!("|---|---|---|");
+    println!("| Negative Proof | Row (`TracingLayer`) | Row (`RingweaveSubscriber`) | Column Verdict |");
+    println!("|---|---|---|---|");
     println!(
-        "| **1a. Substituted parent** (`req_a` error -> `req_b` stamp) | {} (`complete={}`, `wrong_parent_links={}`) | {} (`complete={}`, `wrong_parent_links={}`) |",
+        "| **1a. Substituted parent** (`req_a` error -> `req_b` stamp) | {} (`complete={}`, `wrong_parent_links={}`) | {} (`complete={}`, `wrong_parent_links={}`) | {} (`complete={}`, `wrong_parent_links={}`) |",
         pass_fail(!np.substituted_parent_row.complete && np.substituted_parent_row.wrong_parent_links >= 1),
         np.substituted_parent_row.complete,
         np.substituted_parent_row.wrong_parent_links,
+        pass_fail(!np.substituted_parent_row_subscriber.complete && np.substituted_parent_row_subscriber.wrong_parent_links >= 1),
+        np.substituted_parent_row_subscriber.complete,
+        np.substituted_parent_row_subscriber.wrong_parent_links,
         pass_fail(!np.substituted_parent_col.complete && np.substituted_parent_col.wrong_parent_links >= 1),
         np.substituted_parent_col.complete,
         np.substituted_parent_col.wrong_parent_links,
     );
     println!(
-        "| **1b. Cleared parent** (`req_a` error -> `0`) | {} (`complete={}`, `wrong_parent_links={}`) | {} (`complete={}`, `wrong_parent_links={}`) |",
+        "| **1b. Cleared parent** (`req_a` error -> `0`) | {} (`complete={}`, `wrong_parent_links={}`) | {} (`complete={}`, `wrong_parent_links={}`) | {} (`complete={}`, `wrong_parent_links={}`) |",
         pass_fail(!np.cleared_parent_row.complete && np.cleared_parent_row.wrong_parent_links >= 1),
         np.cleared_parent_row.complete,
         np.cleared_parent_row.wrong_parent_links,
+        pass_fail(!np.cleared_parent_row_subscriber.complete && np.cleared_parent_row_subscriber.wrong_parent_links >= 1),
+        np.cleared_parent_row_subscriber.complete,
+        np.cleared_parent_row_subscriber.wrong_parent_links,
         pass_fail(!np.cleared_parent_col.complete && np.cleared_parent_col.wrong_parent_links >= 1),
         np.cleared_parent_col.complete,
         np.cleared_parent_col.wrong_parent_links,
     );
     println!(
-        "| **2a. Omitted field** (drop `payload` on error) | {} (`complete={}`, `missing_fields={}`) | {} (`complete={}`, `missing_fields={}`) |",
+        "| **2a. Omitted field** (drop `payload` on error) | {} (`complete={}`, `missing_fields={}`) | {} (`complete={}`, `missing_fields={}`) | {} (`complete={}`, `missing_fields={}`) |",
         pass_fail(!np.omitted_field_row.complete && np.omitted_field_row.missing_fields >= 1),
         np.omitted_field_row.complete,
         np.omitted_field_row.missing_fields,
+        pass_fail(!np.omitted_field_row_subscriber.complete && np.omitted_field_row_subscriber.missing_fields >= 1),
+        np.omitted_field_row_subscriber.complete,
+        np.omitted_field_row_subscriber.missing_fields,
         pass_fail(!np.omitted_field_col.complete && np.omitted_field_col.missing_fields >= 1),
         np.omitted_field_col.complete,
         np.omitted_field_col.missing_fields,
     );
     println!(
-        "| **2b. Unexpected field** (inject `injected=999`) | {} (`complete={}`, `unexpected_fields={}`) | {} (`complete={}`, `unexpected_fields={}`) |",
+        "| **2b. Unexpected field** (inject `injected=999`) | {} (`complete={}`, `unexpected_fields={}`) | {} (`complete={}`, `unexpected_fields={}`) | {} (`complete={}`, `unexpected_fields={}`) |",
         pass_fail(!np.unexpected_field_row.complete && np.unexpected_field_row.unexpected_fields >= 1),
         np.unexpected_field_row.complete,
         np.unexpected_field_row.unexpected_fields,
+        pass_fail(!np.unexpected_field_row_subscriber.complete && np.unexpected_field_row_subscriber.unexpected_fields >= 1),
+        np.unexpected_field_row_subscriber.complete,
+        np.unexpected_field_row_subscriber.unexpected_fields,
         pass_fail(!np.unexpected_field_col.complete && np.unexpected_field_col.unexpected_fields >= 1),
         np.unexpected_field_col.complete,
         np.unexpected_field_col.unexpected_fields,
     );
     println!(
-        "| **3. Missing / unbound `extra` dictionary** (bare `UInt16`) | {} (`{}`) | N/A (Column uses self-contained JSON string) |",
+        "| **3. Missing / unbound `extra` dictionary** (bare `UInt16`) | {} (`{}`) | {} (shared `ArrowProcessor` schema) | N/A (Column uses self-contained JSON string) |",
         pass_fail(np.missing_dictionary_rejected),
         np.missing_dictionary_error,
+        pass_fail(np.missing_dictionary_rejected),
     );
     println!(
-        "| **Cross-producer symbol 0 isolation** (`cost` vs `count`, both dropped) | {} | N/A (Column uses string keys in JSON) |",
+        "| **Cross-producer symbol 0 isolation** (`cost` vs `count`, both dropped) | {} | {} (shared `ArrowProcessor` schema) | N/A (Column uses string keys in JSON) |",
+        pass_fail(np.cross_producer_symbol_isolation_ok),
         pass_fail(np.cross_producer_symbol_isolation_ok),
     );
 }

@@ -576,46 +576,44 @@ fn exercise_5_independent_post_producer_death_reader_and_negative_proofs() {
     let r = run_exercise_5();
 
     assert!(r.row.producer_dropped_before_decode);
+    assert!(r.row_subscriber.producer_dropped_before_decode);
     assert!(r.col.producer_dropped_before_decode);
 
-    // Column: passes full 8/8 symbolic contract (including `follows_from` edge, both
-    // `stage` updates across workers, control char `\u{0001}`, and signed `-3_i64`).
-    assert!(r.col.full_contract_report.complete);
-    assert_eq!(r.col.full_contract_report.expected_count, 8);
-    assert_eq!(r.col.full_contract_report.observed_count, 8);
-    assert_eq!(r.col.full_contract_report.wrong_parent_links, 0);
-    assert_eq!(r.col.full_contract_report.missing_fields, 0);
-    assert_eq!(r.col.full_contract_report.unexpected_fields, 0);
-    assert!(r.col.follows_from_observed);
-    assert_eq!(r.col.stage_updates_observed, vec!["parsed", "routed"]);
-    assert_eq!(r.col.error_status_observed, Some(TypedValue::I64(-3)));
-    assert_eq!(
-        r.col.error_payload_observed,
-        Some(TypedValue::Str("a\u{0001}b".to_owned()))
-    );
-
-    // Row: passes full 8/8 symbolic contract (including `follows_from` edge via
-    // `TracingLayer::on_follows_from`, both `stage` updates across workers,
-    // control char `\u{0001}`, and signed `-3_i64`) with ZERO `SymbolDict` /
-    // producer handles alive!
-    assert!(r.row.full_contract_report.complete);
-    assert_eq!(r.row.full_contract_report.expected_count, 8);
-    assert_eq!(r.row.full_contract_report.observed_count, 8);
-    assert_eq!(r.row.full_contract_report.missing_events, 0);
-    assert_eq!(r.row.full_contract_report.wrong_parent_links, 0);
-    assert_eq!(r.row.full_contract_report.missing_fields, 0);
-    assert_eq!(r.row.full_contract_report.unexpected_fields, 0);
-    assert!(r.row.follows_from_observed);
-    assert_eq!(r.row.stage_updates_observed, vec!["parsed", "routed"]);
-    assert_eq!(r.row.error_status_observed, Some(TypedValue::I64(-3)));
-    assert_eq!(
-        r.row.error_payload_observed,
-        Some(TypedValue::Str("a\u{0001}b".to_owned()))
-    );
+    // Column, Row (TracingLayer + Registry), AND graduated Row (RingweaveSubscriber,
+    // zero-Registry) all pass the full 8/8 symbolic contract (including `follows_from`
+    // edge, both `stage` updates across workers, control char `\u{0001}`, and signed
+    // `-3_i64`) with ZERO producer handles / `SymbolDict` alive!
+    for res in [&r.row, &r.row_subscriber, &r.col] {
+        assert!(
+            res.full_contract_report.complete,
+            "{}: expected full 8/8 contract PASS, got {:?}",
+            res.assembly,
+            res.full_contract_report
+        );
+        assert_eq!(res.full_contract_report.expected_count, 8, "{}", res.assembly);
+        assert_eq!(res.full_contract_report.observed_count, 8, "{}", res.assembly);
+        assert_eq!(res.full_contract_report.missing_events, 0, "{}", res.assembly);
+        assert_eq!(res.full_contract_report.wrong_parent_links, 0, "{}", res.assembly);
+        assert_eq!(res.full_contract_report.missing_fields, 0, "{}", res.assembly);
+        assert_eq!(res.full_contract_report.unexpected_fields, 0, "{}", res.assembly);
+        assert!(res.follows_from_observed, "{}", res.assembly);
+        assert_eq!(res.stage_updates_observed, vec!["parsed", "routed"], "{}", res.assembly);
+        assert_eq!(res.error_status_observed, Some(TypedValue::I64(-3)), "{}", res.assembly);
+        assert_eq!(
+            res.error_payload_observed,
+            Some(TypedValue::Str("a\u{0001}b".to_owned())),
+            "{}",
+            res.assembly
+        );
+    }
 
     // Negative verifier proof #1a: Substituted parent (`req_a` error -> `req_b` stamp).
     let np = &r.negative_proofs;
-    for rep in [&np.substituted_parent_row, &np.substituted_parent_col] {
+    for rep in [
+        &np.substituted_parent_row,
+        &np.substituted_parent_row_subscriber,
+        &np.substituted_parent_col,
+    ] {
         assert!(!rep.complete, "substituted parent must fail completeness");
         assert!(
             rep.wrong_parent_links >= 1,
@@ -624,7 +622,11 @@ fn exercise_5_independent_post_producer_death_reader_and_negative_proofs() {
     }
 
     // Negative verifier proof #1b: Cleared parent (`req_a` error -> `0`).
-    for rep in [&np.cleared_parent_row, &np.cleared_parent_col] {
+    for rep in [
+        &np.cleared_parent_row,
+        &np.cleared_parent_row_subscriber,
+        &np.cleared_parent_col,
+    ] {
         assert!(!rep.complete, "cleared parent (0) must fail completeness");
         assert!(
             rep.wrong_parent_links >= 1,
@@ -633,7 +635,11 @@ fn exercise_5_independent_post_producer_death_reader_and_negative_proofs() {
     }
 
     // Negative verifier proof #2a: Omitted field occurrence.
-    for rep in [&np.omitted_field_row, &np.omitted_field_col] {
+    for rep in [
+        &np.omitted_field_row,
+        &np.omitted_field_row_subscriber,
+        &np.omitted_field_col,
+    ] {
         assert!(!rep.complete, "omitted field must fail completeness");
         assert!(
             rep.missing_fields >= 1,
@@ -642,7 +648,11 @@ fn exercise_5_independent_post_producer_death_reader_and_negative_proofs() {
     }
 
     // Negative verifier proof #2b: Unexpected injected field occurrence.
-    for rep in [&np.unexpected_field_row, &np.unexpected_field_col] {
+    for rep in [
+        &np.unexpected_field_row,
+        &np.unexpected_field_row_subscriber,
+        &np.unexpected_field_col,
+    ] {
         assert!(!rep.complete, "unexpected field must fail completeness");
         assert!(
             rep.unexpected_fields >= 1,

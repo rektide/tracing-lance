@@ -41,7 +41,8 @@ use trace_arrow::{
     ArrowProcessor, BatchTapLease, BatchTapStatsSnapshot, KnownKey, batch_tap, wrap_batch_tap,
 };
 use trace_capture::{
-    DeliveryPolicy as RowPolicy, TracingLayer, TracingSite, reset_thread_cursor,
+    DeliveryPolicy as RowPolicy, RingweaveSubscriber, TracingLayer, TracingSite,
+    reset_thread_cursor,
 };
 use trace_driver::{DriverHandle, ParkedWake};
 use trace_event::{ClockCalibration, EventSlot, NoClock, SiteDescriptor};
@@ -3434,15 +3435,19 @@ pub struct PostProducerDeathAssemblyResult {
 pub struct NegativeVerifierProofs {
     /// Proof 1a: Rewrite `req_a`'s error `related` to `req_b`'s `stamp`.
     pub substituted_parent_row: CompletenessReport,
+    pub substituted_parent_row_subscriber: CompletenessReport,
     pub substituted_parent_col: CompletenessReport,
     /// Proof 1b: Clear `req_a`'s error `related` to `0`.
     pub cleared_parent_row: CompletenessReport,
+    pub cleared_parent_row_subscriber: CompletenessReport,
     pub cleared_parent_col: CompletenessReport,
     /// Proof 2a: Omit one expected field occurrence (`payload` on `req_a`'s error).
     pub omitted_field_row: CompletenessReport,
+    pub omitted_field_row_subscriber: CompletenessReport,
     pub omitted_field_col: CompletenessReport,
     /// Proof 2b: Inject an unexpected field occurrence (`injected = 999`).
     pub unexpected_field_row: CompletenessReport,
+    pub unexpected_field_row_subscriber: CompletenessReport,
     pub unexpected_field_col: CompletenessReport,
     /// Proof 3: Craft a `RecordBatch` whose `extra.key_sym` is bare `UInt16`
     /// (missing self-contained `Dictionary(UInt16, Utf8)`).
@@ -3459,6 +3464,7 @@ pub struct Exercise5Report {
     pub cpu_origin: usize,
     pub cpu_worker: usize,
     pub row: PostProducerDeathAssemblyResult,
+    pub row_subscriber: PostProducerDeathAssemblyResult,
     pub col: PostProducerDeathAssemblyResult,
     pub negative_proofs: NegativeVerifierProofs,
 }
@@ -3851,7 +3857,7 @@ pub fn run_exercise_5() -> Exercise5Report {
     let full_expected = ex5_expected_observations(true);
     let core_expected = ex5_expected_observations(false);
 
-    // --- Row Assembly: drop ALL producers, pools, drivers, subscribers, ArrowProcessors BEFORE decode ---
+    // --- Row Assembly (TracingLayer + Registry): drop ALL producers, pools, drivers, subscribers, ArrowProcessors BEFORE decode ---
     let row_batches: Vec<RecordBatch> = {
         let (p, r) = pool(Config::fixed(8, 64, 2048));
         let layer = TracingLayer::single(p.clone(), NoClock, RowPolicy::Authoritative, false);
@@ -3879,6 +3885,35 @@ pub fn run_exercise_5() -> Exercise5Report {
     let row_obs = try_normalize_row_batches(&row_batches)
         .expect("producer-free Row decode must succeed");
     drop(row_batches);
+
+    // --- Row Assembly (RingweaveSubscriber, zero-Registry): drop ALL producers, pools, drivers, subscribers, ArrowProcessors BEFORE decode ---
+    let row_sub_batches: Vec<RecordBatch> = {
+        let (p, r) = pool(Config::fixed(8, 64, 2048));
+        let sub = RingweaveSubscriber::new(p.clone(), NoClock, RowPolicy::Authoritative);
+        let dispatch = tracing::Dispatch::new(sub);
+        let out: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
+        let out_cb = out.clone();
+        let known = row_known_keys_standard();
+        let arrow = ArrowProcessor::new(&known, 64, move |b| {
+            out_cb.lock().unwrap().push(b);
+        });
+        let drv = DriverHandle::spawn(r, arrow, ParkedWake::default(), 64);
+
+        emit_exercise_5_workload(&dispatch, cpu_origin, cpu_worker, reset_thread_cursor);
+
+        let arrow_done = drv.shutdown();
+        drop(dispatch);
+        drop(arrow_done);
+        drop(p);
+        Arc::try_unwrap(out)
+            .expect("sole owner of exported Row RingweaveSubscriber batches")
+            .into_inner()
+            .unwrap()
+    };
+    let row_sub_batches_exported = row_sub_batches.len();
+    let row_sub_obs = try_normalize_row_batches(&row_sub_batches)
+        .expect("producer-free Row RingweaveSubscriber decode must succeed");
+    drop(row_sub_batches);
 
     // --- Column Assembly: drop ALL producers, pools, subscribers, recorders BEFORE decode ---
     let col_batches: Vec<RecordBatch> = {
@@ -3919,9 +3954,17 @@ pub fn run_exercise_5() -> Exercise5Report {
     drop(col_batches);
 
     let row = summarize_ex5_assembly(
-        "Row (crates/*)",
+        "Row (TracingLayer + Registry)",
         row_batches_exported,
         &row_obs,
+        &full_expected,
+        &core_expected,
+        "Complete 8/8 including follows_from, cross-worker record updates, control-char \\u0001, and signed -3_i64",
+    );
+    let row_subscriber = summarize_ex5_assembly(
+        "Row (RingweaveSubscriber, zero-Registry)",
+        row_sub_batches_exported,
+        &row_sub_obs,
         &full_expected,
         &core_expected,
         "Complete 8/8 including follows_from, cross-worker record updates, control-char \\u0001, and signed -3_i64",
@@ -3935,13 +3978,20 @@ pub fn run_exercise_5() -> Exercise5Report {
         "Complete 8/8 including follows_from, cross-worker record updates, control-char \\u0001, and signed -3_i64",
     );
 
-    // Negative verifier proofs against both Row and Column (full 8-obs baseline).
+    // Negative verifier proofs against Row (TracingLayer), Row (RingweaveSubscriber),
+    // and Column (full 8-obs baseline).
     let (
         substituted_parent_row,
         cleared_parent_row,
         omitted_field_row,
         unexpected_field_row,
     ) = run_negative_mutations(&row_obs, &full_expected);
+    let (
+        substituted_parent_row_subscriber,
+        cleared_parent_row_subscriber,
+        omitted_field_row_subscriber,
+        unexpected_field_row_subscriber,
+    ) = run_negative_mutations(&row_sub_obs, &full_expected);
     let (
         substituted_parent_col,
         cleared_parent_col,
@@ -3963,15 +4013,20 @@ pub fn run_exercise_5() -> Exercise5Report {
         cpu_origin,
         cpu_worker,
         row,
+        row_subscriber,
         col,
         negative_proofs: NegativeVerifierProofs {
             substituted_parent_row,
+            substituted_parent_row_subscriber,
             substituted_parent_col,
             cleared_parent_row,
+            cleared_parent_row_subscriber,
             cleared_parent_col,
             omitted_field_row,
+            omitted_field_row_subscriber,
             omitted_field_col,
             unexpected_field_row,
+            unexpected_field_row_subscriber,
             unexpected_field_col,
             missing_dictionary_rejected,
             missing_dictionary_error,

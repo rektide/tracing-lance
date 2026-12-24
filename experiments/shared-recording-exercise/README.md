@@ -5,7 +5,7 @@ description: "Falsifiable, schema-neutral, producer-free recording harness compa
 resource: /experiments/shared-recording-exercise/README.md
 status: observed
 generated: { by: 'model:google/antigravity', at: 2026-12-23 }
-updated: 2026-12-23
+updated: 2026-12-24
 sources:
   - { resource: 'agy://54f93c04-a053-43e1-8751-ed7f398a7859', title: 'Built the shared-recording-exercise crate, common verification model, 4 adversarial exercises, release tests, and baseline scorecard' }
   - { resource: 'agy://369c01b8-b469-4d60-b78a-a0b75f00fbe2', title: 'Row Step 4 verification: added Ex3b uncapped mode + segment reuse, updated Ex3c decoded status assertion, added Ex4b max_batch_age=10ms idle-flush check, and recorded Row Before vs. After scorecard' }
@@ -13,7 +13,9 @@ sources:
   - { resource: 'agy://8c333901-97fc-43ba-9e87-efb3936ba3c7', title: 'Ex2 decoupled optional consumer Step 4 verification: added Ex2-Row-Tap1 (NonBlockingTap), Ex2-Row-Tap2 (ArrowProcessor + BatchTap), and Ex2-Column-Tap2 (Capped(4) + headroom_batch_tap for Auth/Obs) controls, tests, and Before vs. After scorecard' }
   - { resource: 'agy://2daac561-947c-492b-9738-a8ab46fb426e', title: 'toolkit-review0 Step 5 verification: upgraded to producer-free Row/Column decoders with ExtraValueTag & repeated-occurrence preservation, added hardened symbolic completeness verifier, added Exercise 5 post-producer-death reader + 3 negative proofs, tightened Ex2 barrier & paced/unpaced controls and Ex4 3 publication-order + combined 3-tile headroom controls' }
   - { resource: 'agy://bff7383b-af40-40a3-b8fb-efad607adeb8', title: 'Wired Layer::on_follows_from in trace-capture and verified Row matches Column with full 8/8 PASS on Exercise 5' }
-  - { resource: /crates/capture/src/lib.rs, title: 'Row TracingLayer zero-alloc capture with Layer::on_follows_from emitting inline ScalarTag::U64 follows_from records' }
+  - { resource: 'agy://bd8123ae-6d66-4a52-b445-c6d627cfff13', title: 'Added graduated Row RingweaveSubscriber (zero-Registry) alongside Row TracingLayer and Column in Exercise 5 with full 8/8 PASS and negative verifier proofs' }
+  - { resource: /crates/capture/src/lib.rs, title: 'Row TracingLayer zero-alloc capture and EmitSink trait with Layer::on_follows_from emitting inline ScalarTag::U64 follows_from records' }
+  - { resource: /crates/capture/src/subscriber.rs, title: 'Graduated zero-Registry RingweaveSubscriber parameterized over EmitSink with callsite metadata recovery, clone tracking, and record_follows_from' }
   - { resource: /design/architecture/crossroads0.gpt63a.md, title: 'Specification of the 4 shared adversarial recording comparisons' }
   - { resource: /design/architecture/quiet-lane0.gpt63a.md, title: 'Two-CPU quiet-lane parent visibility, lone-error, and write-headroom controls' }
   - { resource: /design/architecture/toolkit-review0.gpt63a.md, title: 'Composition review driving Steps 1–5 hardening: progress/finality, single-owner headroom, self-contained dictionaries, symbolic edge verification, and Exercise 5 post-producer-death reader' }
@@ -53,7 +55,7 @@ hardened order-independent `verify_symbolic_completeness`.
 | **§2 Single-owner headroom & Ex2 pacing/barrier transparency** (Steps 4–5) | Column `with_pool_write_headroom(1)` + `headroom_batch_tap(pool, 1, ...)` share `SoaTilePool::available_write_tiles()` as single ground truth — all 3 combined 3-tile retention cases (`nothing` / `first lease` / `cloned column with lease dropped`) now achieve **`2` triggers and `0` drops** in Ex4d. Ex2 now uses explicit `Arc<Barrier>` gates proving the optional worker is actively holding its batch/lease at the sample instant, and runs **both** `paced (20ms yield)` (`5,120` rows, `0` drops) and `unpaced (tight loop)` (`3,072` rows, `2,048` drops) Observability controls transparently. |
 | **§3 Interpretation travels with the bytes** (Steps 3–5: `cf0537be`, `0a00c866`, Step 5) | Row `ArrowProcessor` embeds `Dictionary(UInt16, Utf8)` + `ExtraValueTag` directly in `extra` (`decode_extra_row`); `normalize_row_batches` takes **zero `SymbolDict`**, cross-producer symbol-0 collisions (`cost` vs `count`) decode cleanly after both producers drop, and bare `UInt16` `extra.key_sym` fails with `Err(DecodeError::MissingExtraDictionary)`. Ex3c Row `status:u64` schema now passes with **`0` mismatches** (`status = I64(-3)`, `custom_neg = I64(-99)`, typed `status` column `NULL`). Column binds tiles to `pool_id` (`TileOriginMismatch`) and derives sweep/headroom from the recorder's own pool. |
 | **§4 Hardened completeness, control-char fidelity & all 3 publication orders** (Steps 4–5) | Added `SymbolicExpected` / `ExpectedLink::{None, Span(&'static str)}` / `verify_symbolic_completeness` tracking `wrong_parent_links`, `missing_fields`, and `unexpected_fields` over ordered `Vec<(String, TypedValue)>`. Column JSON escapes & unescapes `\u00XX` control chars (`a\u{0001}b`) losslessly. Ex4a verifies `with_pool_trigger_sweep()` across all **3** publication orders (`process_before_close`, `close_first`, `rotate_zero_age_first`) — all export `3,074` rows with parent `Open` and **`0` broken links**. |
-| **Suggested Next Turn — Exercise 5 Independent Post-Producer-Death Reader** (Step 5 + `863eec60`) | Opens `req_a` + `req_b`, records `req_b.follows_from(&req_a)`, moves `req_a` to another OS worker/CPU (`Cpus_allowed_list`), updates `stage` twice (`parsed`, `routed`), emits quiet `ERROR` with `status = -3_i64` and `payload = "a\u{0001}b"`, **explicitly drops all producers/pools/drivers/subscribers/`ArrowProcessor`s BEFORE decoding**, and proves all 3 negative verifier controls fail cleanly (substituted & cleared `0` parent, omitted & unexpected field, bare-`UInt16` missing dictionary). With `trace_capture::TracingLayer::on_follows_from` wired (`863eec60`), **both Row AND Column pass the full 8/8 contract** (`follows_from = true`, `missing_events = 0`, `wrong_parent_links = 0`). |
+| **Suggested Next Turn — Exercise 5 Independent Post-Producer-Death Reader** (Step 5 + `863eec60` + `RingweaveSubscriber`) | Opens `req_a` + `req_b`, records `req_b.follows_from(&req_a)`, moves `req_a` to another OS worker/CPU (`Cpus_allowed_list`), updates `stage` twice (`parsed`, `routed`), emits quiet `ERROR` with `status = -3_i64` and `payload = "a\u{0001}b"`, **explicitly drops all producers/pools/drivers/subscribers/`ArrowProcessor`s BEFORE decoding**, and proves all 3 negative verifier controls fail cleanly (substituted & cleared `0` parent, omitted & unexpected field, bare-`UInt16` missing dictionary). **Row (`TracingLayer + Registry`), graduated Row (`RingweaveSubscriber`, zero-`Registry`), AND Column all pass the full 8/8 contract** (`follows_from = true`, `missing_events = 0`, `wrong_parent_links = 0`). |
 
 ## Current Scorecard (Release Run)
 
@@ -75,7 +77,7 @@ Observed on Linux x86-64 (Ex1 spread `[0, 1, 2, 3]`, Ex4 migration
 | **Ex4b** Lone `ERROR` visibility without explicit flush (50 ms window) | Default (`max_batch_age=None`): Transport PASS (`Some(9) us`), Arrow[64] FAIL; Opt-in (`max_batch_age=10ms`): Arrow[64] PASS (`Some(10347) us`, `1` row) | Default (no `max_tile_age`): FAIL; Opt-in (`max_tile_age=10ms`): PASS (`Some(10144) us`, `1` row) |
 | **Ex4d** `Capped(3)` write headroom + combined 3-tile recorder+tap control | N/A (Row copies out of transport pool) | Single-control: Default FAIL (`1` drop) / `with_pool_write_headroom(1)` PASS (`0` drops, `1` trigger); **Combined 3-tile (nothing / lease / cloned col)**: PASS (all 3: `2` triggers, `0` drops, recycled) |
 | **Ex4c** Forced gap check (drop middle row & drop `Open`) | PASS (mid `complete=false`, `missing=1`; open `broken=2`) | PASS (mid `complete=false`, `missing=1`; open `broken=2`) |
-| **Ex5** Independent post-producer-death reader + hardened symbolic verifier | Full 8/8: PASS (`8/8`, producer dropped before decode, `follows_from=true`, `status=Some(I64(-3))`, `payload=Some(Str("a\u{1}b"))`) | Full 8/8: PASS (`8/8`, producer dropped before decode, `follows_from=true`, `status=Some(I64(-3))`, `payload=Some(Str("a\u{1}b"))`) |
+| **Ex5** Independent post-producer-death reader + hardened symbolic verifier | `TracingLayer`: PASS (`8/8`, `follows_from=true`, `status=Some(I64(-3))`, `payload=Some(Str("a\u{1}b"))`); **`RingweaveSubscriber` (zero-`Registry`)**: PASS (`8/8`, `follows_from=true`, `status=Some(I64(-3))`, `payload=Some(Str("a\u{1}b"))`) | Full 8/8: PASS (`8/8`, producer dropped before decode, `follows_from=true`, `status=Some(I64(-3))`, `payload=Some(Str("a\u{1}b"))`) |
 
 ## Detailed Measurements
 
@@ -168,19 +170,20 @@ Observed on Linux x86-64 (Ex1 spread `[0, 1, 2, 3]`, Ex4 migration
 
 | Assembly | Producer Dropped Before Decode | Batches | Decoded Obs | Full 8/8 (w/ `follows_from`) | Core 7/7 | `stage` Updates | Error `status` / `payload` | Notes |
 |---|---|---:|---:|---|---|---|---|---|
-| Row (`crates/*`) | `true` | `1` | `8` | PASS (`missing=0`) | N/A (full 8/8 PASS) | `["parsed", "routed"]` | `Some(I64(-3))` / `Some(Str("a\u{1}b"))` | Complete `8/8` including `follows_from`, cross-worker record updates, control-char `\u0001`, and signed `-3_i64` |
+| Row (`TracingLayer + Registry`) | `true` | `1` | `8` | PASS (`missing=0`) | N/A (full 8/8 PASS) | `["parsed", "routed"]` | `Some(I64(-3))` / `Some(Str("a\u{1}b"))` | Complete `8/8` including `follows_from`, cross-worker record updates, control-char `\u0001`, and signed `-3_i64` |
+| Row (`RingweaveSubscriber`, zero-`Registry`) | `true` | `1` | `8` | PASS (`missing=0`) | N/A (full 8/8 PASS) | `["parsed", "routed"]` | `Some(I64(-3))` / `Some(Str("a\u{1}b"))` | Complete `8/8` including `follows_from`, cross-worker record updates, control-char `\u0001`, and signed `-3_i64` |
 | Column (`per-cpu-soa-pipeline`) | `true` | `2` | `8` | PASS (`missing=0`) | N/A (full 8/8 PASS) | `["parsed", "routed"]` | `Some(I64(-3))` / `Some(Str("a\u{1}b"))` | Complete `8/8` including `follows_from`, cross-worker record updates, control-char `\u0001`, and signed `-3_i64` |
 
 #### Ex5 Negative Verifier & Dictionary Proofs
 
-| Negative Proof | Row Verdict | Column Verdict |
-|---|---|---|
-| **1a. Substituted parent** (`req_a` error -> `req_b` stamp) | PASS (`complete=false`, `wrong_parent_links=1`) | PASS (`complete=false`, `wrong_parent_links=1`) |
-| **1b. Cleared parent** (`req_a` error -> `0`) | PASS (`complete=false`, `wrong_parent_links=1`) | PASS (`complete=false`, `wrong_parent_links=1`) |
-| **2a. Omitted field** (drop `payload` on error) | PASS (`complete=false`, `missing_fields=1`) | PASS (`complete=false`, `missing_fields=1`) |
-| **2b. Unexpected field** (inject `injected=999`) | PASS (`complete=false`, `unexpected_fields=1`) | PASS (`complete=false`, `unexpected_fields=1`) |
-| **3. Missing / unbound `extra` dictionary** (bare `UInt16`) | PASS (`Err(DecodeError::MissingExtraDictionary)`) | N/A (Column uses self-contained JSON string) |
-| **Cross-producer symbol 0 isolation** (`cost` vs `count`, both dropped) | PASS | N/A (Column uses string keys in JSON) |
+| Negative Proof | Row (`TracingLayer`) | Row (`RingweaveSubscriber`) | Column Verdict |
+|---|---|---|---|
+| **1a. Substituted parent** (`req_a` error -> `req_b` stamp) | PASS (`complete=false`, `wrong_parent_links=1`) | PASS (`complete=false`, `wrong_parent_links=1`) | PASS (`complete=false`, `wrong_parent_links=1`) |
+| **1b. Cleared parent** (`req_a` error -> `0`) | PASS (`complete=false`, `wrong_parent_links=1`) | PASS (`complete=false`, `wrong_parent_links=1`) | PASS (`complete=false`, `wrong_parent_links=1`) |
+| **2a. Omitted field** (drop `payload` on error) | PASS (`complete=false`, `missing_fields=1`) | PASS (`complete=false`, `missing_fields=1`) | PASS (`complete=false`, `missing_fields=1`) |
+| **2b. Unexpected field** (inject `injected=999`) | PASS (`complete=false`, `unexpected_fields=1`) | PASS (`complete=false`, `unexpected_fields=1`) | PASS (`complete=false`, `unexpected_fields=1`) |
+| **3. Missing / unbound `extra` dictionary** (bare `UInt16`) | PASS (`Err(DecodeError::MissingExtraDictionary)`) | PASS (shared `ArrowProcessor` schema) | N/A (Column uses self-contained JSON string) |
+| **Cross-producer symbol 0 isolation** (`cost` vs `count`, both dropped) | PASS | PASS (shared `ArrowProcessor` schema) | N/A (Column uses string keys in JSON) |
 
 ## Reproduction (Offline)
 
