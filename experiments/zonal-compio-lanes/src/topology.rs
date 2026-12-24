@@ -236,20 +236,24 @@ pub struct ZonalPool<T: SpillSized> {
     zones: Vec<ZoneLanes<T>>,
     lanes_per_zone: usize,
     depth: usize,
+    spill_bytes_per_block: usize,
     routing: RoutingMode,
 }
 
 /// Per-emitter cursor caching `(zone_id, lane_id, inner Cursor)` and tracking
-/// `remaining` slots until the next block-grant boundary.
+/// `remaining` slots and `spill_remaining` bytes until the next block-grant
+/// boundary.
 ///
-/// On the hot path (`remaining > 0`), emitting performs **zero** topology
-/// lookups, **zero** `rseq` reads, and **zero** `active_emitter_lanes` loads.
+/// On the hot path (`remaining > 0`, `spill_bytes.len() <= spill_remaining`,
+/// and `lane_id < active_emitter_lanes`), emitting performs **zero** topology
+/// lookups and **zero** `rseq` reads.
 #[derive(Default)]
 pub struct ZonalCursor {
     bound_pool_id: u64,
     zone_id: u16,
     lane_id: u16,
     remaining: usize,
+    spill_remaining: usize,
     inner: Cursor,
     /// Total block-grant boundary evaluations performed by this cursor.
     pub grants: u64,
@@ -276,6 +280,7 @@ impl ZonalCursor {
         self.zone_id = 0;
         self.lane_id = 0;
         self.remaining = 0;
+        self.spill_remaining = 0;
         self.inner = Cursor::default();
     }
 }
@@ -316,6 +321,7 @@ pub fn zonal_pool<T: SpillSized>(
         zones,
         lanes_per_zone,
         depth: pool_config.depth,
+        spill_bytes_per_block: pool_config.spill_bytes_per_block,
         routing,
     });
     (zp, readers)
@@ -370,6 +376,17 @@ impl<T: SpillSized> ZonalPool<T> {
         self.routing
     }
 
+    #[inline(always)]
+    fn can_fast_path(&self, cursor: &ZonalCursor, spill_len: usize) -> bool {
+        cursor.bound_pool_id == self.id
+            && cursor.remaining > 0
+            && spill_len <= cursor.spill_remaining
+            && cursor.lane_id
+                < self.zones[cursor.zone_id as usize]
+                    .active_emitter_lanes
+                    .load(Ordering::Acquire)
+    }
+
     /// Non-blocking observability emit with zero hot-path topology lookups.
     #[inline(always)]
     pub fn try_emit(
@@ -378,28 +395,36 @@ impl<T: SpillSized> ZonalPool<T> {
         row: T,
         spill_bytes: &[u8],
     ) -> Result<Admission, Refusal> {
-        if cursor.remaining > 0 && cursor.bound_pool_id == self.id {
+        if self.can_fast_path(cursor, spill_bytes.len()) {
             let pool = &self.zones[cursor.zone_id as usize].lanes[cursor.lane_id as usize];
             match pool.try_emit(&mut cursor.inner, row, spill_bytes) {
                 Ok(Admission::Continued(blk)) => {
                     cursor.remaining -= 1;
+                    cursor.spill_remaining = cursor
+                        .spill_remaining
+                        .saturating_sub(spill_bytes.len());
                     return Ok(Admission::Continued(blk));
                 }
                 Ok(Admission::Granted(blk)) => {
-                    // Block was recalled early or spill ring filled before depth.
+                    // Block was recalled early by reader.
                     let active = self.zones[cursor.zone_id as usize]
                         .active_emitter_lanes
-                        .load(Ordering::Relaxed);
-                    cursor.remaining = if cursor.lane_id < active {
-                        self.depth.saturating_sub(1)
+                        .load(Ordering::Acquire);
+                    if cursor.lane_id < active {
+                        cursor.remaining = self.depth.saturating_sub(1);
+                        cursor.spill_remaining = self
+                            .spill_bytes_per_block
+                            .saturating_sub(spill_bytes.len());
                     } else {
-                        0
-                    };
+                        cursor.remaining = 0;
+                        cursor.spill_remaining = 0;
+                    }
                     cursor.grants += 1;
                     return Ok(Admission::Granted(blk));
                 }
                 Err(Refusal::WrongRun) => {
                     cursor.remaining = 0;
+                    cursor.spill_remaining = 0;
                     cursor.inner = Cursor::default();
                     return Err(Refusal::WrongRun);
                 }
@@ -417,27 +442,36 @@ impl<T: SpillSized> ZonalPool<T> {
         row: T,
         spill_bytes: &[u8],
     ) -> Result<Admission, Refusal> {
-        if cursor.remaining > 0 && cursor.bound_pool_id == self.id {
+        if self.can_fast_path(cursor, spill_bytes.len()) {
             let pool = &self.zones[cursor.zone_id as usize].lanes[cursor.lane_id as usize];
             match pool.emit_blocking(&mut cursor.inner, row, spill_bytes) {
                 Ok(Admission::Continued(blk)) => {
                     cursor.remaining -= 1;
+                    cursor.spill_remaining = cursor
+                        .spill_remaining
+                        .saturating_sub(spill_bytes.len());
                     return Ok(Admission::Continued(blk));
                 }
                 Ok(Admission::Granted(blk)) => {
+                    // Block was recalled early by reader.
                     let active = self.zones[cursor.zone_id as usize]
                         .active_emitter_lanes
-                        .load(Ordering::Relaxed);
-                    cursor.remaining = if cursor.lane_id < active {
-                        self.depth.saturating_sub(1)
+                        .load(Ordering::Acquire);
+                    if cursor.lane_id < active {
+                        cursor.remaining = self.depth.saturating_sub(1);
+                        cursor.spill_remaining = self
+                            .spill_bytes_per_block
+                            .saturating_sub(spill_bytes.len());
                     } else {
-                        0
-                    };
+                        cursor.remaining = 0;
+                        cursor.spill_remaining = 0;
+                    }
                     cursor.grants += 1;
                     return Ok(Admission::Granted(blk));
                 }
                 Err(Refusal::WrongRun) => {
                     cursor.remaining = 0;
+                    cursor.spill_remaining = 0;
                     cursor.inner = Cursor::default();
                     return Err(Refusal::WrongRun);
                 }
@@ -483,6 +517,8 @@ impl<T: SpillSized> ZonalPool<T> {
             cursor.bound_pool_id = self.id;
             cursor.zone_id = target_zone;
             cursor.lane_id = target_lane;
+            cursor.remaining = 0;
+            cursor.spill_remaining = 0;
             cursor.inner = Cursor::default();
         } else if target_zone != cursor.zone_id || target_lane != cursor.lane_id {
             if target_zone != cursor.zone_id {
@@ -493,6 +529,8 @@ impl<T: SpillSized> ZonalPool<T> {
             }
             cursor.zone_id = target_zone;
             cursor.lane_id = target_lane;
+            cursor.remaining = 0;
+            cursor.spill_remaining = 0;
             cursor.inner = Cursor::default();
         }
 
@@ -503,12 +541,33 @@ impl<T: SpillSized> ZonalPool<T> {
             pool.try_emit(&mut cursor.inner, row, spill_bytes)
         };
 
-        if let Ok(adm) = res {
-            cursor.grants += 1;
-            cursor.remaining = self.depth.saturating_sub(1);
-            Ok(adm)
-        } else {
-            res
+        match res {
+            Ok(Admission::Granted(blk)) => {
+                cursor.grants += 1;
+                cursor.remaining = self.depth.saturating_sub(1);
+                cursor.spill_remaining = self
+                    .spill_bytes_per_block
+                    .saturating_sub(spill_bytes.len());
+                Ok(Admission::Granted(blk))
+            }
+            Ok(Admission::Continued(blk)) => {
+                cursor.remaining = cursor.remaining.saturating_sub(1);
+                cursor.spill_remaining = cursor
+                    .spill_remaining
+                    .saturating_sub(spill_bytes.len());
+                Ok(Admission::Continued(blk))
+            }
+            Err(Refusal::WrongRun) => {
+                cursor.remaining = 0;
+                cursor.spill_remaining = 0;
+                cursor.inner = Cursor::default();
+                Err(Refusal::WrongRun)
+            }
+            Err(e) => {
+                cursor.remaining = 0;
+                cursor.spill_remaining = 0;
+                Err(e)
+            }
         }
     }
 }

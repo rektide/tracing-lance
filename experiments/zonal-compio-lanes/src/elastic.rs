@@ -12,6 +12,7 @@
 
 use crate::{sys, topology::ZonalPool};
 use std::{
+    collections::BTreeMap,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
@@ -114,6 +115,11 @@ struct LaneBundle<T: SpillSized, P: Processor<T>> {
     processor: P,
 }
 
+struct FlushTicket {
+    acks: usize,
+    drained: usize,
+}
+
 struct ZoneVault<T: SpillSized, P: Processor<T>> {
     desired_active: usize,
     last_scale_change: Instant,
@@ -123,9 +129,8 @@ struct ZoneVault<T: SpillSized, P: Processor<T>> {
     draining_queue: Vec<LaneBundle<T, P>>,
     /// Completed processors collected at shutdown, indexed by `lane_id`.
     finished: Vec<Option<P>>,
-    flush_id: u64,
-    flush_acks: usize,
-    flush_drained: usize,
+    next_flush_id: u64,
+    pending_flushes: BTreeMap<u64, FlushTicket>,
 }
 
 struct ZoneShared<T: SpillSized, P: Processor<T>> {
@@ -212,9 +217,8 @@ where
                     bundles,
                     draining_queue: Vec::new(),
                     finished,
-                    flush_id: 0,
-                    flush_acks: 0,
-                    flush_drained: 0,
+                    next_flush_id: 0,
+                    pending_flushes: BTreeMap::new(),
                 }),
                 vault_cv: Condvar::new(),
                 flush_cv: Condvar::new(),
@@ -299,10 +303,15 @@ where
         for z in &self.zones {
             let sh = &z.shared;
             let mut vault = sh.vault.lock().unwrap();
-            vault.flush_id += 1;
-            let target = vault.flush_id;
-            vault.flush_acks = 0;
-            vault.flush_drained = 0;
+            vault.next_flush_id += 1;
+            let target = vault.next_flush_id;
+            vault.pending_flushes.insert(
+                target,
+                FlushTicket {
+                    acks: 0,
+                    drained: 0,
+                },
+            );
             sh.flush_seq.store(target, Ordering::Release);
             sh.vault_cv.notify_all();
             drop(vault);
@@ -313,13 +322,22 @@ where
         }
 
         let mut total = 0;
-        for (z, _target) in self.zones.iter().zip(targets) {
+        for (z, target) in self.zones.iter().zip(targets) {
             let sh = &z.shared;
             let mut vault = sh.vault.lock().unwrap();
-            while vault.flush_acks < sh.config.max_workers {
+            loop {
+                let done = vault
+                    .pending_flushes
+                    .get(&target)
+                    .is_some_and(|t| t.acks >= sh.config.max_workers);
+                if done {
+                    if let Some(ticket) = vault.pending_flushes.remove(&target) {
+                        total += ticket.drained;
+                    }
+                    break;
+                }
                 vault = sh.flush_cv.wait(vault).unwrap();
             }
-            total += vault.flush_drained;
         }
         total
     }
@@ -361,9 +379,61 @@ fn drain_cut_and_flush<T: SpillSized, P: Processor<T>>(
     quantum: usize,
 ) -> usize {
     let mut cut = bundle.reader.cut();
-    let drained = cut.drain_all(quantum, &mut bundle.processor);
-    bundle.processor.on_flush();
-    drained
+    // `Cut::drain_all` invokes `Processor::on_flush()` once upon completion.
+    cut.drain_all(quantum, &mut bundle.processor)
+}
+
+fn ack_flush_locked<T: SpillSized, P: Processor<T>>(
+    sh: &ZoneShared<T, P>,
+    vault: &mut ZoneVault<T, P>,
+    ticket_id: u64,
+    drained: usize,
+) {
+    if let Some(ticket) = vault.pending_flushes.get_mut(&ticket_id) {
+        ticket.drained += drained;
+        ticket.acks += 1;
+        if ticket.acks >= sh.config.max_workers {
+            sh.flush_cv.notify_all();
+        }
+    }
+}
+
+fn adopt_dormant_pending<T: SpillSized, P: Processor<T>>(
+    sh: &ZoneShared<T, P>,
+    adopted_draining: &mut Vec<LaneBundle<T, P>>,
+) {
+    let active_now = usize::from(sh.metrics.active_lanes.load(Ordering::Acquire));
+    let lanes = sh.zonal_pool.lanes_per_zone();
+    let mut any_pending = false;
+    for l in active_now..lanes {
+        let lp = sh.zonal_pool.lane_pool(sh.zone_id, l);
+        if lp.free_blocks() < lp.allocated_blocks() {
+            any_pending = true;
+            break;
+        }
+    }
+    if !any_pending {
+        return;
+    }
+    let mut vault = sh.vault.lock().unwrap();
+    if !vault.draining_queue.is_empty() {
+        adopted_draining.append(&mut vault.draining_queue);
+    }
+    let desired = vault.desired_active;
+    for (l, slot) in vault
+        .bundles
+        .iter_mut()
+        .enumerate()
+        .take(lanes)
+        .skip(desired)
+    {
+        let lp = sh.zonal_pool.lane_pool(sh.zone_id, l);
+        if lp.free_blocks() < lp.allocated_blocks()
+            && let Some(b) = slot.take()
+        {
+            adopted_draining.push(b);
+        }
+    }
 }
 
 fn seal_and_finish_bundle<T: SpillSized, P: Processor<T>>(
@@ -446,40 +516,47 @@ fn run_primary_worker<T: SpillSized, P: Processor<T>>(sh: Arc<ZoneShared<T, P>>)
     let mut adopted_draining: Vec<LaneBundle<T, P>> = Vec::new();
     let mut my_flush_id = 0u64;
     let mut empty_streak = 0u32;
+    let mut busy_sweeps = 0u32;
     let mut sat_streak = 0u32;
     let mut pressure_streak = 0u32;
     let mut last_idle_flush = Instant::now();
     let quantum = sh.config.quantum;
 
     while !sh.shutdown.load(Ordering::Acquire) {
-        // 1. Handle any pending flush barrier.
-        let target_flush = sh.flush_seq.load(Ordering::Acquire);
-        if target_flush > my_flush_id {
+        // 1. Handle any pending flush barriers strictly per-ticket in FIFO order.
+        while sh.flush_seq.load(Ordering::Acquire) > my_flush_id {
+            let ticket_id = my_flush_id + 1;
+            {
+                let mut vault = sh.vault.lock().unwrap();
+                if !vault.draining_queue.is_empty() {
+                    adopted_draining.append(&mut vault.draining_queue);
+                }
+            }
             let mut drained = drain_cut_and_flush(&mut lane0, quantum);
             for b in &mut adopted_draining {
                 drained += drain_cut_and_flush(b, quantum);
             }
-            let mut vault = sh.vault.lock().unwrap();
-            vault.flush_drained += drained;
-            vault.flush_acks += 1;
-            if vault.flush_acks >= sh.config.max_workers {
-                sh.flush_cv.notify_all();
-            }
-            my_flush_id = target_flush;
             if drained > 0 {
                 sh.metrics
                     .rows_drained
                     .fetch_add(drained as u64, Ordering::Relaxed);
             }
+            let mut vault = sh.vault.lock().unwrap();
+            ack_flush_locked(&sh, &mut vault, ticket_id, drained);
+            my_flush_id = ticket_id;
         }
 
-        // 2. Adopt any draining bundles handed off by parked secondary workers.
+        // 2. Adopt any draining bundles handed off by parked secondary workers,
+        //    plus periodically check dormant lanes for raced residual leases.
         {
             if let Ok(mut vault) = sh.vault.try_lock()
                 && !vault.draining_queue.is_empty()
             {
                 adopted_draining.append(&mut vault.draining_queue);
             }
+        }
+        if busy_sweeps.is_multiple_of(64) {
+            adopt_dormant_pending(&sh, &mut adopted_draining);
         }
 
         // 3. Sweep Lane 0.
@@ -491,8 +568,17 @@ fn run_primary_worker<T: SpillSized, P: Processor<T>>(sh: Arc<ZoneShared<T, P>>)
         }
 
         // 4. Sweep any adopted draining secondary bundles with forced recall until empty.
+        let active_now = usize::from(sh.metrics.active_lanes.load(Ordering::Acquire));
         let mut idx = 0;
         while idx < adopted_draining.len() {
+            if adopted_draining[idx].lane_id < active_now {
+                let reactivated = adopted_draining.swap_remove(idx);
+                let lane_id = reactivated.lane_id;
+                let mut vault = sh.vault.lock().unwrap();
+                vault.bundles[lane_id] = Some(reactivated);
+                sh.vault_cv.notify_all();
+                continue;
+            }
             let b = &mut adopted_draining[idx];
             let g = b.reader.sweep_active(quantum, true, &mut b.processor);
             got += g;
@@ -524,8 +610,14 @@ fn run_primary_worker<T: SpillSized, P: Processor<T>>(sh: Arc<ZoneShared<T, P>>)
         // 6. Idle park + periodic `on_idle` on Lane 0 ONLY.
         if got > 0 {
             empty_streak = 0;
+            busy_sweeps = busy_sweeps.wrapping_add(1);
         } else {
             empty_streak = empty_streak.saturating_add(1);
+            busy_sweeps = 0;
+            adopt_dormant_pending(&sh, &mut adopted_draining);
+            if !adopted_draining.is_empty() {
+                continue;
+            }
             if empty_streak <= 16 {
                 std::hint::spin_loop();
             } else {
@@ -534,11 +626,11 @@ fn run_primary_worker<T: SpillSized, P: Processor<T>>(sh: Arc<ZoneShared<T, P>>)
                     sh.metrics.idle_flushes.fetch_add(1, Ordering::Relaxed);
                     last_idle_flush = Instant::now();
                 }
-                if adopted_draining.is_empty() {
+                if sh.flush_seq.load(Ordering::Acquire) == my_flush_id
+                    && !sh.shutdown.load(Ordering::Acquire)
+                {
                     let park_dur = sh.config.max_park.min(sh.config.idle_flush_interval);
                     lane0.reader.park_until_data(park_dur);
-                } else {
-                    thread::yield_now();
                 }
             }
         }
@@ -587,23 +679,29 @@ fn run_elastic_worker<T: SpillSized, P: Processor<T>>(
         let mut bundle = {
             let mut vault = sh.vault.lock().unwrap();
             loop {
-                let target_flush = sh.flush_seq.load(Ordering::Acquire);
-                if target_flush > my_flush_id {
-                    let mut drained = 0;
-                    if let Some(b) = vault.bundles[worker_idx].as_mut()
-                        && b.reader.has_pending_data()
-                    {
-                        drained = drain_cut_and_flush(b, quantum);
+                while sh.flush_seq.load(Ordering::Acquire) > my_flush_id {
+                    let ticket_id = my_flush_id + 1;
+                    let needs_drain = vault.bundles[worker_idx]
+                        .as_mut()
+                        .is_some_and(|b| b.reader.has_pending_data());
+                    let drained = if needs_drain {
+                        let mut b = vault.bundles[worker_idx].take().unwrap();
+                        drop(vault);
+                        let d = drain_cut_and_flush(&mut b, quantum);
+                        vault = sh.vault.lock().unwrap();
+                        vault.bundles[worker_idx] = Some(b);
+                        sh.vault_cv.notify_all();
+                        d
+                    } else {
+                        0
+                    };
+                    if drained > 0 {
                         sh.metrics
                             .rows_drained
                             .fetch_add(drained as u64, Ordering::Relaxed);
                     }
-                    vault.flush_drained += drained;
-                    vault.flush_acks += 1;
-                    if vault.flush_acks >= sh.config.max_workers {
-                        sh.flush_cv.notify_all();
-                    }
-                    my_flush_id = target_flush;
+                    ack_flush_locked(&sh, &mut vault, ticket_id, drained);
+                    my_flush_id = ticket_id;
                 }
 
                 if sh.shutdown.load(Ordering::Acquire) {
@@ -640,8 +738,8 @@ fn run_elastic_worker<T: SpillSized, P: Processor<T>>(
                 return;
             }
 
-            let target_flush = sh.flush_seq.load(Ordering::Acquire);
-            if target_flush > my_flush_id {
+            while sh.flush_seq.load(Ordering::Acquire) > my_flush_id {
+                let ticket_id = my_flush_id + 1;
                 let drained = drain_cut_and_flush(&mut bundle, quantum);
                 if drained > 0 {
                     sh.metrics
@@ -649,12 +747,8 @@ fn run_elastic_worker<T: SpillSized, P: Processor<T>>(
                         .fetch_add(drained as u64, Ordering::Relaxed);
                 }
                 let mut vault = sh.vault.lock().unwrap();
-                vault.flush_drained += drained;
-                vault.flush_acks += 1;
-                if vault.flush_acks >= sh.config.max_workers {
-                    sh.flush_cv.notify_all();
-                }
-                my_flush_id = target_flush;
+                ack_flush_locked(&sh, &mut vault, ticket_id, drained);
+                my_flush_id = ticket_id;
             }
 
             let got = bundle
@@ -760,8 +854,12 @@ fn run_elastic_worker<T: SpillSized, P: Processor<T>>(
                         sh.metrics.idle_flushes.fetch_add(1, Ordering::Relaxed);
                         last_idle_flush = Instant::now();
                     }
-                    let park_dur = sh.config.max_park.min(sh.config.idle_flush_interval);
-                    bundle.reader.park_until_data(park_dur);
+                    if sh.flush_seq.load(Ordering::Acquire) == my_flush_id
+                        && !sh.shutdown.load(Ordering::Acquire)
+                    {
+                        let park_dur = sh.config.max_park.min(sh.config.idle_flush_interval);
+                        bundle.reader.park_until_data(park_dur);
+                    }
                 }
             }
         }
