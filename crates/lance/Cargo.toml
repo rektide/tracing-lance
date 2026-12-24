@@ -1,0 +1,32 @@
+[workspace]
+
+[package]
+name = "trace-lance"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+arrow-array = "=59.3.3"
+arrow-buffer = "=59.3.3"
+arrow-data = "=59.3.3"
+arrow-schema = "=59.3.3"
+lance = { version = "=15.0.0", default-features = false }
+lance-io = { version = "=15.0.0", default-features = false }
+tokio = { version = "=1.55.0", features = ["macros", "rt-multi-thread", "time", "sync"] }
+uuid = { version = "=1.29.3", features = ["v4"] }
+
+trace-arrow = { path = "../arrow" }
+trace-column = { path = "../column" }
+
+[dev-dependencies]
+libc = "=0.2.192"
+tracing = { version = "=0.1.45", default-features = false, features = ["std"] }
+trace-capture = { path = "../capture" }
+trace-clock-rdtsc = { path = "../clock-rdtsc" }
+trace-driver = { path = "../driver" }
+trace-event = { path = "../event" }
+trace-lease = { path = "../lease" }
+
+[lints.rust]
+unsafe_code = "deny"

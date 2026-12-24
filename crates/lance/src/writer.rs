@@ -1,0 +1,349 @@
+//! Retained-WAL writer wrapping Lance `15.0.0` `ShardWriter`.
+//!
+//! Guarantees:
+//! - Default `enable_memtable = false` for safe zero-copy streaming with
+//!   `trace-column` (`SoaTilePool`), with opt-in `enable_memtable = true` and
+//!   [`LanceWalWriter::put_detached_batch`] for bounded pools feeding a live
+//!   Lance MemTable.
+//! - Monotonic `cumulative_rows` continuity across writer epochs by scanning
+//!   and validating existing retained WAL entries on reopen.
+//! - Fail-closed tainting: any `ShardWriter::put` error (or injected write
+//!   fault) marks the writer tainted, withholds any receipt, and rejects all
+//!   subsequent puts until the caller explicitly reopens a fresh fenced epoch.
+
+use crate::{
+    error::LanceWalError,
+    receipt::{DurabilityLevel, LanceWalReceipt, dir_to_file_uri, load_or_create_shard_meta},
+    reader::scan_retained_wal_summary,
+};
+use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
+use lance::dataset::mem_wal::{ShardWriter, ShardWriterConfig};
+use lance_io::object_store::ObjectStore;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use uuid::Uuid;
+
+/// Configuration for [`LanceWalWriter`].
+#[derive(Clone, Debug)]
+pub struct LanceWalConfig {
+    /// Lance MemWAL `dir_id` subdirectory namespace. Defaults to `""` (the
+    /// standard `_mem_wal` layout).
+    pub dir_id: String,
+    /// Whether to maintain an active in-memory Lance MemTable alongside the WAL.
+    ///
+    /// Defaults to `false` so zero-copy streaming batches from `trace-column`
+    /// (`SoaTilePool`) release their `TileGuard` pins immediately after WAL
+    /// publication. Set to `true` only when live MemTable retention is needed
+    /// (and pair with [`LanceWalWriter::put_detached_batch`] when feeding from
+    /// a capped `SoaTilePool`).
+    pub enable_memtable: bool,
+    /// Maximum active MemTable rows before background freeze.
+    pub max_memtable_rows: usize,
+    /// Maximum active MemTable bytes before background freeze.
+    /// Validated strictly `< max_unflushed_memtable_bytes` on open.
+    pub max_memtable_size: usize,
+    /// Maximum unflushed MemTable / pending WAL queue bytes before backpressure.
+    pub max_unflushed_memtable_bytes: usize,
+    /// Soft byte trigger before flushing WAL entries. Defaults to `1` so every
+    /// `put` persists immediately to a WAL entry without waiting for
+    /// `max_wal_flush_interval`.
+    pub max_wal_buffer_size: usize,
+    /// Periodic WAL flush ticker required by `lance 15.0.0` when
+    /// `durable_write = true`.
+    pub max_wal_flush_interval: Duration,
+}
+
+impl Default for LanceWalConfig {
+    fn default() -> Self {
+        Self {
+            dir_id: String::new(),
+            enable_memtable: false,
+            max_memtable_rows: 1_000_000,
+            max_memtable_size: 256 * 1024 * 1024,
+            max_unflushed_memtable_bytes: 1024 * 1024 * 1024,
+            max_wal_buffer_size: 1,
+            max_wal_flush_interval: Duration::from_millis(5),
+        }
+    }
+}
+
+impl LanceWalConfig {
+    /// Validate configuration invariants before opening a Lance `ShardWriter`.
+    pub fn validate(&self) -> Result<(), LanceWalError> {
+        if self.max_memtable_rows == 0 {
+            return Err(LanceWalError::InvalidConfig(
+                "max_memtable_rows must be > 0".into(),
+            ));
+        }
+        if self.max_memtable_size == 0 {
+            return Err(LanceWalError::InvalidConfig(
+                "max_memtable_size must be > 0".into(),
+            ));
+        }
+        if self.max_memtable_size >= self.max_unflushed_memtable_bytes {
+            return Err(LanceWalError::InvalidConfig(format!(
+                "max_memtable_size ({}) must be strictly less than max_unflushed_memtable_bytes ({})",
+                self.max_memtable_size, self.max_unflushed_memtable_bytes
+            )));
+        }
+        if self.max_wal_buffer_size == 0 {
+            return Err(LanceWalError::InvalidConfig(
+                "max_wal_buffer_size must be > 0".into(),
+            ));
+        }
+        if self.max_wal_flush_interval.is_zero() {
+            return Err(LanceWalError::InvalidConfig(
+                "max_wal_flush_interval must be non-zero".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic fault-injection mode for verifying fail-closed tainting and
+/// lost-reply handling (`G1`).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteFault {
+    /// Fail before publishing to the WAL (0 physical copies written).
+    BeforePublish,
+    /// Publish to the WAL, then simulate an ambiguous lost-reply error before
+    /// returning a receipt (1 physical copy written, 0 false receipts).
+    AfterPublish,
+}
+
+/// Serial retained-WAL writer wrapping Lance `15.0.0`'s `ShardWriter`.
+pub struct LanceWalWriter {
+    dir: PathBuf,
+    uri: String,
+    source_id: String,
+    shard_id: Uuid,
+    dir_id: String,
+    enable_memtable: bool,
+    durability: DurabilityLevel,
+    writer: ShardWriter,
+    cumulative_rows: u64,
+    tainted: bool,
+}
+
+impl LanceWalWriter {
+    /// Open (or reopen as the next fenced epoch) a retained Lance MemWAL shard
+    /// in `dir`.
+    ///
+    /// When reopening an existing WAL directory, validates contiguous retained
+    /// entries `1..=highest_pos` and recovers the exact prior `cumulative_rows`
+    /// from disk so receipts remain strictly monotonic across epochs.
+    pub async fn open(
+        dir: &Path,
+        source_id: impl Into<String>,
+        schema: SchemaRef,
+        opts: LanceWalConfig,
+    ) -> Result<Self, LanceWalError> {
+        opts.validate()?;
+        let source_id = source_id.into();
+        let meta = load_or_create_shard_meta(dir, &source_id, &opts.dir_id)?;
+        let shard_id = meta.shard_id;
+        let uri = dir_to_file_uri(dir)?;
+        // Recover exact ground-truth cumulative row count from existing retained
+        // WAL entries before opening the new fenced epoch. Fails closed if the
+        // existing retained WAL has any missing or corrupt entry.
+        let prior = scan_retained_wal_summary(&uri, &opts.dir_id, shard_id).await?;
+        let (store, base_path) = ObjectStore::from_uri(&uri).await?;
+
+        let mut cfg = ShardWriterConfig::new(shard_id)
+            .with_durable_write(true)
+            .with_max_wal_buffer_size(opts.max_wal_buffer_size)
+            .with_max_wal_flush_interval(opts.max_wal_flush_interval)
+            .with_max_memtable_rows(opts.max_memtable_rows)
+            .with_max_memtable_size(opts.max_memtable_size)
+            .with_max_unflushed_memtable_bytes(opts.max_unflushed_memtable_bytes)
+            .with_enable_memtable(opts.enable_memtable)
+            .with_stats_log_interval(None);
+        cfg.dir_id = opts.dir_id.clone();
+
+        let writer =
+            ShardWriter::open(store, base_path, uri.clone(), cfg, schema, vec![]).await?;
+
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            uri,
+            source_id: meta.source_id,
+            shard_id,
+            dir_id: opts.dir_id,
+            enable_memtable: opts.enable_memtable,
+            durability: DurabilityLevel::ProcessCrashAtomic,
+            writer,
+            cumulative_rows: prior.cumulative_rows,
+            tainted: false,
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    pub fn source_id(&self) -> &str {
+        &self.source_id
+    }
+
+    pub fn shard_id(&self) -> Uuid {
+        self.shard_id
+    }
+
+    pub fn dir_id(&self) -> &str {
+        &self.dir_id
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.writer.epoch()
+    }
+
+    pub fn cumulative_rows(&self) -> u64 {
+        self.cumulative_rows
+    }
+
+    pub fn durability(&self) -> DurabilityLevel {
+        self.durability
+    }
+
+    pub fn enable_memtable(&self) -> bool {
+        self.enable_memtable
+    }
+
+    pub fn is_tainted(&self) -> bool {
+        self.tainted
+    }
+
+    /// Publish one `RecordBatch` to the retained WAL and return
+    /// [`LanceWalReceipt`] strictly AFTER `ShardWriter::put(...)` completes.
+    ///
+    /// Zero-copy when `enable_memtable == false` (or for Row `ArrowProcessor`
+    /// batches). If feeding a capped `trace_column::SoaTilePool` into a live
+    /// MemTable (`enable_memtable == true`), prefer [`Self::put_detached_batch`].
+    pub async fn put_batch(&mut self, batch: RecordBatch) -> Result<LanceWalReceipt, LanceWalError> {
+        self.put_batches(vec![batch]).await
+    }
+
+    /// Deep-copy `batch` into standalone Arrow buffers via
+    /// [`trace_column::detach_record_batch`] and publish it to the retained WAL.
+    ///
+    /// Severs any `trace_column::SoaTilePool` `TileGuard` pins before handing
+    /// the batch to Lance so capped Column pools never stall when
+    /// `enable_memtable == true`.
+    pub async fn put_detached_batch(
+        &mut self,
+        batch: &RecordBatch,
+    ) -> Result<LanceWalReceipt, LanceWalError> {
+        if self.tainted {
+            return Err(LanceWalError::Tainted);
+        }
+        if batch.num_rows() == 0 {
+            return Err(LanceWalError::EmptyBatch);
+        }
+        let detached = trace_column::detach_record_batch(batch);
+        self.put_batches(vec![detached]).await
+    }
+
+    /// Publish one or more `RecordBatch`es in a single `ShardWriter::put(...)`
+    /// call and return [`LanceWalReceipt`] strictly AFTER publication finishes.
+    ///
+    /// On any error from `ShardWriter::put`, marks this writer tainted,
+    /// withholds any receipt, and refuses all subsequent puts until a fresh
+    /// fenced epoch is opened.
+    pub async fn put_batches(
+        &mut self,
+        batches: Vec<RecordBatch>,
+    ) -> Result<LanceWalReceipt, LanceWalError> {
+        if self.tainted {
+            return Err(LanceWalError::Tainted);
+        }
+        let rows_in_entry: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        if rows_in_entry == 0 {
+            return Err(LanceWalError::EmptyBatch);
+        }
+
+        if let Err(err) = self.writer.put(batches).await {
+            self.tainted = true;
+            return Err(LanceWalError::WriteFailed {
+                detail: err.to_string(),
+            });
+        }
+
+        let next_pos = self.writer.wal_stats().next_wal_entry_position;
+        let entry_seq = next_pos.saturating_sub(1).max(1);
+        self.cumulative_rows = self.cumulative_rows.saturating_add(rows_in_entry as u64);
+
+        Ok(LanceWalReceipt {
+            source_id: self.source_id.clone(),
+            shard_id: self.shard_id,
+            epoch: self.writer.epoch(),
+            entry_seq,
+            rows_in_entry,
+            cumulative_rows: self.cumulative_rows,
+            durability: self.durability,
+        })
+    }
+
+    /// Deterministic fault-injection hook for verifying fail-closed tainting
+    /// and lost-reply recovery (`G1`) in qualification tests.
+    #[doc(hidden)]
+    pub async fn put_batch_with_fault(
+        &mut self,
+        batch: RecordBatch,
+        fault: WriteFault,
+    ) -> Result<LanceWalReceipt, LanceWalError> {
+        if self.tainted {
+            return Err(LanceWalError::Tainted);
+        }
+        if batch.num_rows() == 0 {
+            return Err(LanceWalError::EmptyBatch);
+        }
+        match fault {
+            WriteFault::BeforePublish => {
+                self.tainted = true;
+                Err(LanceWalError::WriteFailed {
+                    detail: "injected write failure before WAL publish".into(),
+                })
+            }
+            WriteFault::AfterPublish => {
+                if let Err(err) = self.writer.put(vec![batch]).await {
+                    self.tainted = true;
+                    return Err(LanceWalError::WriteFailed {
+                        detail: format!("underlying write error during injected fault: {err}"),
+                    });
+                }
+                self.tainted = true;
+                Err(LanceWalError::WriteFailed {
+                    detail: "injected lost-reply error after WAL publish".into(),
+                })
+            }
+        }
+    }
+
+    /// Gracefully close the underlying `ShardWriter`.
+    ///
+    /// If the writer is tainted, aborts the underlying `ShardWriter` instead of
+    /// flushing any pending state and returns [`LanceWalError::Tainted`].
+    pub async fn close(self) -> Result<(), LanceWalError> {
+        if self.tainted {
+            self.writer.abort().await?;
+            return Err(LanceWalError::Tainted);
+        }
+        self.writer.close().await?;
+        Ok(())
+    }
+
+    /// Abort the underlying `ShardWriter` immediately without flushing pending
+    /// MemTable or WAL buffers.
+    pub async fn abort(self) -> Result<(), LanceWalError> {
+        self.writer.abort().await?;
+        Ok(())
+    }
+}
