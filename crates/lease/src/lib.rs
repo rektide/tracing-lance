@@ -253,11 +253,18 @@ struct DirWord(AtomicU64);
 #[repr(align(128))]
 struct GateStripe(AtomicUsize);
 
-struct OfferGateGuard<'a> {
+#[repr(align(128))]
+struct ShutdownFlags {
+    closed: AtomicBool,
+    sealed: AtomicBool,
+    aborted: AtomicBool,
+}
+
+struct RolloverGateGuard<'a> {
     stripe: &'a GateStripe,
 }
 
-impl Drop for OfferGateGuard<'_> {
+impl Drop for RolloverGateGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         self.stripe.0.fetch_sub(1, Ordering::Release);
@@ -402,9 +409,7 @@ pub struct Pool<T> {
     grow_lock: Mutex<()>,
     pending_heads: Mutex<Vec<(usize, Head<T>)>>,
     pressure: AtomicBool,
-    closed: AtomicBool,
-    sealed: AtomicBool,
-    aborted: AtomicBool,
+    shutdown: ShutdownFlags,
     gates: [GateStripe; GATE_STRIPES],
 
     reader_parked: AtomicBool,
@@ -491,9 +496,11 @@ pub fn pool<T: SpillSized>(config: Config) -> (Arc<Pool<T>>, Reader<T>) {
         grow_lock: Mutex::new(()),
         pending_heads: Mutex::new(Vec::new()),
         pressure: AtomicBool::new(false),
-        closed: AtomicBool::new(false),
-        sealed: AtomicBool::new(false),
-        aborted: AtomicBool::new(false),
+        shutdown: ShutdownFlags {
+            closed: AtomicBool::new(false),
+            sealed: AtomicBool::new(false),
+            aborted: AtomicBool::new(false),
+        },
         gates: std::array::from_fn(|_| GateStripe(AtomicUsize::new(0))),
         reader_parked: AtomicBool::new(false),
         reader_wake_mu: Mutex::new(()),
@@ -548,7 +555,7 @@ impl<T> Pool<T> {
     /// Returns `true` once admission has been closed (via [`Pool::close`],
     /// [`Reader::try_seal`], or dropping the [`Reader`]).
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.shutdown.closed.load(Ordering::Acquire)
     }
 
     /// Returns `true` once [`Reader::try_seal`] has succeeded: admission is
@@ -558,7 +565,7 @@ impl<T> Pool<T> {
     /// Distinct from [`Pool::is_aborted`], which marks a bare [`Reader`] drop
     /// without a completed graceful seal.
     pub fn is_sealed(&self) -> bool {
-        self.sealed.load(Ordering::Acquire)
+        self.shutdown.sealed.load(Ordering::Acquire)
     }
 
     /// Returns `true` if the sole [`Reader`] was dropped without first
@@ -569,13 +576,13 @@ impl<T> Pool<T> {
     /// acknowledged rows (and any in-flight offer that raced the drop) are
     /// unconfirmed and will not be delivered.
     pub fn is_aborted(&self) -> bool {
-        self.aborted.load(Ordering::Acquire)
+        self.shutdown.aborted.load(Ordering::Acquire)
     }
 
-    /// Close admission across all 32 stripes and wake any blocked credit waiters
-    /// or parked reader.
+    /// Close admission across all 32 rollover stripes and wake any blocked
+    /// credit waiters or parked reader.
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        self.shutdown.closed.store(true, Ordering::Release);
         for stripe in &self.gates {
             stripe.0.fetch_or(CLOSED_BIT, Ordering::SeqCst);
         }
@@ -587,7 +594,7 @@ impl<T> Pool<T> {
     }
 
     #[inline]
-    fn enter_offer_gate(&self) -> Option<OfferGateGuard<'_>> {
+    fn enter_rollover_gate(&self) -> Option<RolloverGateGuard<'_>> {
         let idx = THREAD_SHARD_SEED.with(|s| *s) & (GATE_STRIPES - 1);
         let stripe = &self.gates[idx];
         stripe
@@ -600,7 +607,7 @@ impl<T> Pool<T> {
                 }
             })
             .ok()?;
-        Some(OfferGateGuard { stripe })
+        Some(RolloverGateGuard { stripe })
     }
 
     #[inline]
@@ -737,7 +744,7 @@ impl<T: SpillSized> Pool<T> {
         row: T,
         spill_bytes: &[u8],
     ) -> Result<Admission, (Refusal, T)> {
-        self.offer_inner(cursor, row, spill_bytes, || {})
+        self.offer_inner(cursor, row, spill_bytes, || {}, || {})
     }
 
     #[inline]
@@ -746,12 +753,12 @@ impl<T: SpillSized> Pool<T> {
         cursor: &mut Cursor,
         row: T,
         spill_bytes: &[u8],
+        pre_fast_lock_hook: impl FnOnce(),
         pre_claim_hook: impl FnOnce(),
     ) -> Result<Admission, (Refusal, T)> {
-        let Some(_gate_guard) = self.enter_offer_gate() else {
-            return Err((Refusal::Closed, row));
-        };
-        if self.is_aborted() {
+        if self.shutdown.closed.load(Ordering::Relaxed)
+            || self.shutdown.aborted.load(Ordering::Relaxed)
+        {
             return Err((Refusal::Closed, row));
         }
         if cursor.run != 0 && cursor.run != self.run {
@@ -763,12 +770,24 @@ impl<T: SpillSized> Pool<T> {
         }
 
         if cursor.left > 0 {
+            pre_fast_lock_hook();
             let id = (cursor.last & BLOCK_MASK) as usize;
             let block = &self.blocks[id];
             let Some(mut end) = block.writer.loan.try_lock() else {
+                if self.shutdown.closed.load(Ordering::Acquire)
+                    || self.shutdown.aborted.load(Ordering::Acquire)
+                {
+                    return Err((Refusal::Closed, row));
+                }
                 return Err((Refusal::Busy, row));
             };
-            if self.is_aborted() {
+            // Linearization check inside `loan`: `Reader::try_seal()` sets
+            // `closed = true` (Release) before fencing every leased block's
+            // `loan` lock, so any fast-path continuation acquiring `loan`
+            // afterward is guaranteed to observe `closed == true` here.
+            if self.shutdown.closed.load(Ordering::Acquire)
+                || self.shutdown.aborted.load(Ordering::Acquire)
+            {
                 drop(end);
                 return Err((Refusal::Closed, row));
             }
@@ -800,6 +819,12 @@ impl<T: SpillSized> Pool<T> {
         spill_bytes: &[u8],
         pre_claim_hook: impl FnOnce(),
     ) -> Result<Admission, (Refusal, T)> {
+        let Some(_gate_guard) = self.enter_rollover_gate() else {
+            return Err((Refusal::Closed, row));
+        };
+        if self.is_aborted() {
+            return Err((Refusal::Closed, row));
+        }
         // Signal grant finalization for the predecessor block after releasing
         // its WriterLine::loan so the reader can retire partial blocks on
         // rollover (whether slot-full or spill-full) even when recall policies
@@ -888,7 +913,8 @@ impl<T: SpillSized> Pool<T> {
                     self.wake_reader_if_parked();
                     self.credit_waiters.fetch_add(1, Ordering::AcqRel);
                     let guard = self.credit_mu.lock().unwrap();
-                    if !self.closed.load(Ordering::Acquire) && self.free.free_count() == 0 {
+                    if !self.shutdown.closed.load(Ordering::Acquire) && self.free.free_count() == 0
+                    {
                         let _ = self
                             .credit_cv
                             .wait_timeout(guard, Duration::from_micros(200))
@@ -955,7 +981,7 @@ impl<T: SpillSized> Reader<T> {
         let pool = self.pool.clone();
         let guard = pool.reader_wake_mu.lock().unwrap();
         pool.reader_parked.store(true, Ordering::SeqCst);
-        if self.has_pending_data() || pool.closed.load(Ordering::Acquire) {
+        if self.has_pending_data() || pool.shutdown.closed.load(Ordering::Acquire) {
             pool.reader_parked.store(false, Ordering::Release);
             return;
         }
@@ -1250,12 +1276,19 @@ impl<T: SpillSized> Reader<T> {
                 let bit = leased.trailing_zeros() as usize;
                 leased &= leased - 1;
                 let id = (w << 6) | bit;
-                if id < self.heads.len() && self.pool.blocks[id].writer.loan.try_lock().is_none() {
-                    return false;
+                if id < self.heads.len() {
+                    // Acquire and release `loan` to fence fast-path
+                    // continuations: `close()` (`closed = true`, Release)
+                    // happens-before dropping `end`, which synchronizes-with
+                    // any subsequent fast-path `loan.try_lock()` (Acquire).
+                    let Some(end) = self.pool.blocks[id].writer.loan.try_lock() else {
+                        return false;
+                    };
+                    drop(end);
                 }
             }
         }
-        self.pool.sealed.store(true, Ordering::Release);
+        self.pool.shutdown.sealed.store(true, Ordering::Release);
         true
     }
 }
@@ -1363,8 +1396,8 @@ impl<T: SpillSized> Cut<'_, T> {
 /// can distinguish an unconfirmed abort from a graceful seal.
 impl<T> Drop for Reader<T> {
     fn drop(&mut self) {
-        if !self.pool.sealed.load(Ordering::Acquire) {
-            self.pool.aborted.store(true, Ordering::Release);
+        if !self.pool.shutdown.sealed.load(Ordering::Acquire) {
+            self.pool.shutdown.aborted.store(true, Ordering::Release);
         }
         self.pool.close();
     }
@@ -1686,7 +1719,7 @@ mod tests {
             let r2 = release.clone();
             let emitter = thread::spawn(move || {
                 let mut c = Cursor::default();
-                let first = p2.offer_inner(&mut c, Item(0, 99), &[], || {
+                let first = p2.offer_inner(&mut c, Item(0, 99), &[], || {}, || {
                     e2.wait();
                     r2.wait();
                 });
@@ -2211,7 +2244,7 @@ mod tests {
             let r2 = release.clone();
             let emitter = thread::spawn(move || {
                 let mut c = Cursor::default();
-                p2.offer_inner(&mut c, Item(0, 42), &[], || {
+                p2.offer_inner(&mut c, Item(0, 42), &[], || {}, || {
                     e2.wait();
                     r2.wait();
                 })
@@ -2228,6 +2261,113 @@ mod tests {
                 emitter.join().unwrap(),
                 Err((Refusal::Closed, Item(0, 42)))
             );
+        }
+    }
+
+    #[test]
+    fn fast_path_continuation_vs_try_seal_linearizability() {
+        // 1. Fast-path continuation paused AFTER relaxed `closed` check and
+        //    BEFORE `loan.try_lock()` MUST observe `closed` inside `loan` and
+        //    return `Refusal::Closed` once `try_seal()` has returned `true`.
+        {
+            let (p, mut r) = pool::<Item>(Config::fixed(2, 4, 0));
+            let mut c = Cursor::default();
+            assert_eq!(
+                p.offer(&mut c, Item(0, 1), &[]),
+                Ok(Admission::Granted(0))
+            );
+            assert_eq!(c.left, 3);
+
+            let paused = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let p2 = p.clone();
+            let paused2 = paused.clone();
+            let release2 = release.clone();
+            let emitter = thread::spawn(move || {
+                let res = p2.offer_inner(
+                    &mut c,
+                    Item(0, 2),
+                    &[],
+                    || {
+                        paused2.wait();
+                        release2.wait();
+                    },
+                    || {},
+                );
+                (res, c)
+            });
+
+            paused.wait();
+            // `loan` is NOT held yet and no rollover stripe is active -> `try_seal()` succeeds.
+            assert!(r.try_seal(), "try_seal must succeed before fast-path acquires loan");
+            assert!(p.is_closed());
+            assert!(p.is_sealed());
+
+            // Release the paused fast-path continuation: inside `loan`, it MUST see
+            // `closed == true` via happens-before from `try_seal`'s `loan` fence.
+            release.wait();
+            let (res, c) = emitter.join().unwrap();
+            assert_eq!(res, Err((Refusal::Closed, Item(0, 2))));
+            assert_eq!(c.left, 3, "refused continuation must not decrement cursor.left");
+
+            let mut drained = Vec::new();
+            r.sweep_active(16, true, &mut |items: &[Item], _: &[u8]| {
+                drained.extend_from_slice(items);
+            });
+            assert_eq!(drained, vec![Item(0, 1)]);
+            assert!(!r.has_pending_data());
+        }
+
+        // 2. While a fast-path continuation holds `block.writer.loan`,
+        //    `try_seal()` MUST return `false` until `loan` is released, and
+        //    must then drain every acknowledged row cleanly.
+        {
+            let (p, mut r) = pool::<Item>(Config::fixed(2, 4, 0));
+            let mut c = Cursor::default();
+            assert_eq!(
+                p.offer(&mut c, Item(0, 10), &[]),
+                Ok(Admission::Granted(0))
+            );
+
+            // Hold block 0's writer loan (simulating an in-flight fast-path write).
+            let mut held_loan = p.blocks[0]
+                .writer
+                .loan
+                .try_lock()
+                .expect("block 0 loan must be free");
+            assert!(
+                !r.try_seal(),
+                "try_seal must return false while a fast-path writer holds block loan"
+            );
+            assert!(p.is_closed());
+            assert!(!p.is_sealed());
+
+            // Commit the in-flight fast-path row and release `loan`.
+            held_loan.tx.push(Item(0, 11)).expect("slot available");
+            c.left -= 1;
+            drop(held_loan);
+
+            assert!(
+                r.try_seal(),
+                "try_seal must succeed once active fast-path loan drops"
+            );
+            assert!(p.is_sealed());
+
+            // Subsequent fast-path continuation on the same cursor must refuse immediately.
+            assert_eq!(
+                p.offer(&mut c, Item(0, 12), &[]),
+                Err((Refusal::Closed, Item(0, 12)))
+            );
+            for stripe in &p.gates {
+                assert_eq!(stripe.0.load(Ordering::Acquire) & ACTIVE_MASK, 0);
+            }
+
+            let mut drained = Vec::new();
+            r.sweep_active(16, true, &mut |items: &[Item], _: &[u8]| {
+                drained.extend_from_slice(items);
+            });
+            assert_eq!(drained, vec![Item(0, 10), Item(0, 11)]);
+            assert!(!r.has_pending_data());
         }
     }
 }
