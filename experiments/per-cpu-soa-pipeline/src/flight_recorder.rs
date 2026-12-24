@@ -406,43 +406,46 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
     fn track_incident_parent_links(&mut self, tile: &SoaTileData) {
         let len = tile.len();
         let open_kind = Kind::Open as u8;
-        let err_thresh = self.config.error_level_threshold;
-        let lat_thresh = self.config.latency_threshold;
         let stamps = tile.stamps();
         let related = tile.related();
         let kinds = tile.kinds();
-        let levels = tile.levels();
-        let (lat_vals, lat_valid, lat_count) = tile.latency_us_slice();
 
-        // Pass 1: record exported Open stamps and resolve any pending parents
-        // (propagating transitively if the resolved parent itself has an unexported parent).
+        // Pass 1: record EVERY exported Open stamp and clear it from `unresolved_parents`.
         for i in 0..len {
             if kinds[i] == open_kind {
                 let s = stamps[i];
                 self.exported_open_stamps.insert(s);
-                if self.unresolved_parents.remove(&s) {
-                    let parent_rel = related[i];
-                    if parent_rel != 0 && !self.exported_open_stamps.contains(&parent_rel) {
-                        self.unresolved_parents.insert(parent_rel);
-                    }
-                }
+                self.unresolved_parents.remove(&s);
             }
         }
 
-        // Pass 2: record any anomalous row's parent `related != 0` that has not
-        // yet appeared as an exported Open stamp.
-        for i in 0..len {
-            let is_err = levels[i] >= err_thresh;
-            let is_lat = lat_thresh.is_some_and(|t| {
-                lat_count > 0
-                    && (lat_count == len || (lat_valid[i >> 3] & (1u8 << (i & 7))) != 0)
-                    && lat_vals[i] > t
-            });
-            if is_err || is_lat {
-                let rel = related[i];
-                if rel != 0 && !self.exported_open_stamps.contains(&rel) {
-                    self.unresolved_parents.insert(rel);
-                }
+        // Pass 2: scan EVERY row in this exported tile (Open, Event, Record, Enter,
+        // Exit, Close) so nested ancestors (e.g., `child.related == root.stamp`) and
+        // any missing parent context are tracked for late resolution or explicit
+        // reporting in `unresolved_parent_links`.
+        for &rel in related {
+            if rel != 0 && !self.exported_open_stamps.contains(&rel) {
+                self.unresolved_parents.insert(rel);
+            }
+        }
+    }
+
+    #[cold]
+    fn drain_window_for_unresolved_parents(&mut self) {
+        loop {
+            if self.unresolved_parents.is_empty() || self.window.is_empty() {
+                break;
+            }
+            let Some(pos) = self
+                .window
+                .iter()
+                .position(|t| self.tile_resolves_unresolved_parent(t))
+            else {
+                break;
+            };
+            if let Some(tile) = self.window.remove(pos) {
+                self.resolved_late_parent_tiles += 1;
+                self.materialize_tile(tile);
             }
         }
     }
@@ -534,6 +537,7 @@ impl<F: FnMut(RecordBatch)> SoaFlightRecorder<F> {
         if self.tile_resolves_unresolved_parent(&tile) {
             self.resolved_late_parent_tiles += 1;
             self.materialize_tile(tile);
+            self.drain_window_for_unresolved_parents();
             return;
         }
 

@@ -6,11 +6,11 @@ use arrow_array::{
     types::{Float64Type, Int64Type, UInt8Type, UInt16Type, UInt64Type},
 };
 use per_cpu_soa_pipeline::{
-    BatchTapLease, CapacityMode, DeliveryPolicy, DropUnknowns, ExtraValueTag, LEVEL_ERROR,
-    LEVEL_INFO, LEVEL_TRACE, RecvTileResult, Refusal, SoaColumnSpec, SoaDirectSink,
+    BatchTapLease, CapacityMode, DeliveryPolicy, DropBytes, DropUnknowns, ExtraValueTag,
+    LEVEL_ERROR, LEVEL_INFO, LEVEL_TRACE, RecvTileResult, Refusal, SoaColumnSpec, SoaDirectSink,
     SoaFlightRecorder, SoaFlightRecorderConfig, SoaTileArrowConverter, SoaTilePool,
-    SoaTracingLayer, SoaTracingSubscriber, SoaWeaveSpan, TILE_ROWS, batch_tap, cpu_probe,
-    decode_extra_row, emit_direct_mixed, headroom_batch_tap, headroom_owned_batch_tap,
+    SoaTracingLayer, SoaTracingSubscriber, SoaWeaveSpan, TILE_ROWS, WidenNonNegativeI64, batch_tap,
+    cpu_probe, decode_extra_row, emit_direct_mixed, headroom_batch_tap, headroom_owned_batch_tap,
     num_logical_cpus, probe_rseq, reset_thread_state, spawn_arrow_consumer,
     spawn_flight_recorder_consumer, with_local_soa_direct,
 };
@@ -907,9 +907,9 @@ fn emit_typed_mismatch_and_valid_workload() {
         custom_neg = -99_i64,
     );
 
-    // Row 1: Valid typed values (including untyped integer literal `status = 200` -> `i64 >= 0`).
+    // Row 1: Valid typed values matching their promoted Arrow column types.
     tracing::info!(
-        status = 200,
+        status = 200_u64,
         latency_us = 42_u64,
         ok = true,
         route = "/checkout",
@@ -3084,5 +3084,485 @@ fn cancelled_read_drop_and_unwind_return_tile_capacity() {
         let tile2 = p.try_recv_tile().expect("second tile delivered");
         assert_eq!(tile2.len(), 1);
         p.return_healthy_tile(tile2);
+    }
+}
+
+fn drain_pool_batches(pool: &Arc<SoaTilePool>) -> Vec<RecordBatch> {
+    pool.flush_and_close();
+    let mut conv = SoaTileArrowConverter::new(Arc::clone(pool), ClockCalibration::identity(0));
+    let mut batches = Vec::new();
+    while let Some(tile) = pool.recv_tile() {
+        batches.push(conv.convert(tile));
+    }
+    assert_eq!(pool.dropped_events(), 0);
+    batches
+}
+
+#[test]
+fn moved_uncloned_span_entered_before_record_preserves_both_updates() {
+    for use_layer in [false, true] {
+        reset_thread_state();
+        let pool = SoaTilePool::with_columns(
+            &[SoaColumnSpec::u64("status")],
+            1,
+            8,
+            CapacityMode::Capped(8),
+            DeliveryPolicy::Authoritative,
+        );
+        let dispatch = if use_layer {
+            dispatcher::Dispatch::new(
+                tracing_subscriber::registry()
+                    .with(SoaTracingLayer::new(Arc::clone(&pool), NoClock, true)),
+            )
+        } else {
+            dispatcher::Dispatch::new(SoaTracingSubscriber::new(Arc::clone(&pool), NoClock, true))
+        };
+
+        let span = dispatcher::with_default(&dispatch, || {
+            tracing::info_span!("checkout", stage = tracing::field::Empty)
+        });
+        thread::scope(|scope| {
+            let d = dispatch.clone();
+            scope.spawn(move || {
+                reset_thread_state();
+                dispatcher::with_default(&d, || {
+                    let _enter = span.enter();
+                    assert_eq!(
+                        tracing::Span::current().metadata().map(|m| m.name()),
+                        Some("checkout")
+                    );
+                    tracing::Span::current().record("stage", "via_current");
+                    span.record("stage", "via_handle");
+                    drop(_enter);
+                    drop(span);
+                });
+                reset_thread_state();
+            });
+        });
+        drop(dispatch);
+
+        let batches = drain_pool_batches(&pool);
+        let mut open_stamp = None;
+        let mut stages = Vec::new();
+        let mut seen_kinds = Vec::new();
+        for batch in &batches {
+            let stamps = batch.column_by_name("stamp").unwrap().as_primitive::<UInt64Type>();
+            let related = batch.column_by_name("related").unwrap().as_primitive::<UInt64Type>();
+            let kinds = batch.column_by_name("kind").unwrap().as_primitive::<UInt8Type>();
+            let cs = batch.column_by_name("callsite").unwrap().as_dictionary::<UInt16Type>();
+            let cs_vals = cs.values().as_string::<i32>();
+            let extra = batch.column_by_name("extra").unwrap();
+            for row in 0..batch.num_rows() {
+                let label = cs_vals.value(usize::from(cs.keys().value(row)));
+                assert!(
+                    label.ends_with("::checkout"),
+                    "use_layer={use_layer}: expected checkout callsite, got {label}"
+                );
+                let k = kinds.value(row);
+                seen_kinds.push(k);
+                if k == Kind::Open as u8 {
+                    open_stamp = Some(stamps.value(row));
+                } else if k == Kind::Record as u8 {
+                    assert_eq!(Some(related.value(row)), open_stamp);
+                    for (key, val, tag) in decode_extra_row(extra, row) {
+                        if key == "stage" {
+                            assert_eq!(tag, ExtraValueTag::Utf8);
+                            stages.push(val.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(stages, vec!["via_current", "via_handle"], "use_layer={use_layer}");
+        assert!(seen_kinds.contains(&(Kind::Enter as u8)));
+        assert!(seen_kinds.contains(&(Kind::Exit as u8)));
+        assert!(seen_kinds.contains(&(Kind::Close as u8)));
+    }
+}
+
+#[test]
+fn int_policy_strict_preserves_signed_and_widen_promotes_non_negative() {
+    for use_layer in [false, true] {
+        // 1. Default `StrictInts`: positive `status = 3_i64` leaves U64 column NULL and
+        //    spills `(status, "3", ExtraValueTag::I64)` into `extra`.
+        {
+            reset_thread_state();
+            let pool = SoaTilePool::new(1, 8, 8, DeliveryPolicy::Authoritative);
+            let dispatch = if use_layer {
+                dispatcher::Dispatch::new(
+                    tracing_subscriber::registry()
+                        .with(SoaTracingLayer::new(Arc::clone(&pool), NoClock, true)),
+                )
+            } else {
+                dispatcher::Dispatch::new(SoaTracingSubscriber::new(
+                    Arc::clone(&pool),
+                    NoClock,
+                    true,
+                ))
+            };
+            dispatcher::with_default(&dispatch, || {
+                tracing::info!(status = 3_i64);
+                tracing::info!(status = -5_i64);
+                tracing::info!(status = 7_u64);
+            });
+            drop(dispatch);
+
+            let rows = decode_batches(&drain_pool_batches(&pool));
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].status, None);
+            assert_eq!(
+                rows[0].extra.as_deref(),
+                Some(&[ex("status", "3", ExtraValueTag::I64)][..])
+            );
+            assert_eq!(rows[1].status, None);
+            assert_eq!(
+                rows[1].extra.as_deref(),
+                Some(&[ex("status", "-5", ExtraValueTag::I64)][..])
+            );
+            assert_eq!(rows[2].status, Some(7));
+            assert_eq!(rows[2].extra, None);
+        }
+
+        // 2. Opt-in `WidenNonNegativeI64`: `status = 3_i64` promotes to U64(3) while
+        //    negative `status = -5_i64` still spills cleanly as I64(-5).
+        {
+            reset_thread_state();
+            let pool = SoaTilePool::new(1, 8, 8, DeliveryPolicy::Authoritative);
+            let dispatch = if use_layer {
+                dispatcher::Dispatch::new(
+                    tracing_subscriber::registry().with(
+                        SoaTracingLayer::new(Arc::clone(&pool), NoClock, true)
+                            .with_int_policy::<WidenNonNegativeI64>(),
+                    ),
+                )
+            } else {
+                dispatcher::Dispatch::new(
+                    SoaTracingSubscriber::new(Arc::clone(&pool), NoClock, true)
+                        .with_int_policy::<WidenNonNegativeI64>(),
+                )
+            };
+            dispatcher::with_default(&dispatch, || {
+                tracing::info!(status = 3_i64);
+                tracing::info!(status = -5_i64);
+                tracing::info!(status = 7_u64);
+            });
+            drop(dispatch);
+
+            let rows = decode_batches(&drain_pool_batches(&pool));
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].status, Some(3));
+            assert_eq!(rows[0].extra, None);
+            assert_eq!(rows[1].status, None);
+            assert_eq!(
+                rows[1].extra.as_deref(),
+                Some(&[ex("status", "-5", ExtraValueTag::I64)][..])
+            );
+            assert_eq!(rows[2].status, Some(7));
+            assert_eq!(rows[2].extra, None);
+        }
+    }
+}
+
+#[test]
+fn repeated_promoted_key_and_mixed_fallback_preserve_order() {
+    for use_layer in [false, true] {
+        reset_thread_state();
+        let pool = SoaTilePool::new(1, 8, 8, DeliveryPolicy::Authoritative);
+        let dispatch = if use_layer {
+            dispatcher::Dispatch::new(
+                tracing_subscriber::registry()
+                    .with(SoaTracingLayer::new(Arc::clone(&pool), NoClock, true)),
+            )
+        } else {
+            dispatcher::Dispatch::new(SoaTracingSubscriber::new(Arc::clone(&pool), NoClock, true))
+        };
+
+        dispatcher::with_default(&dispatch, || {
+            // Case 1: duplicate promoted u64 -> [U64(1), U64(2)]
+            tracing::info!(status = 1_u64, status = 2_u64);
+            // Case 2: promoted u64 then mismatched i64 -> [U64(1), I64(-3)]
+            tracing::info!(status = 1_u64, status = -3_i64);
+            // Case 3: mismatched i64 then promoted u64 -> both in extra -> [I64(-3), U64(1)]
+            tracing::info!(status = -3_i64, status = 1_u64);
+        });
+        drop(dispatch);
+
+        let rows = decode_batches(&drain_pool_batches(&pool));
+        assert_eq!(rows.len(), 3);
+
+        // Row 0: 1 in promoted column, 2 in extra -> decoded [U64(1), U64(2)].
+        assert_eq!(rows[0].status, Some(1));
+        assert_eq!(
+            rows[0].extra.as_deref(),
+            Some(&[ex("status", "2", ExtraValueTag::U64)][..])
+        );
+
+        // Row 1: 1 in promoted column, -3 in extra -> decoded [U64(1), I64(-3)].
+        assert_eq!(rows[1].status, Some(1));
+        assert_eq!(
+            rows[1].extra.as_deref(),
+            Some(&[ex("status", "-3", ExtraValueTag::I64)][..])
+        );
+
+        // Row 2: promoted column MUST stay NULL so -3 precedes 1 in extra -> [I64(-3), U64(1)].
+        assert_eq!(rows[2].status, None);
+        assert_eq!(
+            rows[2].extra.as_deref(),
+            Some(
+                &[
+                    ex("status", "-3", ExtraValueTag::I64),
+                    ex("status", "1", ExtraValueTag::U64),
+                ][..]
+            )
+        );
+    }
+}
+
+#[test]
+fn bytes_policy_captures_typed_bytes_and_drop_bytes_opts_out() {
+    for use_layer in [false, true] {
+        // 1. Default `CaptureBytes`: captures exact hex-encoded byte slice with ExtraValueTag::Bytes,
+        //    and preserves occurrence order if a bytes value precedes a promoted value on the same key.
+        {
+            reset_thread_state();
+            let pool = SoaTilePool::new(1, 8, 8, DeliveryPolicy::Authoritative);
+            let dispatch = if use_layer {
+                dispatcher::Dispatch::new(
+                    tracing_subscriber::registry()
+                        .with(SoaTracingLayer::new(Arc::clone(&pool), NoClock, true)),
+                )
+            } else {
+                dispatcher::Dispatch::new(SoaTracingSubscriber::new(
+                    Arc::clone(&pool),
+                    NoClock,
+                    true,
+                ))
+            };
+            dispatcher::with_default(&dispatch, || {
+                tracing::info!(bytes = &[1_u8, 2, 255][..]);
+                tracing::info!(status = &[0x0a_u8, 0xff][..], status = 9_u64);
+            });
+            drop(dispatch);
+
+            let rows = decode_batches(&drain_pool_batches(&pool));
+            assert_eq!(rows.len(), 2);
+            assert_eq!(
+                rows[0].extra.as_deref(),
+                Some(&[ex("bytes", "[01, 02, ff]", ExtraValueTag::Bytes)][..])
+            );
+            assert_eq!(rows[1].status, None);
+            assert_eq!(
+                rows[1].extra.as_deref(),
+                Some(
+                    &[
+                        ex("status", "[0a, ff]", ExtraValueTag::Bytes),
+                        ex("status", "9", ExtraValueTag::U64),
+                    ][..]
+                )
+            );
+        }
+
+        // 2. Opt-out `DropBytes`: compiles away `record_bytes` while keeping other fields intact.
+        {
+            reset_thread_state();
+            let pool = SoaTilePool::new(1, 8, 8, DeliveryPolicy::Authoritative);
+            let dispatch = if use_layer {
+                dispatcher::Dispatch::new(
+                    tracing_subscriber::registry().with(
+                        SoaTracingLayer::new(Arc::clone(&pool), NoClock, true)
+                            .with_bytes_policy::<DropBytes>(),
+                    ),
+                )
+            } else {
+                dispatcher::Dispatch::new(
+                    SoaTracingSubscriber::new(Arc::clone(&pool), NoClock, true)
+                        .with_bytes_policy::<DropBytes>(),
+                )
+            };
+            dispatcher::with_default(&dispatch, || {
+                tracing::info!(bytes = &[1_u8, 2, 255][..], status = 200_u64);
+            });
+            drop(dispatch);
+
+            let rows = decode_batches(&drain_pool_batches(&pool));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].status, Some(200));
+            assert_eq!(rows[0].extra, None);
+        }
+    }
+}
+
+#[test]
+fn application_column_origin_thread_allowed_while_envelope_names_rejected() {
+    // 1. `origin_thread` is NOT a Column envelope column and MUST work as a promoted application column.
+    reset_thread_state();
+    let pool = SoaTilePool::with_columns(
+        &[SoaColumnSpec::u64("origin_thread")],
+        1,
+        4,
+        CapacityMode::Capped(4),
+        DeliveryPolicy::Authoritative,
+    );
+    let dispatch =
+        dispatcher::Dispatch::new(SoaTracingSubscriber::new(Arc::clone(&pool), NoClock, true));
+    dispatcher::with_default(&dispatch, || {
+        tracing::info!(origin_thread = 98_u64);
+    });
+    drop(dispatch);
+
+    let batches = drain_pool_batches(&pool);
+    assert_eq!(batches.len(), 1);
+    let col = batches[0]
+        .column_by_name("origin_thread")
+        .expect("origin_thread application column must exist")
+        .as_primitive::<UInt64Type>();
+    assert_eq!(col.len(), 1);
+    assert_eq!(col.value(0), 98);
+
+    // 2. Column's own reserved envelope/extra names MUST be rejected.
+    for reserved in [
+        "timestamp",
+        "stamp",
+        "related",
+        "kind",
+        "level",
+        "callsite",
+        "extra",
+    ] {
+        let res = panic::catch_unwind(|| {
+            let _ = SoaTilePool::with_columns(
+                &[SoaColumnSpec::u64(reserved)],
+                1,
+                2,
+                CapacityMode::Capped(2),
+                DeliveryPolicy::Authoritative,
+            );
+        });
+        assert!(res.is_err(), "reserved column `{reserved}` must be rejected");
+    }
+
+    // 3. Duplicate promoted column names MUST be rejected.
+    let dup = panic::catch_unwind(|| {
+        let _ = SoaTilePool::with_columns(
+            &[SoaColumnSpec::u64("dup"), SoaColumnSpec::u64("dup")],
+            1,
+            2,
+            CapacityMode::Capped(2),
+            DeliveryPolicy::Authoritative,
+        );
+    });
+    assert!(dup.is_err(), "duplicate promoted columns must be rejected");
+}
+
+#[test]
+fn nested_incident_recovers_ancestor_and_reports_evicted_context() {
+    // Part 1: Nested `root (CPU b) -> child (CPU a) -> ERROR (CPU a)` with 3 tiles of traffic
+    // on CPU a; `root` sits on quiet CPU b and MUST be recovered via unresolved parent tracking
+    // (`broken == 0`, `unresolved_parent_links == 0`).
+    {
+        let pool = SoaTilePool::new(2, 16, 16, DeliveryPolicy::Authoritative);
+        let pool_tx = Arc::clone(&pool);
+        let emitter = thread::spawn(move || {
+            reset_thread_state();
+            let dispatch =
+                dispatcher::Dispatch::new(SoaTracingSubscriber::new(pool_tx, NoClock, true));
+            dispatcher::with_default(&dispatch, || {
+                #[cfg(target_os = "linux")]
+                let pin = |cpu: usize| {
+                    cpu_probe::pin_current_thread(&[cpu]).expect("pin emitter thread to CPU");
+                    assert_eq!(cpu_probe::current_cpu_id(), cpu);
+                };
+
+                #[cfg(target_os = "linux")]
+                pin(1);
+                let root = tracing::info_span!(parent: None, "root");
+                #[cfg(target_os = "linux")]
+                pin(0);
+                let child = tracing::info_span!(parent: &root, "child");
+                tracing::error!(parent: &child, status = 503_u64);
+                drop(child);
+                for _ in 3..3 * TILE_ROWS {
+                    tracing::info!(parent: None, status = 200_u64);
+                }
+                #[cfg(target_os = "linux")]
+                pin(1);
+                drop(root);
+            });
+        });
+        emitter.join().expect("emitter thread panicked");
+
+        pool.flush_and_close();
+        let mut out = Vec::new();
+        let mut recorder = SoaFlightRecorder::new(
+            Arc::clone(&pool),
+            ClockCalibration::identity(0),
+            SoaFlightRecorderConfig::default(),
+            |batch| out.push(batch),
+        )
+        .with_pool_trigger_sweep();
+        while let Some(tile) = pool.recv_tile() {
+            recorder.on_tile(tile);
+        }
+        let stats = recorder.finish();
+        assert_eq!(stats.total_rows_ingested, 3074);
+        assert_eq!(stats.triggers_fired, 1);
+        assert_eq!(pool.dropped_events(), 0);
+        assert_eq!(stats.unresolved_parent_links, 0);
+
+        let rows = decode_batches(&out);
+        let open_stamps: HashSet<u64> = rows
+            .iter()
+            .filter(|r| r.kind == Kind::Open as u8)
+            .map(|r| r.stamp)
+            .collect();
+        let broken = rows
+            .iter()
+            .filter(|r| r.related != 0 && !open_stamps.contains(&r.related))
+            .count();
+        assert_eq!(broken, 0, "root ancestor must be recovered for child");
+    }
+
+    // Part 2: When an ancestor `root` is genuinely evicted from a 1-tile pre-trigger window
+    // BEFORE `child` and `ERROR` trigger on a later tile, `unresolved_parent_links` MUST be > 0.
+    {
+        reset_thread_state();
+        let pool = SoaTilePool::new(1, 16, 16, DeliveryPolicy::Authoritative);
+        let dispatch =
+            dispatcher::Dispatch::new(SoaTracingSubscriber::new(Arc::clone(&pool), NoClock, true));
+        dispatcher::with_default(&dispatch, || {
+            let root = tracing::info_span!(parent: None, "evicted_root");
+            // Fill 3 full healthy tiles so `evicted_root`'s tile is evicted from `pre_trigger_tiles = 1`.
+            for _ in 0..3 * TILE_ROWS {
+                tracing::info!(parent: None, status = 200_u64);
+            }
+            let child = tracing::info_span!(parent: &root, "child_after_eviction");
+            tracing::error!(parent: &child, status = 503_u64);
+            drop(child);
+            drop(root);
+        });
+        drop(dispatch);
+
+        pool.flush_and_close();
+        let mut out = Vec::new();
+        let cfg = SoaFlightRecorderConfig {
+            pre_trigger_tiles: 1,
+            post_trigger_tiles: 0,
+            error_level_threshold: LEVEL_ERROR,
+            latency_threshold: None,
+        };
+        let mut recorder =
+            SoaFlightRecorder::new(Arc::clone(&pool), ClockCalibration::identity(0), cfg, |b| {
+                out.push(b)
+            });
+        while let Some(tile) = pool.recv_tile() {
+            recorder.on_tile(tile);
+        }
+        let stats = recorder.finish();
+        assert_eq!(stats.triggers_fired, 1);
+        assert!(
+            stats.unresolved_parent_links >= 1,
+            "evicted ancestor must be reported via unresolved_parent_links > 0, got {:?}",
+            stats
+        );
     }
 }

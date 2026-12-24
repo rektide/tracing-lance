@@ -17,7 +17,7 @@ use std::{
     marker::PhantomData,
     sync::{
         Arc, Mutex, OnceLock, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 use trace_capture::TracingSite;
@@ -126,8 +126,22 @@ impl TlsPlanCache {
     }
 }
 
+static NEXT_SUBSCRIBER_ID: AtomicU64 = AtomicU64::new(1);
+
 const INLINE_STACK_CAP: usize = 64;
 const RECENT_CACHE_CAP: usize = 16;
+const META_ID_CACHE_CAP: usize = 8;
+const MAX_INLINE_META_ID: usize = 4094;
+const META_ID_SHIFT: u32 = 36;
+const META_ID_MASK: u64 = 0xFFF;
+const LOW36_MASK: u64 = (1u64 << META_ID_SHIFT) - 1;
+const THREAD_PREFIX_MASK: u64 = 0xFFFF_u64 << 48;
+const STAMP_MASK: u64 = THREAD_PREFIX_MASK | LOW36_MASK;
+
+#[inline(always)]
+fn unpack_stamp(packed_id: u64) -> u64 {
+    packed_id & STAMP_MASK
+}
 
 struct SpanStack {
     inline: [(u64, &'static Metadata<'static>); INLINE_STACK_CAP],
@@ -137,6 +151,11 @@ struct SpanStack {
     recent_cursor: usize,
     last_id: u64,
     last_meta: &'static Metadata<'static>,
+    meta_ids: [(u64, usize, u16); META_ID_CACHE_CAP],
+    meta_id_cursor: usize,
+    last_meta_sub: u64,
+    last_meta_ptr: usize,
+    last_meta_id: u16,
 }
 
 impl SpanStack {
@@ -149,7 +168,38 @@ impl SpanStack {
             recent_cursor: 0,
             last_id: 0,
             last_meta: &LIFECYCLE_META,
+            meta_ids: [(0, 0, 0); META_ID_CACHE_CAP],
+            meta_id_cursor: 0,
+            last_meta_sub: 0,
+            last_meta_ptr: 0,
+            last_meta_id: 0,
         }
+    }
+
+    #[inline]
+    fn lookup_meta_id(&mut self, sub_id: u64, meta_ptr: usize) -> Option<u16> {
+        if self.last_meta_sub == sub_id && self.last_meta_ptr == meta_ptr {
+            return Some(self.last_meta_id);
+        }
+        for &(s, ptr, id) in &self.meta_ids {
+            if s == sub_id && ptr == meta_ptr {
+                self.last_meta_sub = sub_id;
+                self.last_meta_ptr = meta_ptr;
+                self.last_meta_id = id;
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn remember_meta_id(&mut self, sub_id: u64, meta_ptr: usize, meta_id: u16) {
+        self.last_meta_sub = sub_id;
+        self.last_meta_ptr = meta_ptr;
+        self.last_meta_id = meta_id;
+        let idx = self.meta_id_cursor;
+        self.meta_ids[idx] = (sub_id, meta_ptr, meta_id);
+        self.meta_id_cursor = (idx + 1) & (META_ID_CACHE_CAP - 1);
     }
 
     #[inline]
@@ -165,13 +215,14 @@ impl SpanStack {
 
     #[inline]
     fn current_id(&self) -> u64 {
-        if !self.overflow.is_empty() {
+        let packed = if !self.overflow.is_empty() {
             self.overflow[self.overflow.len() - 1].0
         } else if self.len > 0 {
             self.inline[self.len - 1].0
         } else {
             0
-        }
+        };
+        unpack_stamp(packed)
     }
 
     #[inline]
@@ -278,6 +329,11 @@ impl SpanStack {
         self.recent_cursor = 0;
         self.last_id = 0;
         self.last_meta = &LIFECYCLE_META;
+        self.meta_ids = [(0, 0, 0); META_ID_CACHE_CAP];
+        self.meta_id_cursor = 0;
+        self.last_meta_sub = 0;
+        self.last_meta_ptr = 0;
+        self.last_meta_id = 0;
     }
 }
 
@@ -314,7 +370,7 @@ impl Drop for ReentrancyGuard {
 }
 
 // =============================================================================
-// Compile-Time Zero-Cost `ExtraPolicy`
+// Compile-Time Zero-Cost Policies (`ExtraPolicy`, `IntPolicy`, `BytesPolicy`)
 // =============================================================================
 
 /// Compile-time policy governing whether unknown or type-mismatched fields are
@@ -339,19 +395,61 @@ impl ExtraPolicy for DropUnknowns {
     const CAPTURE_EXTRA: bool = false;
 }
 
+/// Compile-time policy governing whether non-negative signed `i64` values are
+/// widened into promoted `U64` columns or preserved strictly as `I64` in `extra`.
+pub trait IntPolicy: Copy + Send + Sync + 'static {
+    const WIDEN_NON_NEGATIVE_I64: bool;
+}
+
+/// Default policy: preserve signed `i64` type strictly — leave promoted `U64`
+/// columns `NULL` and spill `(key, value, ExtraValueTag::I64)` into `extra`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StrictInts;
+impl IntPolicy for StrictInts {
+    const WIDEN_NON_NEGATIVE_I64: bool = false;
+}
+
+/// Opt-in policy: promote non-negative `i64` values (`>= 0`) into promoted `U64`
+/// columns, while still spilling negative `i64` values into `extra` with `ExtraValueTag::I64`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WidenNonNegativeI64;
+impl IntPolicy for WidenNonNegativeI64 {
+    const WIDEN_NON_NEGATIVE_I64: bool = true;
+}
+
+/// Compile-time policy governing whether `Visit::record_bytes` slices are
+/// captured into `extra` with `ExtraValueTag::Bytes` or compiled away.
+pub trait BytesPolicy: Copy + Send + Sync + 'static {
+    const CAPTURE_BYTES: bool;
+}
+
+/// Default policy: capture byte slices into `extra` with `ExtraValueTag::Bytes`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CaptureBytes;
+impl BytesPolicy for CaptureBytes {
+    const CAPTURE_BYTES: bool = true;
+}
+
+/// Opt-out zero-overhead policy: compile away `Visit::record_bytes`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DropBytes;
+impl BytesPolicy for DropBytes {
+    const CAPTURE_BYTES: bool = false;
+}
+
 // =============================================================================
 // Shared 1-Pass `tracing::field::Visit` -> `RowWriter` Adapter
 // =============================================================================
 
-struct SoaFieldVisitor<'pool, 'p, 'w, 't, E: ExtraPolicy> {
+struct SoaFieldVisitor<'pool, 'p, 'w, 't, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> {
     pool: &'pool SoaTilePool,
     plan: &'p CallsitePlan,
     writer: &'w mut RowWriter<'t>,
     render_debug: bool,
-    _extra: PhantomData<E>,
+    _policies: PhantomData<(E, I, B)>,
 }
 
-impl<E: ExtraPolicy> SoaFieldVisitor<'_, '_, '_, '_, E> {
+impl<E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> SoaFieldVisitor<'_, '_, '_, '_, E, I, B> {
     #[inline(always)]
     fn target_for(&self, field: &Field) -> FieldTarget {
         let idx = field.index();
@@ -363,20 +461,38 @@ impl<E: ExtraPolicy> SoaFieldVisitor<'_, '_, '_, '_, E> {
     }
 }
 
-impl<E: ExtraPolicy> Visit for SoaFieldVisitor<'_, '_, '_, '_, E> {
+impl<E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> Visit
+    for SoaFieldVisitor<'_, '_, '_, '_, E, I, B>
+{
     #[inline]
     fn record_u64(&mut self, field: &Field, value: u64) {
         match self.target_for(field) {
             FieldTarget::Promoted {
                 col_idx,
                 ty: SoaColumnType::U64,
-                ..
-            } => self.writer.set_u64(usize::from(col_idx), value),
+                fallback_key_id,
+            } => {
+                let c = usize::from(col_idx);
+                if self.writer.can_write_promoted(c) {
+                    self.writer.set_u64(c, value);
+                } else {
+                    self.writer.mark_promoted_spilled(c);
+                    if E::CAPTURE_EXTRA {
+                        self.writer.push_extra_u64(fallback_key_id, value);
+                    }
+                }
+            }
             FieldTarget::Promoted {
+                col_idx,
                 fallback_key_id: key_id,
                 ..
+            } => {
+                self.writer.mark_promoted_spilled(usize::from(col_idx));
+                if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_u64(key_id, value);
+                }
             }
-            | FieldTarget::Extra(key_id) => {
+            FieldTarget::Extra(key_id) => {
                 if E::CAPTURE_EXTRA {
                     self.writer.push_extra_u64(key_id, value);
                 }
@@ -390,24 +506,47 @@ impl<E: ExtraPolicy> Visit for SoaFieldVisitor<'_, '_, '_, '_, E> {
             FieldTarget::Promoted {
                 col_idx,
                 ty: SoaColumnType::I64,
-                ..
-            } => self.writer.set_i64(usize::from(col_idx), value),
+                fallback_key_id,
+            } => {
+                let c = usize::from(col_idx);
+                if self.writer.can_write_promoted(c) {
+                    self.writer.set_i64(c, value);
+                } else {
+                    self.writer.mark_promoted_spilled(c);
+                    if E::CAPTURE_EXTRA {
+                        self.writer.push_extra_i64(fallback_key_id, value);
+                    }
+                }
+            }
             FieldTarget::Promoted {
                 col_idx,
                 ty: SoaColumnType::U64,
                 fallback_key_id,
             } => {
-                if let Ok(u) = u64::try_from(value) {
-                    self.writer.set_u64(usize::from(col_idx), u);
-                } else if E::CAPTURE_EXTRA {
-                    self.writer.push_extra_i64(fallback_key_id, value);
+                let c = usize::from(col_idx);
+                if I::WIDEN_NON_NEGATIVE_I64
+                    && let Ok(u) = u64::try_from(value)
+                    && self.writer.can_write_promoted(c)
+                {
+                    self.writer.set_u64(c, u);
+                } else {
+                    self.writer.mark_promoted_spilled(c);
+                    if E::CAPTURE_EXTRA {
+                        self.writer.push_extra_i64(fallback_key_id, value);
+                    }
                 }
             }
             FieldTarget::Promoted {
+                col_idx,
                 fallback_key_id: key_id,
                 ..
+            } => {
+                self.writer.mark_promoted_spilled(usize::from(col_idx));
+                if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_i64(key_id, value);
+                }
             }
-            | FieldTarget::Extra(key_id) => {
+            FieldTarget::Extra(key_id) => {
                 if E::CAPTURE_EXTRA {
                     self.writer.push_extra_i64(key_id, value);
                 }
@@ -423,10 +562,16 @@ impl<E: ExtraPolicy> Visit for SoaFieldVisitor<'_, '_, '_, '_, E> {
                 ty: SoaColumnType::U64,
                 fallback_key_id,
             } => {
-                if let Ok(u) = u64::try_from(value) {
-                    self.writer.set_u64(usize::from(col_idx), u);
-                } else if E::CAPTURE_EXTRA {
-                    self.writer.push_extra_display(fallback_key_id, &value);
+                let c = usize::from(col_idx);
+                if let Ok(u) = u64::try_from(value)
+                    && self.writer.can_write_promoted(c)
+                {
+                    self.writer.set_u64(c, u);
+                } else {
+                    self.writer.mark_promoted_spilled(c);
+                    if E::CAPTURE_EXTRA {
+                        self.writer.push_extra_display(fallback_key_id, &value);
+                    }
                 }
             }
             FieldTarget::Promoted {
@@ -434,17 +579,30 @@ impl<E: ExtraPolicy> Visit for SoaFieldVisitor<'_, '_, '_, '_, E> {
                 ty: SoaColumnType::I64,
                 fallback_key_id,
             } => {
-                if let Ok(i) = i64::try_from(value) {
-                    self.writer.set_i64(usize::from(col_idx), i);
-                } else if E::CAPTURE_EXTRA {
-                    self.writer.push_extra_display(fallback_key_id, &value);
+                let c = usize::from(col_idx);
+                if I::WIDEN_NON_NEGATIVE_I64
+                    && let Ok(i) = i64::try_from(value)
+                    && self.writer.can_write_promoted(c)
+                {
+                    self.writer.set_i64(c, i);
+                } else {
+                    self.writer.mark_promoted_spilled(c);
+                    if E::CAPTURE_EXTRA {
+                        self.writer.push_extra_display(fallback_key_id, &value);
+                    }
                 }
             }
             FieldTarget::Promoted {
+                col_idx,
                 fallback_key_id: key_id,
                 ..
+            } => {
+                self.writer.mark_promoted_spilled(usize::from(col_idx));
+                if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_display(key_id, &value);
+                }
             }
-            | FieldTarget::Extra(key_id) => {
+            FieldTarget::Extra(key_id) => {
                 if E::CAPTURE_EXTRA {
                     self.writer.push_extra_display(key_id, &value);
                 }
@@ -460,10 +618,16 @@ impl<E: ExtraPolicy> Visit for SoaFieldVisitor<'_, '_, '_, '_, E> {
                 ty: SoaColumnType::I64,
                 fallback_key_id,
             } => {
-                if let Ok(i) = i64::try_from(value) {
-                    self.writer.set_i64(usize::from(col_idx), i);
-                } else if E::CAPTURE_EXTRA {
-                    self.writer.push_extra_display(fallback_key_id, &value);
+                let c = usize::from(col_idx);
+                if let Ok(i) = i64::try_from(value)
+                    && self.writer.can_write_promoted(c)
+                {
+                    self.writer.set_i64(c, i);
+                } else {
+                    self.writer.mark_promoted_spilled(c);
+                    if E::CAPTURE_EXTRA {
+                        self.writer.push_extra_display(fallback_key_id, &value);
+                    }
                 }
             }
             FieldTarget::Promoted {
@@ -471,17 +635,30 @@ impl<E: ExtraPolicy> Visit for SoaFieldVisitor<'_, '_, '_, '_, E> {
                 ty: SoaColumnType::U64,
                 fallback_key_id,
             } => {
-                if let Ok(u) = u64::try_from(value) {
-                    self.writer.set_u64(usize::from(col_idx), u);
-                } else if E::CAPTURE_EXTRA {
-                    self.writer.push_extra_display(fallback_key_id, &value);
+                let c = usize::from(col_idx);
+                if I::WIDEN_NON_NEGATIVE_I64
+                    && let Ok(u) = u64::try_from(value)
+                    && self.writer.can_write_promoted(c)
+                {
+                    self.writer.set_u64(c, u);
+                } else {
+                    self.writer.mark_promoted_spilled(c);
+                    if E::CAPTURE_EXTRA {
+                        self.writer.push_extra_display(fallback_key_id, &value);
+                    }
                 }
             }
             FieldTarget::Promoted {
+                col_idx,
                 fallback_key_id: key_id,
                 ..
+            } => {
+                self.writer.mark_promoted_spilled(usize::from(col_idx));
+                if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_display(key_id, &value);
+                }
             }
-            | FieldTarget::Extra(key_id) => {
+            FieldTarget::Extra(key_id) => {
                 if E::CAPTURE_EXTRA {
                     self.writer.push_extra_display(key_id, &value);
                 }
@@ -495,13 +672,29 @@ impl<E: ExtraPolicy> Visit for SoaFieldVisitor<'_, '_, '_, '_, E> {
             FieldTarget::Promoted {
                 col_idx,
                 ty: SoaColumnType::F64,
-                ..
-            } => self.writer.set_f64(usize::from(col_idx), value),
+                fallback_key_id,
+            } => {
+                let c = usize::from(col_idx);
+                if self.writer.can_write_promoted(c) {
+                    self.writer.set_f64(c, value);
+                } else {
+                    self.writer.mark_promoted_spilled(c);
+                    if E::CAPTURE_EXTRA {
+                        self.writer.push_extra_f64(fallback_key_id, value);
+                    }
+                }
+            }
             FieldTarget::Promoted {
+                col_idx,
                 fallback_key_id: key_id,
                 ..
+            } => {
+                self.writer.mark_promoted_spilled(usize::from(col_idx));
+                if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_f64(key_id, value);
+                }
             }
-            | FieldTarget::Extra(key_id) => {
+            FieldTarget::Extra(key_id) => {
                 if E::CAPTURE_EXTRA {
                     self.writer.push_extra_f64(key_id, value);
                 }
@@ -515,13 +708,29 @@ impl<E: ExtraPolicy> Visit for SoaFieldVisitor<'_, '_, '_, '_, E> {
             FieldTarget::Promoted {
                 col_idx,
                 ty: SoaColumnType::Bool,
-                ..
-            } => self.writer.set_bool(usize::from(col_idx), value),
+                fallback_key_id,
+            } => {
+                let c = usize::from(col_idx);
+                if self.writer.can_write_promoted(c) {
+                    self.writer.set_bool(c, value);
+                } else {
+                    self.writer.mark_promoted_spilled(c);
+                    if E::CAPTURE_EXTRA {
+                        self.writer.push_extra_bool(fallback_key_id, value);
+                    }
+                }
+            }
             FieldTarget::Promoted {
+                col_idx,
                 fallback_key_id: key_id,
                 ..
+            } => {
+                self.writer.mark_promoted_spilled(usize::from(col_idx));
+                if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_bool(key_id, value);
+                }
             }
-            | FieldTarget::Extra(key_id) => {
+            FieldTarget::Extra(key_id) => {
                 if E::CAPTURE_EXTRA {
                     self.writer.push_extra_bool(key_id, value);
                 }
@@ -535,16 +744,52 @@ impl<E: ExtraPolicy> Visit for SoaFieldVisitor<'_, '_, '_, '_, E> {
             FieldTarget::Promoted {
                 col_idx,
                 ty: SoaColumnType::Utf8,
-                ..
-            } => self.writer.set_str(usize::from(col_idx), value),
+                fallback_key_id,
+            } => {
+                let c = usize::from(col_idx);
+                if self.writer.can_write_promoted(c) {
+                    self.writer.set_str(c, value);
+                } else {
+                    self.writer.mark_promoted_spilled(c);
+                    if E::CAPTURE_EXTRA {
+                        self.writer.push_extra_str(fallback_key_id, value);
+                    }
+                }
+            }
             FieldTarget::Promoted {
+                col_idx,
                 fallback_key_id: key_id,
                 ..
-            }
-            | FieldTarget::Extra(key_id) => {
+            } => {
+                self.writer.mark_promoted_spilled(usize::from(col_idx));
                 if E::CAPTURE_EXTRA {
                     self.writer.push_extra_str(key_id, value);
                 }
+            }
+            FieldTarget::Extra(key_id) => {
+                if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_str(key_id, value);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn record_bytes(&mut self, field: &Field, value: &[u8]) {
+        if !B::CAPTURE_BYTES || !E::CAPTURE_EXTRA {
+            return;
+        }
+        match self.target_for(field) {
+            FieldTarget::Promoted {
+                col_idx,
+                fallback_key_id: key_id,
+                ..
+            } => {
+                self.writer.mark_promoted_spilled(usize::from(col_idx));
+                self.writer.push_extra_bytes(key_id, value);
+            }
+            FieldTarget::Extra(key_id) => {
+                self.writer.push_extra_bytes(key_id, value);
             }
         }
     }
@@ -555,15 +800,29 @@ impl<E: ExtraPolicy> Visit for SoaFieldVisitor<'_, '_, '_, '_, E> {
             FieldTarget::Promoted {
                 col_idx,
                 ty: SoaColumnType::Utf8,
-                ..
-            } => self
-                .writer
-                .set_fmt(usize::from(col_idx), format_args!("{value}")),
+                fallback_key_id,
+            } => {
+                let c = usize::from(col_idx);
+                if self.writer.can_write_promoted(c) {
+                    self.writer.set_fmt(c, format_args!("{value}"));
+                } else {
+                    self.writer.mark_promoted_spilled(c);
+                    if E::CAPTURE_EXTRA {
+                        self.writer.push_extra_display(fallback_key_id, value);
+                    }
+                }
+            }
             FieldTarget::Promoted {
+                col_idx,
                 fallback_key_id: key_id,
                 ..
+            } => {
+                self.writer.mark_promoted_spilled(usize::from(col_idx));
+                if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_display(key_id, value);
+                }
             }
-            | FieldTarget::Extra(key_id) => {
+            FieldTarget::Extra(key_id) => {
                 if E::CAPTURE_EXTRA {
                     self.writer.push_extra_display(key_id, value);
                 }
@@ -580,15 +839,29 @@ impl<E: ExtraPolicy> Visit for SoaFieldVisitor<'_, '_, '_, '_, E> {
             FieldTarget::Promoted {
                 col_idx,
                 ty: SoaColumnType::Utf8,
-                ..
-            } => self
-                .writer
-                .set_fmt(usize::from(col_idx), format_args!("{value:?}")),
+                fallback_key_id,
+            } => {
+                let c = usize::from(col_idx);
+                if self.writer.can_write_promoted(c) {
+                    self.writer.set_fmt(c, format_args!("{value:?}"));
+                } else {
+                    self.writer.mark_promoted_spilled(c);
+                    if E::CAPTURE_EXTRA {
+                        self.writer.push_extra_debug(fallback_key_id, value);
+                    }
+                }
+            }
             FieldTarget::Promoted {
+                col_idx,
                 fallback_key_id: key_id,
                 ..
+            } => {
+                self.writer.mark_promoted_spilled(usize::from(col_idx));
+                if E::CAPTURE_EXTRA {
+                    self.writer.push_extra_debug(key_id, value);
+                }
             }
-            | FieldTarget::Extra(key_id) => {
+            FieldTarget::Extra(key_id) => {
                 if E::CAPTURE_EXTRA {
                     self.writer.push_extra_debug(key_id, value);
                 }
@@ -615,7 +888,7 @@ fn emit_tracing_empty(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn emit_tracing_fields<E: ExtraPolicy>(
+fn emit_tracing_fields<E: ExtraPolicy, I: IntPolicy, B: BytesPolicy>(
     pool: &SoaTilePool,
     clock: &impl Clock,
     meta: &'static Metadata<'static>,
@@ -638,12 +911,12 @@ fn emit_tracing_fields<E: ExtraPolicy>(
             plan.site_id,
             skip_if_empty,
             |writer| {
-                let mut visitor = SoaFieldVisitor::<E> {
+                let mut visitor = SoaFieldVisitor::<E, I, B> {
                     pool,
                     plan,
                     writer,
                     render_debug,
-                    _extra: PhantomData,
+                    _policies: PhantomData,
                 };
                 record(&mut visitor);
             },
@@ -708,51 +981,116 @@ struct CloneEntry {
 /// Zero-`Registry` [`tracing::Subscriber`] writing directly into a per-CPU
 /// [`SoaTilePool`].
 ///
-/// Parameterized over compile-time [`ExtraPolicy`] `E` (defaults to
-/// [`LosslessTypedExtra`]; opt into [`DropUnknowns`] via
-/// [`Self::with_extra_policy`]).
-pub struct SoaTracingSubscriber<C, E: ExtraPolicy = LosslessTypedExtra> {
+/// Parameterized over compile-time policies:
+/// - [`ExtraPolicy`] `E` (default [`LosslessTypedExtra`]; opt into [`DropUnknowns`] via [`Self::with_extra_policy`])
+/// - [`IntPolicy`] `I` (default [`StrictInts`]; opt into [`WidenNonNegativeI64`] via [`Self::with_int_policy`])
+/// - [`BytesPolicy`] `B` (default [`CaptureBytes`]; opt into [`DropBytes`] via [`Self::with_bytes_policy`])
+pub struct SoaTracingSubscriber<
+    C,
+    E: ExtraPolicy = LosslessTypedExtra,
+    I: IntPolicy = StrictInts,
+    B: BytesPolicy = CaptureBytes,
+> {
+    sub_id: u64,
     pool: Arc<SoaTilePool>,
     clock: C,
     render_debug: bool,
     max_level: LevelFilter,
     active_clones: AtomicUsize,
     clone_table: Mutex<HashMap<u64, CloneEntry>>,
+    span_metas: Arc<boxcar::Vec<&'static Metadata<'static>>>,
+    span_meta_ids: RwLock<HashMap<usize, u16>>,
+    overflow_metas_active: AtomicUsize,
+    span_meta_overflow: Mutex<HashMap<u64, &'static Metadata<'static>>>,
     callsites: RwLock<HashMap<Identifier, &'static Metadata<'static>>>,
-    _extra: PhantomData<E>,
+    _policies: PhantomData<(E, I, B)>,
 }
 
-impl<C: Clock> SoaTracingSubscriber<C, LosslessTypedExtra> {
+impl<C: Clock> SoaTracingSubscriber<C, LosslessTypedExtra, StrictInts, CaptureBytes> {
     pub fn new(pool: Arc<SoaTilePool>, clock: C, render_debug: bool) -> Self {
-        Self::new_with_extra_policy(pool, clock, render_debug)
+        Self::new_with_policies(pool, clock, render_debug)
     }
 }
 
-impl<C: Clock, E: ExtraPolicy> SoaTracingSubscriber<C, E> {
+impl<C: Clock, E: ExtraPolicy> SoaTracingSubscriber<C, E, StrictInts, CaptureBytes> {
     pub fn new_with_extra_policy(pool: Arc<SoaTilePool>, clock: C, render_debug: bool) -> Self {
+        Self::new_with_policies(pool, clock, render_debug)
+    }
+}
+
+impl<C: Clock, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> SoaTracingSubscriber<C, E, I, B> {
+    pub fn new_with_policies(pool: Arc<SoaTilePool>, clock: C, render_debug: bool) -> Self {
         Self {
+            sub_id: NEXT_SUBSCRIBER_ID.fetch_add(1, Ordering::Relaxed),
             pool,
             clock,
             render_debug,
             max_level: LevelFilter::TRACE,
             active_clones: AtomicUsize::new(0),
             clone_table: Mutex::new(HashMap::new()),
+            span_metas: Arc::new(boxcar::Vec::new()),
+            span_meta_ids: RwLock::new(HashMap::new()),
+            overflow_metas_active: AtomicUsize::new(0),
+            span_meta_overflow: Mutex::new(HashMap::new()),
             callsites: RwLock::new(HashMap::new()),
-            _extra: PhantomData,
+            _policies: PhantomData,
         }
     }
 
     /// Switch compile-time [`ExtraPolicy`] (e.g. `.with_extra_policy::<DropUnknowns>()`).
-    pub fn with_extra_policy<E2: ExtraPolicy>(self) -> SoaTracingSubscriber<C, E2> {
+    pub fn with_extra_policy<E2: ExtraPolicy>(self) -> SoaTracingSubscriber<C, E2, I, B> {
         SoaTracingSubscriber {
+            sub_id: self.sub_id,
             pool: self.pool,
             clock: self.clock,
             render_debug: self.render_debug,
             max_level: self.max_level,
             active_clones: self.active_clones,
             clone_table: self.clone_table,
+            span_metas: self.span_metas,
+            span_meta_ids: self.span_meta_ids,
+            overflow_metas_active: self.overflow_metas_active,
+            span_meta_overflow: self.span_meta_overflow,
             callsites: self.callsites,
-            _extra: PhantomData,
+            _policies: PhantomData,
+        }
+    }
+
+    /// Switch compile-time [`IntPolicy`] (e.g. `.with_int_policy::<WidenNonNegativeI64>()`).
+    pub fn with_int_policy<I2: IntPolicy>(self) -> SoaTracingSubscriber<C, E, I2, B> {
+        SoaTracingSubscriber {
+            sub_id: self.sub_id,
+            pool: self.pool,
+            clock: self.clock,
+            render_debug: self.render_debug,
+            max_level: self.max_level,
+            active_clones: self.active_clones,
+            clone_table: self.clone_table,
+            span_metas: self.span_metas,
+            span_meta_ids: self.span_meta_ids,
+            overflow_metas_active: self.overflow_metas_active,
+            span_meta_overflow: self.span_meta_overflow,
+            callsites: self.callsites,
+            _policies: PhantomData,
+        }
+    }
+
+    /// Switch compile-time [`BytesPolicy`] (e.g. `.with_bytes_policy::<DropBytes>()`).
+    pub fn with_bytes_policy<B2: BytesPolicy>(self) -> SoaTracingSubscriber<C, E, I, B2> {
+        SoaTracingSubscriber {
+            sub_id: self.sub_id,
+            pool: self.pool,
+            clock: self.clock,
+            render_debug: self.render_debug,
+            max_level: self.max_level,
+            active_clones: self.active_clones,
+            clone_table: self.clone_table,
+            span_metas: self.span_metas,
+            span_meta_ids: self.span_meta_ids,
+            overflow_metas_active: self.overflow_metas_active,
+            span_meta_overflow: self.span_meta_overflow,
+            callsites: self.callsites,
+            _policies: PhantomData,
         }
     }
 
@@ -766,6 +1104,92 @@ impl<C: Clock, E: ExtraPolicy> SoaTracingSubscriber<C, E> {
     }
 
     #[cold]
+    fn register_span_meta(&self, meta: &'static Metadata<'static>) -> u16 {
+        let meta_ptr = std::ptr::from_ref(meta) as usize;
+        {
+            let map = self.span_meta_ids.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(&id) = map.get(&meta_ptr) {
+                return id;
+            }
+        }
+        let mut map = self
+            .span_meta_ids
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = map.get(&meta_ptr) {
+            return id;
+        }
+        if map.len() < MAX_INLINE_META_ID {
+            let idx = self.span_metas.push(meta);
+            let id = (idx + 1) as u16;
+            map.insert(meta_ptr, id);
+            id
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn span_meta_id(&self, meta: &'static Metadata<'static>) -> u16 {
+        let meta_ptr = std::ptr::from_ref(meta) as usize;
+        if let Some(id) = SPAN_STACK.with_borrow_mut(|s| s.lookup_meta_id(self.sub_id, meta_ptr)) {
+            return id;
+        }
+        let id = self.register_span_meta(meta);
+        SPAN_STACK.with_borrow_mut(|s| s.remember_meta_id(self.sub_id, meta_ptr, id));
+        id
+    }
+
+    #[cold]
+    fn insert_overflow_meta(&self, span_key: u64, meta: &'static Metadata<'static>) {
+        let mut map = self
+            .span_meta_overflow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.insert(span_key, meta).is_none() {
+            self.overflow_metas_active.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    #[cold]
+    fn lookup_overflow_meta(&self, span_key: u64) -> Option<&'static Metadata<'static>> {
+        if self.overflow_metas_active.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let map = self
+            .span_meta_overflow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(&span_key).copied()
+    }
+
+    #[cold]
+    fn remove_overflow_meta(&self, span_key: u64) -> Option<&'static Metadata<'static>> {
+        if self.overflow_metas_active.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut map = self
+            .span_meta_overflow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let removed = map.remove(&span_key);
+        if removed.is_some() {
+            self.overflow_metas_active.fetch_sub(1, Ordering::Release);
+        }
+        removed
+    }
+
+    #[inline]
+    fn resolve_packed_meta(&self, span_key: u64) -> Option<&'static Metadata<'static>> {
+        let meta_id = ((span_key >> META_ID_SHIFT) & META_ID_MASK) as usize;
+        if meta_id > 0 {
+            self.span_metas.get(meta_id - 1).copied()
+        } else {
+            self.lookup_overflow_meta(span_key)
+        }
+    }
+
+    #[cold]
     fn lookup_clone_meta(&self, span_key: u64) -> Option<&'static Metadata<'static>> {
         let map = self.clone_table.lock().unwrap_or_else(|e| e.into_inner());
         map.get(&span_key).map(|e| e.meta)
@@ -774,6 +1198,9 @@ impl<C: Clock, E: ExtraPolicy> SoaTracingSubscriber<C, E> {
     #[inline]
     fn resolve_meta(&self, span_key: u64) -> &'static Metadata<'static> {
         if let Some(meta) = SPAN_STACK.with_borrow(|s| s.lookup_meta(span_key)) {
+            return meta;
+        }
+        if let Some(meta) = self.resolve_packed_meta(span_key) {
             return meta;
         }
         if self.active_clones.load(Ordering::Acquire) != 0
@@ -801,7 +1228,9 @@ impl<C: Clock, E: ExtraPolicy> SoaTracingSubscriber<C, E> {
     }
 }
 
-impl<C: Clock + 'static, E: ExtraPolicy> Subscriber for SoaTracingSubscriber<C, E> {
+impl<C: Clock + 'static, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> Subscriber
+    for SoaTracingSubscriber<C, E, I, B>
+{
     fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
         let _ = self.pool.get_or_register_site(TracingSite(metadata));
         if let Ok(mut map) = self.callsites.write() {
@@ -825,34 +1254,46 @@ impl<C: Clock + 'static, E: ExtraPolicy> Subscriber for SoaTracingSubscriber<C, 
 
     #[inline]
     fn new_span(&self, attrs: &Attributes<'_>) -> Id {
-        let key = next_stamp();
         let meta = attrs.metadata();
+        let meta_id = self.span_meta_id(meta);
+        let raw = next_stamp();
+        let low36 = raw & LOW36_MASK;
+        let low36 = if low36 == 0 {
+            (next_stamp() & LOW36_MASK).max(1)
+        } else {
+            low36
+        };
+        let stamp = (raw & THREAD_PREFIX_MASK) | low36;
+        let packed_id = stamp | ((u64::from(meta_id) & META_ID_MASK) << META_ID_SHIFT);
+        if meta_id == 0 {
+            self.insert_overflow_meta(packed_id, meta);
+        }
         let Some(_guard) = ReentrancyGuard::enter() else {
-            return Id::from_u64(key);
+            return Id::from_u64(packed_id);
         };
         let parent = SPAN_STACK.with_borrow_mut(|s| {
             let p = if attrs.is_root() {
                 0
             } else if let Some(explicit) = attrs.parent() {
-                explicit.into_u64()
+                unpack_stamp(explicit.into_u64())
             } else {
                 s.current_id()
             };
-            s.remember(key, meta);
+            s.remember(packed_id, meta);
             p
         });
-        emit_tracing_fields::<E>(
+        emit_tracing_fields::<E, I, B>(
             &self.pool,
             &self.clock,
             meta,
             Kind::Open,
-            key,
+            stamp,
             parent,
             self.render_debug,
             false,
             |v| attrs.record(v),
         );
-        Id::from_u64(key)
+        Id::from_u64(packed_id)
     }
 
     #[inline]
@@ -860,16 +1301,17 @@ impl<C: Clock + 'static, E: ExtraPolicy> Subscriber for SoaTracingSubscriber<C, 
         let Some(_guard) = ReentrancyGuard::enter() else {
             return;
         };
-        let span_key = span.into_u64();
-        let meta = self.resolve_meta(span_key);
+        let packed_id = span.into_u64();
+        let span_stamp = unpack_stamp(packed_id);
+        let meta = self.resolve_meta(packed_id);
         let stamp = next_stamp();
-        emit_tracing_fields::<E>(
+        emit_tracing_fields::<E, I, B>(
             &self.pool,
             &self.clock,
             meta,
             Kind::Record,
             stamp,
-            span_key,
+            span_stamp,
             self.render_debug,
             true,
             |v| values.record(v),
@@ -881,7 +1323,12 @@ impl<C: Clock + 'static, E: ExtraPolicy> Subscriber for SoaTracingSubscriber<C, 
         let Some(_guard) = ReentrancyGuard::enter() else {
             return;
         };
-        emit_follows_from_row::<E>(&self.pool, &self.clock, span.into_u64(), follows.into_u64());
+        emit_follows_from_row::<E>(
+            &self.pool,
+            &self.clock,
+            unpack_stamp(span.into_u64()),
+            unpack_stamp(follows.into_u64()),
+        );
     }
 
     #[inline]
@@ -893,11 +1340,11 @@ impl<C: Clock + 'static, E: ExtraPolicy> Subscriber for SoaTracingSubscriber<C, 
         let parent = if event.is_root() {
             0
         } else if let Some(explicit) = event.parent() {
-            explicit.into_u64()
+            unpack_stamp(explicit.into_u64())
         } else {
             SPAN_STACK.with_borrow(SpanStack::current_id)
         };
-        emit_tracing_fields::<E>(
+        emit_tracing_fields::<E, I, B>(
             &self.pool,
             &self.clock,
             event.metadata(),
@@ -912,35 +1359,47 @@ impl<C: Clock + 'static, E: ExtraPolicy> Subscriber for SoaTracingSubscriber<C, 
 
     #[inline]
     fn enter(&self, span: &Id) {
-        let span_key = span.into_u64();
-        let meta = self.resolve_meta(span_key);
-        SPAN_STACK.with_borrow_mut(|s| s.push(span_key, meta));
+        let packed_id = span.into_u64();
+        let meta = self.resolve_meta(packed_id);
+        SPAN_STACK.with_borrow_mut(|s| s.push(packed_id, meta));
         let Some(_guard) = ReentrancyGuard::enter() else {
             return;
         };
-        emit_tracing_empty(&self.pool, &self.clock, meta, Kind::Enter, next_stamp(), span_key);
+        emit_tracing_empty(
+            &self.pool,
+            &self.clock,
+            meta,
+            Kind::Enter,
+            next_stamp(),
+            unpack_stamp(packed_id),
+        );
     }
 
     #[inline]
     fn exit(&self, span: &Id) {
-        let span_key = span.into_u64();
+        let packed_id = span.into_u64();
         let meta = SPAN_STACK
-            .with_borrow_mut(|s| s.pop(span_key))
-            .unwrap_or_else(|| self.resolve_meta(span_key));
+            .with_borrow_mut(|s| s.pop(packed_id))
+            .unwrap_or_else(|| self.resolve_meta(packed_id));
         let Some(_guard) = ReentrancyGuard::enter() else {
             return;
         };
-        emit_tracing_empty(&self.pool, &self.clock, meta, Kind::Exit, next_stamp(), span_key);
+        emit_tracing_empty(
+            &self.pool,
+            &self.clock,
+            meta,
+            Kind::Exit,
+            next_stamp(),
+            unpack_stamp(packed_id),
+        );
     }
 
     #[cold]
     fn clone_span(&self, id: &Id) -> Id {
-        let span_key = id.into_u64();
-        let meta = SPAN_STACK
-            .with_borrow(|s| s.lookup_meta(span_key))
-            .unwrap_or(&LIFECYCLE_META);
+        let packed_id = id.into_u64();
+        let meta = self.resolve_meta(packed_id);
         let mut map = self.clone_table.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(span_key)
+        map.entry(packed_id)
             .and_modify(|e| {
                 e.refs = e.refs.saturating_add(1);
                 if std::ptr::eq(e.meta, &LIFECYCLE_META) && !std::ptr::eq(meta, &LIFECYCLE_META) {
@@ -956,9 +1415,9 @@ impl<C: Clock + 'static, E: ExtraPolicy> Subscriber for SoaTracingSubscriber<C, 
 
     #[inline]
     fn try_close(&self, id: Id) -> bool {
-        let span_key = id.into_u64();
+        let packed_id = id.into_u64();
         let cloned_meta = if self.active_clones.load(Ordering::Acquire) != 0 {
-            let (should_close, meta) = self.try_close_cloned(span_key);
+            let (should_close, meta) = self.try_close_cloned(packed_id);
             if !should_close {
                 return false;
             }
@@ -967,12 +1426,25 @@ impl<C: Clock + 'static, E: ExtraPolicy> Subscriber for SoaTracingSubscriber<C, 
             None
         };
 
+        let overflow_meta = if ((packed_id >> META_ID_SHIFT) & META_ID_MASK) == 0 {
+            self.remove_overflow_meta(packed_id)
+        } else {
+            None
+        };
+
         let meta = cloned_meta
-            .or_else(|| SPAN_STACK.with_borrow(|s| s.lookup_meta(span_key)))
-            .unwrap_or(&LIFECYCLE_META);
+            .or(overflow_meta)
+            .unwrap_or_else(|| self.resolve_meta(packed_id));
 
         if let Some(_guard) = ReentrancyGuard::enter() {
-            emit_tracing_empty(&self.pool, &self.clock, meta, Kind::Close, next_stamp(), span_key);
+            emit_tracing_empty(
+                &self.pool,
+                &self.clock,
+                meta,
+                Kind::Close,
+                next_stamp(),
+                unpack_stamp(packed_id),
+            );
         }
         true
     }
@@ -1003,39 +1475,71 @@ fn tracked<'a, S: LookupSpan<'a>>(span: &SpanRef<'a, S>) -> Option<Tracked> {
 /// [`tracing_subscriber::Layer`] affixing `tracing_subscriber::Registry`
 /// composition directly onto [`SoaTilePool`].
 ///
-/// Parameterized over compile-time [`ExtraPolicy`] `E` (defaults to
-/// [`LosslessTypedExtra`]; opt into [`DropUnknowns`] via
-/// [`Self::with_extra_policy`]).
-pub struct SoaTracingLayer<C, E: ExtraPolicy = LosslessTypedExtra> {
+/// Parameterized over compile-time policies:
+/// - [`ExtraPolicy`] `E` (default [`LosslessTypedExtra`]; opt into [`DropUnknowns`] via [`Self::with_extra_policy`])
+/// - [`IntPolicy`] `I` (default [`StrictInts`]; opt into [`WidenNonNegativeI64`] via [`Self::with_int_policy`])
+/// - [`BytesPolicy`] `B` (default [`CaptureBytes`]; opt into [`DropBytes`] via [`Self::with_bytes_policy`])
+pub struct SoaTracingLayer<
+    C,
+    E: ExtraPolicy = LosslessTypedExtra,
+    I: IntPolicy = StrictInts,
+    B: BytesPolicy = CaptureBytes,
+> {
     pool: Arc<SoaTilePool>,
     clock: C,
     render_debug: bool,
-    _extra: PhantomData<E>,
+    _policies: PhantomData<(E, I, B)>,
 }
 
-impl<C: Clock> SoaTracingLayer<C, LosslessTypedExtra> {
+impl<C: Clock> SoaTracingLayer<C, LosslessTypedExtra, StrictInts, CaptureBytes> {
     pub fn new(pool: Arc<SoaTilePool>, clock: C, render_debug: bool) -> Self {
-        Self::new_with_extra_policy(pool, clock, render_debug)
+        Self::new_with_policies(pool, clock, render_debug)
     }
 }
 
-impl<C: Clock, E: ExtraPolicy> SoaTracingLayer<C, E> {
+impl<C: Clock, E: ExtraPolicy> SoaTracingLayer<C, E, StrictInts, CaptureBytes> {
     pub fn new_with_extra_policy(pool: Arc<SoaTilePool>, clock: C, render_debug: bool) -> Self {
+        Self::new_with_policies(pool, clock, render_debug)
+    }
+}
+
+impl<C: Clock, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> SoaTracingLayer<C, E, I, B> {
+    pub fn new_with_policies(pool: Arc<SoaTilePool>, clock: C, render_debug: bool) -> Self {
         Self {
             pool,
             clock,
             render_debug,
-            _extra: PhantomData,
+            _policies: PhantomData,
         }
     }
 
     /// Switch compile-time [`ExtraPolicy`] (e.g. `.with_extra_policy::<DropUnknowns>()`).
-    pub fn with_extra_policy<E2: ExtraPolicy>(self) -> SoaTracingLayer<C, E2> {
+    pub fn with_extra_policy<E2: ExtraPolicy>(self) -> SoaTracingLayer<C, E2, I, B> {
         SoaTracingLayer {
             pool: self.pool,
             clock: self.clock,
             render_debug: self.render_debug,
-            _extra: PhantomData,
+            _policies: PhantomData,
+        }
+    }
+
+    /// Switch compile-time [`IntPolicy`] (e.g. `.with_int_policy::<WidenNonNegativeI64>()`).
+    pub fn with_int_policy<I2: IntPolicy>(self) -> SoaTracingLayer<C, E, I2, B> {
+        SoaTracingLayer {
+            pool: self.pool,
+            clock: self.clock,
+            render_debug: self.render_debug,
+            _policies: PhantomData,
+        }
+    }
+
+    /// Switch compile-time [`BytesPolicy`] (e.g. `.with_bytes_policy::<DropBytes>()`).
+    pub fn with_bytes_policy<B2: BytesPolicy>(self) -> SoaTracingLayer<C, E, I, B2> {
+        SoaTracingLayer {
+            pool: self.pool,
+            clock: self.clock,
+            render_debug: self.render_debug,
+            _policies: PhantomData,
         }
     }
 
@@ -1044,11 +1548,13 @@ impl<C: Clock, E: ExtraPolicy> SoaTracingLayer<C, E> {
     }
 }
 
-impl<S, C, E> Layer<S> for SoaTracingLayer<C, E>
+impl<S, C, E, I, B> Layer<S> for SoaTracingLayer<C, E, I, B>
 where
     S: Subscriber + for<'lookup> LookupSpan<'lookup>,
     C: Clock + 'static,
     E: ExtraPolicy,
+    I: IntPolicy,
+    B: BytesPolicy,
 {
     fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
         let _ = self.pool.get_or_register_site(TracingSite(metadata));
@@ -1075,7 +1581,7 @@ where
         if let Some(span) = ctx.span(id) {
             span.extensions_mut().insert(Tracked { key });
         }
-        emit_tracing_fields::<E>(
+        emit_tracing_fields::<E, I, B>(
             &self.pool,
             &self.clock,
             attrs.metadata(),
@@ -1100,7 +1606,7 @@ where
             return;
         };
         let meta = span.metadata();
-        emit_tracing_fields::<E>(
+        emit_tracing_fields::<E, I, B>(
             &self.pool,
             &self.clock,
             meta,
@@ -1191,7 +1697,7 @@ where
                 .and_then(|s| tracked(&s))
                 .map_or(0, |t| t.key)
         };
-        emit_tracing_fields::<E>(
+        emit_tracing_fields::<E, I, B>(
             &self.pool,
             &self.clock,
             event.metadata(),

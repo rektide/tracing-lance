@@ -50,9 +50,10 @@ pub use flight_recorder::{
     spawn_flight_recorder_consumer,
 };
 pub use frontends::{
-    DropUnknowns, ExtraPolicy, LosslessTypedExtra, SoaDirectSink, SoaTracingLayer,
-    SoaTracingSubscriber, SoaWeaveSpan, emit_direct_http, emit_direct_mixed, emit_direct_poll,
-    emit_direct_scalar, reset_thread_state, set_global_soa_direct, with_local_soa_direct,
+    BytesPolicy, CaptureBytes, DropBytes, DropUnknowns, ExtraPolicy, IntPolicy, LosslessTypedExtra,
+    SoaDirectSink, SoaTracingLayer, SoaTracingSubscriber, SoaWeaveSpan, StrictInts,
+    WidenNonNegativeI64, emit_direct_http, emit_direct_mixed, emit_direct_poll, emit_direct_scalar,
+    reset_thread_state, set_global_soa_direct, with_local_soa_direct,
 };
 pub use soa_pool::{
     CallsitePlan, CapacityMode, DeliveryPolicy, FieldTarget, QuietSweep, RecvTileResult, Refusal,

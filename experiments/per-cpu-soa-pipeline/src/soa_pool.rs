@@ -1175,6 +1175,9 @@ pub struct RowWriter<'a> {
     tile: &'a mut SoaTileData,
     row: usize,
     fields_written: usize,
+    promoted_written: u64,
+    promoted_spilled: u64,
+    promoted_ext: Option<Box<[u8]>>,
     extra_started: bool,
     orig_extra_entries: usize,
     orig_extra_val_bytes: usize,
@@ -1210,8 +1213,57 @@ impl<'a> RowWriter<'a> {
             tile,
             row,
             fields_written: 0,
+            promoted_written: 0,
+            promoted_spilled: 0,
+            promoted_ext: None,
             extra_started: false,
             committed: false,
+        }
+    }
+
+    #[inline(always)]
+    pub fn can_write_promoted(&self, col_idx: usize) -> bool {
+        if col_idx < 64 {
+            ((self.promoted_written | self.promoted_spilled) & (1u64 << col_idx)) == 0
+        } else {
+            self.can_write_promoted_ext(col_idx)
+        }
+    }
+
+    #[inline(always)]
+    pub fn mark_promoted_written(&mut self, col_idx: usize) {
+        if col_idx < 64 {
+            self.promoted_written |= 1u64 << col_idx;
+        } else {
+            self.mark_promoted_ext(col_idx, 0x01);
+        }
+    }
+
+    #[inline(always)]
+    pub fn mark_promoted_spilled(&mut self, col_idx: usize) {
+        if col_idx < 64 {
+            self.promoted_spilled |= 1u64 << col_idx;
+        } else {
+            self.mark_promoted_ext(col_idx, 0x02);
+        }
+    }
+
+    #[cold]
+    fn can_write_promoted_ext(&self, col_idx: usize) -> bool {
+        let Some(ext) = self.promoted_ext.as_deref() else {
+            return true;
+        };
+        ext.get(col_idx - 64).copied().unwrap_or(0) == 0
+    }
+
+    #[cold]
+    fn mark_promoted_ext(&mut self, col_idx: usize, bit: u8) {
+        let ext_idx = col_idx - 64;
+        let ext = self.promoted_ext.get_or_insert_with(|| {
+            vec![0u8; self.tile.promoted.len().saturating_sub(64)].into_boxed_slice()
+        });
+        if let Some(slot) = ext.get_mut(ext_idx) {
+            *slot |= bit;
         }
     }
 
@@ -1223,6 +1275,7 @@ impl<'a> RowWriter<'a> {
     #[inline]
     pub fn set_u64(&mut self, col_idx: usize, value: u64) {
         self.fields_written += 1;
+        self.mark_promoted_written(col_idx);
         let r = self.row;
         if let Some(SoaColumnBuf::U64 {
             values,
@@ -1243,6 +1296,7 @@ impl<'a> RowWriter<'a> {
     #[inline]
     pub fn set_i64(&mut self, col_idx: usize, value: i64) {
         self.fields_written += 1;
+        self.mark_promoted_written(col_idx);
         let r = self.row;
         if let Some(SoaColumnBuf::I64 {
             values,
@@ -1263,6 +1317,7 @@ impl<'a> RowWriter<'a> {
     #[inline]
     pub fn set_f64(&mut self, col_idx: usize, value: f64) {
         self.fields_written += 1;
+        self.mark_promoted_written(col_idx);
         let r = self.row;
         if let Some(SoaColumnBuf::F64 {
             values,
@@ -1283,6 +1338,7 @@ impl<'a> RowWriter<'a> {
     #[inline]
     pub fn set_bool(&mut self, col_idx: usize, value: bool) {
         self.fields_written += 1;
+        self.mark_promoted_written(col_idx);
         let r = self.row;
         if let Some(SoaColumnBuf::Bool {
             values,
@@ -1307,6 +1363,7 @@ impl<'a> RowWriter<'a> {
     #[inline]
     pub fn set_str(&mut self, col_idx: usize, value: &str) {
         self.fields_written += 1;
+        self.mark_promoted_written(col_idx);
         if let Some(SoaColumnBuf::Utf8(s)) = self.tile.promoted.get_mut(col_idx) {
             s.write_str_row(self.row, value);
         }
@@ -1315,6 +1372,7 @@ impl<'a> RowWriter<'a> {
     #[inline]
     pub fn set_fmt(&mut self, col_idx: usize, args: fmt::Arguments<'_>) {
         self.fields_written += 1;
+        self.mark_promoted_written(col_idx);
         if let Some(SoaColumnBuf::Utf8(s)) = self.tile.promoted.get_mut(col_idx) {
             s.write_fmt_row(self.row, args);
         }
@@ -1441,6 +1499,14 @@ impl<'a> RowWriter<'a> {
         let mut w = Utf8VecWriter(&mut self.tile.extra.val_bytes);
         let _ = write!(w, "{value}");
         self.finish_extra_entry(key_id, ExtraValueTag::Utf8);
+    }
+
+    #[inline]
+    pub fn push_extra_bytes(&mut self, key_id: u16, value: &[u8]) {
+        self.prepare_extra_row();
+        let mut w = Utf8VecWriter(&mut self.tile.extra.val_bytes);
+        let _ = write!(w, "{value:02x?}");
+        self.finish_extra_entry(key_id, ExtraValueTag::Bytes);
     }
 
     #[inline]
