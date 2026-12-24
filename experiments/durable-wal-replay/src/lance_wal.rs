@@ -10,7 +10,10 @@
 use crate::{DurableReceipt, atomic_write_text};
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
-use lance::dataset::mem_wal::{ShardWriter, ShardWriterConfig, WalTailer};
+use lance::dataset::mem_wal::{
+    ShardWriter, ShardWriterConfig, WalTailer,
+    util::{parse_bit_reversed_filename, shard_wal_path},
+};
 use lance_io::object_store::ObjectStore;
 use std::{
     fmt, fs, io,
@@ -84,11 +87,15 @@ impl Default for LanceWalConfig {
 
 /// Persistent consumer cursor for [`LanceWalReader`].
 ///
-/// Tracks both the WAL entry sequence (`last_entry_seq`, 1-based) and the row
-/// offset consumed within that entry (`last_row_in_entry`) so resume works at
-/// exact entry or mid-entry row granularity across writer epochs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Bound to `(source_id, shard_id)` and tracks both the WAL entry sequence
+/// (`last_entry_seq`, 1-based) and the row offset consumed within that entry
+/// (`last_row_in_entry`) so resume works at exact entry or mid-entry row
+/// granularity across writer epochs while rejecting foreign or out-of-range
+/// checkpoints.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LanceReplayCheckpoint {
+    pub source_id: String,
+    pub shard_id: Uuid,
     pub last_entry_seq: u64,
     pub last_row_in_entry: usize,
 }
@@ -96,8 +103,8 @@ pub struct LanceReplayCheckpoint {
 impl LanceReplayCheckpoint {
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let body = format!(
-            "last_entry_seq={}\nlast_row_in_entry={}\n",
-            self.last_entry_seq, self.last_row_in_entry
+            "source_id={}\nshard_id={}\nlast_entry_seq={}\nlast_row_in_entry={}\n",
+            self.source_id, self.shard_id, self.last_entry_seq, self.last_row_in_entry
         );
         atomic_write_text(path, &body)
     }
@@ -105,19 +112,37 @@ impl LanceReplayCheckpoint {
     pub fn load(path: &Path) -> io::Result<Option<Self>> {
         match fs::read_to_string(path) {
             Ok(text) => {
+                let mut source_id = None;
+                let mut shard_id = None;
                 let mut last_entry_seq = None;
                 let mut last_row_in_entry = None;
                 for line in text.lines() {
                     if let Some((k, v)) = line.split_once('=') {
                         match k.trim() {
+                            "source_id" => {
+                                let v = v.trim();
+                                if !v.is_empty() {
+                                    source_id = Some(v.to_owned());
+                                }
+                            }
+                            "shard_id" => {
+                                shard_id = Uuid::parse_str(v.trim()).ok().filter(|u| !u.is_nil());
+                            }
                             "last_entry_seq" => last_entry_seq = v.trim().parse().ok(),
                             "last_row_in_entry" => last_row_in_entry = v.trim().parse().ok(),
                             _ => {}
                         }
                     }
                 }
-                match (last_entry_seq, last_row_in_entry) {
-                    (Some(last_entry_seq), Some(last_row_in_entry)) => Ok(Some(Self {
+                match (source_id, shard_id, last_entry_seq, last_row_in_entry) {
+                    (
+                        Some(source_id),
+                        Some(shard_id),
+                        Some(last_entry_seq),
+                        Some(last_row_in_entry),
+                    ) => Ok(Some(Self {
+                        source_id,
+                        shard_id,
                         last_entry_seq,
                         last_row_in_entry,
                     })),
@@ -131,6 +156,13 @@ impl LanceReplayCheckpoint {
             Err(e) => Err(e),
         }
     }
+}
+
+/// Persisted identity metadata stored under `<dir>/lance_wal_meta.txt`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanceShardMeta {
+    pub source_id: String,
+    pub shard_id: Uuid,
 }
 
 /// One validated WAL data entry recovered from disk by [`LanceWalReader`].
@@ -150,6 +182,7 @@ impl LanceWalEntry {
 /// Result of tailing a Lance MemWAL shard from a checkpoint (or beginning).
 #[derive(Clone, Debug)]
 pub struct LanceWalReadReport {
+    pub source_id: String,
     pub shard_id: Uuid,
     pub entries: Vec<LanceWalEntry>,
     pub recovered_entries: usize,
@@ -170,34 +203,86 @@ impl LanceWalReadReport {
     }
 }
 
-/// Resolve or create the persisted shard UUID stored under `<dir>/lance_wal_meta.txt`.
-pub fn load_or_create_shard_id(dir: &Path) -> Result<Uuid, LanceWalError> {
+/// Resolve or create the persisted shard identity stored under `<dir>/lance_wal_meta.txt`.
+pub fn load_or_create_shard_meta(
+    dir: &Path,
+    source_id: &str,
+) -> Result<LanceShardMeta, LanceWalError> {
+    if source_id.trim().is_empty() {
+        return Err(LanceWalError::Message(
+            "Lance WAL source_id must not be empty".into(),
+        ));
+    }
     fs::create_dir_all(dir)?;
     let meta_path = dir.join(SHARD_META_FILENAME);
     if meta_path.exists() {
-        return load_shard_id(dir);
+        return load_shard_meta(dir);
     }
     let shard_id = Uuid::new_v4();
-    atomic_write_text(&meta_path, &format!("shard_id={shard_id}\n"))?;
-    Ok(shard_id)
+    let meta = LanceShardMeta {
+        source_id: source_id.to_owned(),
+        shard_id,
+    };
+    atomic_write_text(
+        &meta_path,
+        &format!("source_id={}\nshard_id={}\n", meta.source_id, meta.shard_id),
+    )?;
+    Ok(meta)
+}
+
+/// Load the persisted shard identity from `<dir>/lance_wal_meta.txt`.
+pub fn load_shard_meta(dir: &Path) -> Result<LanceShardMeta, LanceWalError> {
+    let meta_path = dir.join(SHARD_META_FILENAME);
+    let text = fs::read_to_string(&meta_path)?;
+    let mut source_id = None;
+    let mut shard_id = None;
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "source_id" => {
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        source_id = Some(v.to_owned());
+                    }
+                }
+                "shard_id" => {
+                    shard_id = Some(
+                        Uuid::parse_str(v.trim())
+                            .map_err(|e| LanceWalError::Message(format!("invalid shard_id UUID: {e}")))?,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    match (source_id, shard_id) {
+        (Some(source_id), Some(shard_id)) if !shard_id.is_nil() => Ok(LanceShardMeta {
+            source_id,
+            shard_id,
+        }),
+        (_, None) => Err(LanceWalError::Message(format!(
+            "missing shard_id in {}",
+            meta_path.display()
+        ))),
+        (None, _) => Err(LanceWalError::Message(format!(
+            "missing source_id in {}",
+            meta_path.display()
+        ))),
+        _ => Err(LanceWalError::Message(format!(
+            "nil shard_id in {}",
+            meta_path.display()
+        ))),
+    }
+}
+
+/// Resolve or create the persisted shard UUID stored under `<dir>/lance_wal_meta.txt`.
+pub fn load_or_create_shard_id(dir: &Path) -> Result<Uuid, LanceWalError> {
+    Ok(load_or_create_shard_meta(dir, "default")?.shard_id)
 }
 
 /// Load the persisted shard UUID from `<dir>/lance_wal_meta.txt`.
 pub fn load_shard_id(dir: &Path) -> Result<Uuid, LanceWalError> {
-    let meta_path = dir.join(SHARD_META_FILENAME);
-    let text = fs::read_to_string(&meta_path)?;
-    for line in text.lines() {
-        if let Some((k, v)) = line.split_once('=')
-            && k.trim() == "shard_id"
-        {
-            return Uuid::parse_str(v.trim())
-                .map_err(|e| LanceWalError::Message(format!("invalid shard_id UUID: {e}")));
-        }
-    }
-    Err(LanceWalError::Message(format!(
-        "missing shard_id in {}",
-        meta_path.display()
-    )))
+    Ok(load_shard_meta(dir)?.shard_id)
 }
 
 fn dir_to_file_uri(dir: &Path) -> Result<String, LanceWalError> {
@@ -227,7 +312,9 @@ impl LanceWalWriter {
         schema: SchemaRef,
         opts: LanceWalConfig,
     ) -> Result<Self, LanceWalError> {
-        let shard_id = load_or_create_shard_id(dir)?;
+        let source_id = source_id.into();
+        let meta = load_or_create_shard_meta(dir, &source_id)?;
+        let shard_id = meta.shard_id;
         let uri = dir_to_file_uri(dir)?;
         let (store, base_path) = ObjectStore::from_uri(&uri).await?;
 
@@ -245,7 +332,7 @@ impl LanceWalWriter {
         Ok(Self {
             dir: dir.to_path_buf(),
             uri,
-            source_id: source_id.into(),
+            source_id,
             shard_id,
             writer,
             cumulative_rows: 0,
@@ -358,74 +445,157 @@ fn slice_batches_from_row(batches: Vec<RecordBatch>, mut skip_rows: usize) -> Ve
 pub struct LanceWalReader;
 
 impl LanceWalReader {
-    /// Read all WAL entries in `dir` after `checkpoint` (or from `first_position`).
+    /// Read all WAL entries in `dir` after `checkpoint` (or from position 1).
     pub async fn read_in_dir(
         dir: &Path,
         checkpoint: Option<LanceReplayCheckpoint>,
     ) -> Result<LanceWalReadReport, LanceWalError> {
-        let shard_id = load_shard_id(dir)?;
+        let meta = load_shard_meta(dir)?;
         let uri = dir_to_file_uri(dir)?;
-        Self::read_uri(&uri, shard_id, checkpoint).await
+        Self::read_uri(&uri, &meta.source_id, meta.shard_id, checkpoint).await
     }
 
-    /// Read all WAL entries from `uri` + `shard_id` using `WalTailer` with zero
-    /// producer objects in RAM.
+    /// Read all WAL entries from `uri` + `(source_id, shard_id)` using
+    /// `WalTailer` with zero producer objects in RAM.
+    ///
+    /// Fails closed on:
+    /// - foreign checkpoints (mismatched `source_id` or `shard_id`),
+    /// - out-of-range or impossible checkpoint positions,
+    /// - any gap in retained 1-based WAL entry sequence numbers (including a
+    ///   missing first entry or missing middle entry), and
+    /// - any corrupted or unreadable WAL entry.
     pub async fn read_uri(
         uri: &str,
+        source_id: &str,
         shard_id: Uuid,
         checkpoint: Option<LanceReplayCheckpoint>,
     ) -> Result<LanceWalReadReport, LanceWalError> {
         let (store, base_path) = ObjectStore::from_uri(uri).await?;
-        let tailer = WalTailer::new(store, base_path, "", shard_id);
+        let tailer = WalTailer::new(store.clone(), base_path.clone(), "", shard_id);
 
-        let first = tailer.first_position().await?;
-        let next = tailer.next_position().await?;
+        let wal_dir = shard_wal_path(&base_path, "", &shard_id);
+        let raw_names = match store.read_dir(wal_dir).await {
+            Ok(names) => names,
+            Err(lance::Error::NotFound { .. }) => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let mut listed_positions: Vec<u64> = raw_names
+            .iter()
+            .filter(|name| name.ends_with(".arrow"))
+            .filter_map(|name| parse_bit_reversed_filename(name))
+            .collect();
+        listed_positions.sort_unstable();
+        listed_positions.dedup();
 
-        let mut ckpt = checkpoint.unwrap_or_default();
-        let start_pos = if ckpt.last_entry_seq == 0 {
-            first
-        } else {
-            ckpt.last_entry_seq.max(first)
+        let next_from_tailer = tailer.next_position().await?;
+        let highest_listed = listed_positions.last().copied().unwrap_or(0);
+        let highest_pos = highest_listed.max(next_from_tailer.saturating_sub(1));
+
+        let (initial_seq, initial_row) = match checkpoint {
+            Some(ckpt) => {
+                if ckpt.source_id != source_id || ckpt.shard_id != shard_id {
+                    return Err(LanceWalError::Message(format!(
+                        "foreign Lance replay checkpoint: checkpoint is bound to (source_id={}, shard_id={}), WAL is (source_id={source_id}, shard_id={shard_id})",
+                        ckpt.source_id, ckpt.shard_id
+                    )));
+                }
+                if ckpt.last_entry_seq == 0 && ckpt.last_row_in_entry > 0 {
+                    return Err(LanceWalError::Message(format!(
+                        "impossible Lance replay checkpoint: last_entry_seq=0 with last_row_in_entry={}",
+                        ckpt.last_row_in_entry
+                    )));
+                }
+                if ckpt.last_entry_seq > highest_pos {
+                    return Err(LanceWalError::Message(format!(
+                        "out-of-range Lance replay checkpoint: last_entry_seq={} exceeds highest WAL entry position {highest_pos}",
+                        ckpt.last_entry_seq
+                    )));
+                }
+                (ckpt.last_entry_seq, ckpt.last_row_in_entry)
+            }
+            None => (0, 0),
+        };
+
+        if highest_pos == 0 {
+            return Ok(LanceWalReadReport {
+                source_id: source_id.to_owned(),
+                shard_id,
+                entries: Vec::new(),
+                recovered_entries: 0,
+                recovered_rows: 0,
+                fence_sentinels_seen: 0,
+                torn_tail_entries: 0,
+                checkpoint: LanceReplayCheckpoint {
+                    source_id: source_id.to_owned(),
+                    shard_id,
+                    last_entry_seq: 0,
+                    last_row_in_entry: 0,
+                },
+                epochs_seen: Vec::new(),
+            });
+        }
+
+        // Verify strictly contiguous 1-based retained WAL history (no missing first or interior entry).
+        for expected in 1..=highest_pos {
+            if listed_positions.binary_search(&expected).is_err() {
+                return Err(LanceWalError::Message(format!(
+                    "gap in retained Lance WAL for shard {shard_id}: missing entry at position {expected} (highest={highest_pos})"
+                )));
+            }
+        }
+
+        let start_pos = if initial_seq == 0 { 1 } else { initial_seq };
+        let mut ckpt = LanceReplayCheckpoint {
+            source_id: source_id.to_owned(),
+            shard_id,
+            last_entry_seq: initial_seq,
+            last_row_in_entry: initial_row,
         };
 
         let mut entries = Vec::new();
         let mut epochs_seen = Vec::new();
         let mut recovered_rows = 0usize;
         let mut fence_sentinels_seen = 0usize;
-        let mut torn_tail_entries = 0usize;
 
-        for pos in start_pos..next {
+        for pos in start_pos..=highest_pos {
             let wal_entry = match tailer.read_entry(pos).await {
                 Ok(Some(e)) => e,
-                Ok(None) => continue,
-                Err(_) => {
-                    // Stop cleanly if a partial/corrupt tail entry is encountered
-                    // instead of panicking on crash residue.
-                    torn_tail_entries += 1;
-                    break;
+                Ok(None) => {
+                    return Err(LanceWalError::Message(format!(
+                        "missing Lance WAL entry at position {pos} (highest={highest_pos})"
+                    )));
+                }
+                Err(e) => {
+                    return Err(LanceWalError::Message(format!(
+                        "corrupt or unreadable Lance WAL entry at position {pos} (highest={highest_pos}): {e}"
+                    )));
                 }
             };
 
             let total_rows_in_entry: usize =
                 wal_entry.batches.iter().map(RecordBatch::num_rows).sum();
 
+            if pos == initial_seq && initial_row > total_rows_in_entry {
+                return Err(LanceWalError::Message(format!(
+                    "impossible Lance replay checkpoint: last_row_in_entry={initial_row} exceeds {total_rows_in_entry} rows in entry {pos}"
+                )));
+            }
+
             // Fence sentinel written by Epoch >= 2 has zero data batches.
             if wal_entry.batches.is_empty() || total_rows_in_entry == 0 {
-                fence_sentinels_seen += 1;
                 if pos > ckpt.last_entry_seq {
-                    ckpt = LanceReplayCheckpoint {
-                        last_entry_seq: pos,
-                        last_row_in_entry: 0,
-                    };
+                    fence_sentinels_seen += 1;
+                    ckpt.last_entry_seq = pos;
+                    ckpt.last_row_in_entry = 0;
                 }
                 continue;
             }
 
-            let raw_batches = if pos == ckpt.last_entry_seq {
-                if ckpt.last_row_in_entry >= total_rows_in_entry {
+            let raw_batches = if pos == initial_seq {
+                if initial_row == total_rows_in_entry {
                     continue;
                 }
-                slice_batches_from_row(wal_entry.batches, ckpt.last_row_in_entry)
+                slice_batches_from_row(wal_entry.batches, initial_row)
             } else {
                 wal_entry.batches
             };
@@ -436,10 +606,8 @@ impl LanceWalReader {
 
             let yielded_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
             if yielded_rows == 0 {
-                ckpt = LanceReplayCheckpoint {
-                    last_entry_seq: pos,
-                    last_row_in_entry: total_rows_in_entry,
-                };
+                ckpt.last_entry_seq = pos;
+                ckpt.last_row_in_entry = total_rows_in_entry;
                 continue;
             }
 
@@ -452,20 +620,19 @@ impl LanceWalReader {
                 entry_seq: pos,
                 batches,
             });
-            ckpt = LanceReplayCheckpoint {
-                last_entry_seq: pos,
-                last_row_in_entry: total_rows_in_entry,
-            };
+            ckpt.last_entry_seq = pos;
+            ckpt.last_row_in_entry = total_rows_in_entry;
         }
 
         let recovered_entries = entries.len();
         Ok(LanceWalReadReport {
+            source_id: source_id.to_owned(),
             shard_id,
             entries,
             recovered_entries,
             recovered_rows,
             fence_sentinels_seen,
-            torn_tail_entries,
+            torn_tail_entries: 0,
             checkpoint: ckpt,
             epochs_seen,
         })
@@ -541,10 +708,13 @@ mod tests {
         assert_eq!(r1.epoch, 1);
         assert_eq!(r1.entry_seq, 1);
         assert_eq!(r1.rows_in_entry, 5);
+        let shard_id = w1.shard_id();
         w1.abort().await.unwrap();
 
         // Mid-entry resume: pretend consumer consumed first 2 of 5 rows in entry 1.
         let mid_ckpt = LanceReplayCheckpoint {
+            source_id: "src1".to_owned(),
+            shard_id,
             last_entry_seq: 1,
             last_row_in_entry: 2,
         };
@@ -573,5 +743,26 @@ mod tests {
         assert_eq!(rep_e2.recovered_rows, 2);
         assert_eq!(rep_e2.epochs_seen, vec![2]);
         assert!(rep_e2.fence_sentinels_seen >= 1);
+
+        // Valid checkpoint at exact current tip returns 0 new rows cleanly.
+        let at_tip = LanceWalReader::read_in_dir(tmp.path(), Some(rep_e2.checkpoint.clone()))
+            .await
+            .unwrap();
+        assert_eq!(at_tip.recovered_entries, 0);
+        assert_eq!(at_tip.recovered_rows, 0);
+        assert_eq!(at_tip.checkpoint, rep_e2.checkpoint);
+
+        // Foreign source_id, out-of-range entry_seq, and impossible row index all fail closed.
+        let mut foreign_src = rep_e2.checkpoint.clone();
+        foreign_src.source_id = "other-src".to_owned();
+        assert!(LanceWalReader::read_in_dir(tmp.path(), Some(foreign_src)).await.is_err());
+
+        let mut beyond_tip = rep_e2.checkpoint.clone();
+        beyond_tip.last_entry_seq += 1;
+        assert!(LanceWalReader::read_in_dir(tmp.path(), Some(beyond_tip)).await.is_err());
+
+        let mut bad_row = rep_e2.checkpoint;
+        bad_row.last_row_in_entry += 1;
+        assert!(LanceWalReader::read_in_dir(tmp.path(), Some(bad_row)).await.is_err());
     }
 }

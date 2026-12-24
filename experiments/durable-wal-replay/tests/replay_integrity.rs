@@ -1,5 +1,17 @@
-//! Opt-in acceptance checks for design/architecture/defects.md.
-//! Each test asserts the desired outcome. Remove its ignore when repaired.
+#![deny(unsafe_code)]
+
+//! Replay integrity regression suite for durable WAL recovery (W1–W5):
+//!
+//! - **Checkpoint Acceptance & Binding:** checkpoints advance only after
+//!   verification succeeds, bind strictly to `(source_id, shard_id)`, and
+//!   reject foreign or out-of-range positions without modifying disk state.
+//! - **Retained Lance WAL Integrity:** fresh and resumed scans enforce
+//!   contiguous 1-based sequence history and fail closed on missing or
+//!   corrupted entries instead of skipping ahead or treating interior
+//!   corruption as a torn tail.
+//! - **IPC Interior Corruption Preservation:** reopening an IPC WAL for write
+//!   fails closed and preserves all bytes when interior corruption is detected,
+//!   leaving genuinely incomplete final-frame recovery intact.
 
 use durable_wal_replay::{
     DurableReceipt, TempScratchDir,
@@ -47,6 +59,10 @@ fn rows(output: &Output) -> usize {
         .unwrap()
 }
 
+// ---------------------------------------------------------------------------
+// Checkpoint Acceptance & Binding (W1, W4)
+// ---------------------------------------------------------------------------
+
 fn reject_then_retry(backend: &str) {
     let tmp = TempScratchDir::new("reject").unwrap();
     let dir = tmp.path().join("wal");
@@ -68,16 +84,41 @@ fn reject_then_retry(backend: &str) {
 }
 
 #[test]
-#[ignore = "W1: rejection must leave the accepted Lance checkpoint intact"]
 fn rejected_lance_read_can_retry() {
     reject_then_retry("lance");
 }
 
 #[test]
-#[ignore = "W1: rejection must leave the accepted IPC checkpoint intact"]
 fn rejected_ipc_read_can_retry() {
     reject_then_retry("ipc");
 }
+
+fn foreign_checkpoint_rejected(backend: &str) {
+    let tmp = TempScratchDir::new("foreign").unwrap();
+    let a = tmp.path().join("a");
+    let b = tmp.path().join("b");
+    let mark = tmp.path().join("accepted");
+    assert_ne!(append(backend, &a).shard_id, append(backend, &b).shard_id);
+    assert!(read(backend, &a, &mark, "req_c").status.success());
+    let before = fs::read(&mark).unwrap();
+    let foreign = read(backend, &b, &mark, "any");
+    assert!(!foreign.status.success(), "{foreign:?}");
+    assert_eq!(fs::read(mark).unwrap(), before);
+}
+
+#[test]
+fn foreign_lance_checkpoint() {
+    foreign_checkpoint_rejected("lance");
+}
+
+#[test]
+fn foreign_ipc_checkpoint() {
+    foreign_checkpoint_rejected("ipc");
+}
+
+// ---------------------------------------------------------------------------
+// Retained Lance WAL Integrity (W2, W3)
+// ---------------------------------------------------------------------------
 
 fn entry(dir: &Path, name: &str) -> Option<PathBuf> {
     for item in fs::read_dir(dir).unwrap() {
@@ -98,7 +139,11 @@ fn damaged_lance_entry(index: usize, corrupt: bool) {
     let tmp = TempScratchDir::new("gap").unwrap();
     let dir = tmp.path().join("wal");
     let mark = tmp.path().join("accepted");
-    let receipts = [append("lance", &dir), append("lance", &dir), append("lance", &dir)];
+    let receipts = [
+        append("lance", &dir),
+        append("lance", &dir),
+        append("lance", &dir),
+    ];
     let intact = read("lance", &dir, &tmp.path().join("control"), "any");
     assert!(intact.status.success() && rows(&intact) == 9, "{intact:?}");
     // Lance 15 uses a reversed 64-bit binary position for the WAL filename.
@@ -121,40 +166,25 @@ fn damaged_lance_entry(index: usize, corrupt: bool) {
 }
 
 #[test]
-#[ignore = "W2: no silent jump to the first survivor in a retained log"]
 fn missing_first_lance_entry() {
     damaged_lance_entry(0, false);
 }
 
 #[test]
-#[ignore = "W2: missing data between confirmed entries"]
 fn missing_middle_lance_entry() {
     damaged_lance_entry(1, false);
 }
 
 #[test]
-#[ignore = "W3: corruption before a later committed entry is not a torn tail"]
 fn corrupt_middle_lance_entry() {
     damaged_lance_entry(1, true);
 }
 
-#[test]
-#[ignore = "W4: bind checkpoints to their source and shard"]
-fn foreign_lance_checkpoint() {
-    let tmp = TempScratchDir::new("foreign").unwrap();
-    let a = tmp.path().join("a");
-    let b = tmp.path().join("b");
-    let mark = tmp.path().join("accepted");
-    assert_ne!(append("lance", &a).shard_id, append("lance", &b).shard_id);
-    assert!(read("lance", &a, &mark, "req_c").status.success());
-    let before = fs::read(&mark).unwrap();
-    let foreign = read("lance", &b, &mark, "any");
-    assert!(!foreign.status.success(), "{foreign:?}");
-    assert_eq!(fs::read(mark).unwrap(), before);
-}
+// ---------------------------------------------------------------------------
+// IPC Interior Corruption Preservation (W5)
+// ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "W5: reopening must preserve data beyond interior corruption"]
 fn ipc_interior_checksum_failure_must_not_truncate() {
     let tmp = TempScratchDir::new("ipc-interior").unwrap();
     let dir = tmp.path().join("wal");

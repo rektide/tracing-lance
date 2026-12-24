@@ -169,8 +169,13 @@ fn main() {
 
     match cli.backend {
         Backend::Ipc => {
+            let shard_id = match durable_wal_replay::ipc_wal::load_ipc_meta_in_dir(&cli.dir) {
+                Ok(meta) => meta.shard_id,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => uuid::Uuid::new_v4().to_string(),
+                Err(e) => panic!("load IPC WAL metadata: {e}"),
+            };
             let mut writer =
-                IpcWalWriter::open_in_dir(&cli.dir, &cli.source_id, "shard-0", cli.sync_mode)
+                IpcWalWriter::open_in_dir(&cli.dir, &cli.source_id, shard_id, cli.sync_mode)
                     .expect("open IPC WAL writer");
             let receipt_sink = Arc::clone(&last_receipt);
             run_pipeline(cli.mode, last_receipt, move |batch| {

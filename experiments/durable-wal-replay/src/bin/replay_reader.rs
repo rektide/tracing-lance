@@ -95,6 +95,11 @@ fn main() {
         }
     };
 
+    enum PendingCheckpoint {
+        Ipc(IpcReplayCheckpoint),
+        Lance(LanceReplayCheckpoint),
+    }
+
     let (
         backend_str,
         batches,
@@ -106,23 +111,28 @@ fn main() {
         epochs_seen,
         ckpt_entry_seq,
         ckpt_offset_or_row,
+        pending_checkpoint,
     ) = match cli.backend {
         Backend::Ipc => {
-            let prev = cli
+            let prev = match cli
                 .checkpoint
                 .as_deref()
                 .map(IpcReplayCheckpoint::load)
                 .transpose()
-                .expect("load IPC checkpoint")
-                .flatten();
-            let report =
-                IpcWalReader::read_in_dir(&cli.dir, prev).expect("read IPC WAL from disk");
-            if let Some(ckpt_path) = cli.checkpoint.as_deref() {
-                report
-                    .checkpoint
-                    .save(ckpt_path)
-                    .expect("save IPC checkpoint");
-            }
+            {
+                Ok(ckpt) => ckpt.flatten(),
+                Err(e) => {
+                    eprintln!("replay_reader error: load IPC checkpoint: {e}");
+                    process::exit(1);
+                }
+            };
+            let report = match IpcWalReader::read_in_dir(&cli.dir, prev) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("replay_reader error: read IPC WAL from disk: {e}");
+                    process::exit(1);
+                }
+            };
             let batches = report.all_batches();
             (
                 "ipc",
@@ -135,6 +145,7 @@ fn main() {
                 report.epochs_seen,
                 report.checkpoint.last_entry_seq,
                 report.checkpoint.file_offset,
+                PendingCheckpoint::Ipc(report.checkpoint),
             )
         }
         Backend::Lance => {
@@ -143,22 +154,25 @@ fn main() {
                 .enable_all()
                 .build()
                 .expect("build tokio runtime");
-            let prev = cli
+            let prev = match cli
                 .checkpoint
                 .as_deref()
                 .map(LanceReplayCheckpoint::load)
                 .transpose()
-                .expect("load Lance checkpoint")
-                .flatten();
-            let report = rt
-                .block_on(LanceWalReader::read_in_dir(&cli.dir, prev))
-                .expect("read Lance MemWAL from disk");
-            if let Some(ckpt_path) = cli.checkpoint.as_deref() {
-                report
-                    .checkpoint
-                    .save(ckpt_path)
-                    .expect("save Lance checkpoint");
-            }
+            {
+                Ok(ckpt) => ckpt.flatten(),
+                Err(e) => {
+                    eprintln!("replay_reader error: load Lance checkpoint: {e}");
+                    process::exit(1);
+                }
+            };
+            let report = match rt.block_on(LanceWalReader::read_in_dir(&cli.dir, prev)) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("replay_reader error: read Lance MemWAL from disk: {e}");
+                    process::exit(1);
+                }
+            };
             let batches = report.all_batches();
             (
                 "lance",
@@ -171,11 +185,18 @@ fn main() {
                 report.epochs_seen,
                 report.checkpoint.last_entry_seq,
                 report.checkpoint.last_row_in_entry as u64,
+                PendingCheckpoint::Lance(report.checkpoint),
             )
         }
     };
 
-    let obs = try_normalize_row_batches(&batches).expect("producer-free decode of WAL batches");
+    let obs = match try_normalize_row_batches(&batches) {
+        Ok(obs) => obs,
+        Err(e) => {
+            eprintln!("replay_reader error: producer-free decode of WAL batches: {e}");
+            process::exit(1);
+        }
+    };
     assert_eq!(obs.len(), recovered_rows);
 
     let (ex5_complete, ex5_report_detail, burst_rows, burst_tail_valid) = if obs.len() >= 8 {
@@ -222,5 +243,17 @@ fn main() {
             process::exit(1);
         }
         _ => {}
+    }
+
+    // Persist the updated checkpoint ONLY AFTER decode and verification succeed.
+    if let Some(ckpt_path) = cli.checkpoint.as_deref() {
+        let save_res = match &pending_checkpoint {
+            PendingCheckpoint::Ipc(ckpt) => ckpt.save(ckpt_path),
+            PendingCheckpoint::Lance(ckpt) => ckpt.save(ckpt_path),
+        };
+        if let Err(e) = save_res {
+            eprintln!("replay_reader error: save checkpoint: {e}");
+            process::exit(1);
+        }
     }
 }
