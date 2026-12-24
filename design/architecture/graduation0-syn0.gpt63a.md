@@ -6,7 +6,8 @@ resource: /design/architecture/graduation0-syn0.gpt63a.md
 status: advisory
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-24 }
 sources:
-  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Review the new implementation, exercise the public APIs, and join the two graduation assessments' }
+  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Join the two graduation assessments and preserve the outstanding findings as runnable repair cases' }
+  - { resource: /design/architecture/defects.md, title: Live repair register with tests and closure criteria }
   - { resource: 'opencode://ses_d5a0e63aeffew9pLyrJ8PnmXqc', title: 'Independent Astra High review with replay and elastic-lane fault controls' }
   - { resource: /design/architecture/graduation0.gpt63a.md, title: Independent assessment and four promotion boundaries }
   - { resource: /design/architecture/column-gates0.gpt63a.md, title: New release results and cross-feature counterexamples }
@@ -56,6 +57,10 @@ pin budget, detachment or a growing pool.
   placement helper doesn't require committing to the elastic scheduler.
 
 ## Next assignment
+
+Use the [defect register and checked-in reproductions](defects.md#reproduce-and-close)
+for this work. W1–W5 and C1–C4 are the first two repair groups; the register
+also tracks capture, incident, topology and build findings beyond this assignment.
 
 > Start with the [missing-entry and failed-verification controls](graduation0.gpt63a.md#2-lance-keep-the-process-proof-change-what-success-means).
 > Save a known-good accepted checkpoint. Hide an interior entry, corrupt a

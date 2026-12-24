@@ -10,7 +10,8 @@ sources:
   - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Two waves, toolkit hardening, and the 3-step walk forward into synthesis, RingweaveSubscriber graduation, and durable WAL replay' }
   - { resource: 'agy://ceca1498-5254-4280-a45c-24d2097fd1d9', title: 'Added toolkit-synthesis0.gemini-4-neon.md to the architecture reading map' }
   - { resource: /design/architecture/toolkit-synthesis0.gemini-4-neon.md, title: 'Flagship-plus-peer toolkit synthesis, seven-layer swappable decision stack, trade-off matrix, and graduation criteria' }
-  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Track the shared recording exercise through the composition review and the four-candidate graduation assessment at f1c1a301' }
+  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Connect the shared exercise and graduation reviews to the live defect register and executable acceptance probes' }
+  - { resource: /design/architecture/defects.md, title: Open defects, reproduction commands and closure conditions }
   - { resource: /design/architecture/graduation0-syn0.gpt63a.md, title: Recommended extraction order and next failure controls }
   - { resource: /design/architecture/toolkit-review0.gpt63a.md, title: Composition tests and steering following the Row and Column changes }
   - { resource: /experiments/shared-recording-exercise/README.md, title: Before and after controls for both embedded collectors }
@@ -24,6 +25,7 @@ sources:
 
 ## Where to resume
 
+- **[Open defects and verification gaps](defects.md)** — start here for repairs. [Run the probes](defects.md#reproduce-and-close), then follow [replay](defects.md#replay-and-recovery), [writer progress](defects.md#writer-progress-and-ownership), [capture and incidents](defects.md#complete-recording-and-incident-selection) or [topology](defects.md#elastic-topology).
 - **[Graduation order at `f1c1a301`](graduation0-syn0.gpt63a.md)** — what to extract first and [the next assignment](graduation0-syn0.gpt63a.md#next-assignment).
 - [Independent Astra High assessment](graduation0.gpt63a.md) — four candidates, injected log holes, failed checkpoint recovery and overlapping zonal flushes.
 - [Column graduation probes](column-gates0.gpt63a.md) — pinned credits, moved spans, typed fields, nested incidents, compatibility and fresh benchmarks.
