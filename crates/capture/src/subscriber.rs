@@ -15,7 +15,7 @@
 //!   (`0` on uncloned sync spans -> zero locks/RMWs) and falls back to a cold
 //!   reference-count map only when `clone_span` has actually been invoked.
 
-use crate::{CaptureCore, DeliveryPolicy, DropStats, Guard, TargetPool, TracingSite};
+use crate::{CaptureCore, DeliveryPolicy, DropStats, EmitSink, Guard, PoolSink, TracingSite};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -229,9 +229,10 @@ struct CloneEntry {
 }
 
 /// Zero-`Registry` [`tracing::Subscriber`] emitting `EventSlot<TracingSite>`
-/// directly into a single [`Pool`] or multi-shard [`ShardedPool`].
-pub struct RingweaveSubscriber<C> {
-    core: CaptureCore<C>,
+/// directly into any [`EmitSink`] backend (by default [`PoolSink`], covering a
+/// single [`Pool`] or multi-shard [`ShardedPool`]).
+pub struct RingweaveSubscriber<C, S = PoolSink> {
+    core: CaptureCore<C, S>,
     max_level: LevelFilter,
     /// Optional dynamic dormant-probe tap gate. When `Some`, `enabled()`
     /// returns `false` whenever the relaxed mask is `0`.
@@ -246,14 +247,14 @@ pub struct RingweaveSubscriber<C> {
     callsites: RwLock<HashMap<Identifier, &'static Metadata<'static>>>,
 }
 
-impl<C: Clock> RingweaveSubscriber<C> {
+impl<C: Clock> RingweaveSubscriber<C, PoolSink> {
     /// Construct a `RingweaveSubscriber` feeding a single [`Pool`].
     pub fn new(
         pool: Arc<Pool<EventSlot<TracingSite>>>,
         clock: C,
         policy: DeliveryPolicy,
     ) -> Self {
-        Self::build(TargetPool::Single(pool), clock, policy)
+        Self::with_sink(PoolSink::single(pool, policy), clock)
     }
 
     /// Construct a `RingweaveSubscriber` feeding a multi-shard [`ShardedPool`].
@@ -262,18 +263,27 @@ impl<C: Clock> RingweaveSubscriber<C> {
         clock: C,
         policy: DeliveryPolicy,
     ) -> Self {
-        Self::build(TargetPool::Sharded(pool), clock, policy)
+        Self::with_sink(PoolSink::sharded(pool, policy), clock)
     }
+}
 
-    fn build(target: TargetPool, clock: C, policy: DeliveryPolicy) -> Self {
+impl<C: Clock, S: EmitSink> RingweaveSubscriber<C, S> {
+    /// Construct a `RingweaveSubscriber` backed by an arbitrary [`EmitSink`].
+    pub fn with_sink(sink: S, clock: C) -> Self {
         Self {
-            core: CaptureCore::new(target, clock, policy, false),
+            core: CaptureCore::new(sink, clock, false),
             max_level: LevelFilter::TRACE,
             tap_gate: None,
             active_clones: AtomicUsize::new(0),
             clone_table: Mutex::new(HashMap::new()),
             callsites: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Borrow the underlying [`EmitSink`].
+    #[inline]
+    pub fn sink(&self) -> &S {
+        self.core.sink()
     }
 
     /// Set the maximum verbosity level enabled by this subscriber.
@@ -354,7 +364,7 @@ impl<C: Clock> RingweaveSubscriber<C> {
     }
 }
 
-impl<C: Clock + 'static> Subscriber for RingweaveSubscriber<C> {
+impl<C: Clock + 'static, S: EmitSink> Subscriber for RingweaveSubscriber<C, S> {
     fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
         if let Ok(mut map) = self.callsites.write() {
             map.entry(metadata.callsite()).or_insert(metadata);
