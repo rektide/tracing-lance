@@ -1,7 +1,7 @@
 ---
 type: Navigation
 title: Multicore collection — architecture reading map
-description: Where to resume the discovery conversation, compare the seven experiments and find the boundaries of each result.
+description: Where to resume after graduation, choose a recording exercise, find current repair cases and trace the earlier experiments.
 resource: /design/architecture/index.md
 status: draft
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-22 }
@@ -10,8 +10,11 @@ sources:
   - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Two waves, toolkit hardening, and the 3-step walk forward into synthesis, RingweaveSubscriber graduation, and durable WAL replay' }
   - { resource: 'agy://ceca1498-5254-4280-a45c-24d2097fd1d9', title: 'Added toolkit-synthesis0.gemini-4-neon.md to the architecture reading map' }
   - { resource: /design/architecture/toolkit-synthesis0.gemini-4-neon.md, title: 'Flagship-plus-peer toolkit synthesis, seven-layer swappable decision stack, trade-off matrix, and graduation criteria' }
-  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Connect the shared exercise and graduation reviews to the live defect register and executable acceptance probes' }
-  - { resource: /design/architecture/defects.md, title: Open defects, reproduction commands and closure conditions }
+  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Connect the shared exercise and graduation reviews to the repair register, new boundary probes and forward design' }
+  - { resource: /design/architecture/after-graduation0.gpt63a.md, title: 'Readiness and limits of the maintained crates at b784ed44' }
+  - { resource: /design/architecture/recording-horizons0.gpt63a.md, title: 'Request history, replayable analysis and authoritative stream proposals' }
+  - { resource: /crates/lance/Cargo.toml, title: Separate maintained Lance workspace }
+  - { resource: /design/architecture/defects.md, title: 'Open defects, reproduction commands and closure conditions' }
   - { resource: /design/architecture/graduation0-syn0.gpt63a.md, title: Recommended extraction order and next failure controls }
   - { resource: /design/architecture/toolkit-review0.gpt63a.md, title: Composition tests and steering following the Row and Column changes }
   - { resource: /experiments/shared-recording-exercise/README.md, title: Before and after controls for both embedded collectors }
@@ -25,7 +28,12 @@ sources:
 
 ## Where to resume
 
-- **[Open defects and verification gaps](defects.md)** — start here for repairs. [Run the probes](defects.md#reproduce-and-close), then follow [replay](defects.md#replay-and-recovery), [writer progress](defects.md#writer-progress-and-ownership), [capture and incidents](defects.md#complete-recording-and-incident-selection) or [topology](defects.md#elastic-topology).
+1. **[After graduation at `b784ed44`](after-graduation0.gpt63a.md)** — which guarantees to use now, why two writers lost a shared view of their log, and why six recovered observations could still answer a request query incorrectly.
+2. **[Record once, ask a better question tomorrow](recording-horizons0.gpt63a.md)** — a request across two starts, an analysis added after capture, and [an authoritative stream](recording-horizons0.gpt63a.md#the-authoritative-companion) that can answer a timed-out caller.
+3. **[Open repairs](defects.md#reproduce-and-close)** — [replay](defects.md#replay-and-recovery), [capture and incidents](defects.md#complete-recording-and-incident-selection), [writer progress](defects.md#writer-progress-and-ownership), [topology](defects.md#topology-and-cooperative-workers) and [commands for both workspaces](defects.md#verify-permanent-suites).
+
+## Earlier decisions and evidence
+
 - **[Graduation order at `f1c1a301`](graduation0-syn0.gpt63a.md)** — what to extract first and [the next assignment](graduation0-syn0.gpt63a.md#next-assignment).
 - [Independent Astra High assessment](graduation0.gpt63a.md) — four candidates, injected log holes, failed checkpoint recovery and overlapping zonal flushes.
 - [Column graduation probes](column-gates0.gpt63a.md) — pinned credits, moved spans, typed fields, nested incidents, compatibility and fresh benchmarks.
@@ -45,7 +53,17 @@ sources:
 
 ## Which parts ran together?
 
-The [workspace](../../Cargo.toml) contains eight crates including the [CPU hint](../../crates/cpu-hint/src/lib.rs) shared by the columnar and zonal experiments. Its [end-to-end test](../../crates/arrow/tests/end_to_end.rs#L24-L93) feeds metrics and Arrow from the same `tracing` capture. The experiments below are **standalone**. Start with the combination closest to your question.
+The [root workspace](../../Cargo.toml) now has eleven members. [Lance](../../crates/lance/Cargo.toml)
+is maintained in a separate workspace. Start with these working combinations:
+
+- [Row → metrics and Arrow](../../crates/arrow/tests/end_to_end.rs#L24-L93) from the same `tracing` capture, or [CPU-local Column → Arrow](../../crates/column/tests/column_suite.rs).
+- [Row or Column → incident selection](../../crates/flight-recorder/tests/flight_recorder_suite.rs), including quiet input and bounded history.
+- [Row or Column → local retained Lance WAL](../../crates/lance/tests/row_and_column_qualification.rs), including real process death and a new writer epoch.
+- [Elastic Row workers](../../crates/topology/tests/topology_suite.rs) and the distinct [cooperative Arrow IPC path](../../crates/topology/tests/compio_suite.rs).
+
+The **standalone experiments** below are earlier evidence. In particular the
+[shared scorecard](../../experiments/shared-recording-exercise/Cargo.toml)
+still selects the experimental Column and zonal crates.
 
 | Assembly | Exercised together | Limit of the comparison |
 |---|---|---|

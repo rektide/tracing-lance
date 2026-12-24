@@ -1,70 +1,126 @@
 ---
 type: DefectRegister
 title: "Collector graduation: open defects and verification gaps"
-description: "Actionable register for the f1c1a301 graduation reviews, with runnable failure cases, scope of each blocker and the evidence needed to close it."
+description: "Post-graduation findings at b784ed44, closure tests, remaining qualification gaps and the history of the original nineteen repairs."
 resource: /design/architecture/defects.md
 status: open
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-24 }
-updated: { by: 'model:google/gemini-4-neon', at: 2026-12-24, note: 'Record graduation of crates/column, crates/lance, crates/flight-recorder, and crates/topology closing G1, G3, G4, G5, G6, and G7' }
+updated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-24, note: 'Bound prior closures to their tests and add post-graduation repair cases' }
 sources:
   - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Coordinate W1–W5, C1–C4, Z1–Z4, F1–F5, I1 repairs and graduate crates/{column,lance,flight-recorder,topology}' }
-  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Reconcile both reviews, preserve the failure cases as opt-in acceptance tests and verify the outstanding defects' }
+  - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Preserve the original acceptance cases, run the graduated suites and probe the new ownership, scope, field and lifecycle boundaries' }
+  - { resource: /design/architecture/after-graduation0.gpt63a.md, title: 'Observed schedules, source locations, controls and test limits at b784ed44' }
+  - { resource: /experiments/shared-recording-exercise/Cargo.toml, title: Current comparison dependencies }
   - { resource: 'opencode://ses_d5a0e63aeffew9pLyrJ8PnmXqc', title: 'Original replay, routing and overlapping flush counterexamples' }
-  - { resource: /design/architecture/graduation0.gpt63a.md, title: Independent storage, flight recorder and topology review }
-  - { resource: /design/architecture/column-gates0.gpt63a.md, title: Public API observations, type fidelity and comparison drift }
+  - { resource: /design/architecture/graduation0.gpt63a.md, title: 'Independent storage, flight recorder and topology review' }
+  - { resource: /design/architecture/column-gates0.gpt63a.md, title: 'Public API observations, type fidelity and comparison drift' }
   - { resource: /design/architecture/graduation0-syn0.gpt63a.md, title: Extraction sequence and immediate repair priorities }
-  - { resource: /crates/column/tests/column_suite.rs, title: Graduated trace-column ownership, policy, credit and fidelity test suite }
-  - { resource: /crates/lance/tests/row_and_column_qualification.rs, title: Graduated trace-lance Row and Column SIGKILL, WAL-only and MemTable qualification suite }
+  - { resource: /crates/column/tests/column_suite.rs, title: 'Graduated trace-column ownership, policy, credit and fidelity test suite' }
+  - { resource: /crates/lance/tests/row_and_column_qualification.rs, title: 'Graduated trace-lance Row and Column SIGKILL, WAL-only and MemTable qualification suite' }
   - { resource: /crates/flight-recorder/tests/flight_recorder_suite.rs, title: Graduated trace-flight-recorder Row and Column incident-selection and budget test suite }
-  - { resource: /crates/topology/tests/topology_suite.rs, title: Graduated trace-topology placement, Z1–Z4 elastic and panic-failure test suite }
+  - { resource: /crates/topology/tests/topology_suite.rs, title: 'Graduated trace-topology placement, Z1–Z4 elastic and panic-failure test suite' }
   - { resource: /crates/topology/tests/compio_suite.rs, title: Graduated trace-topology compio Arrow IPC readback and missing-binding test suite }
-  - { resource: /experiments/durable-wal-replay/tests/replay_integrity.rs, title: Permanent W1–W5 replay integrity, checkpoint binding and corruption test suite }
-  - { resource: /experiments/per-cpu-soa-pipeline/tests/integration.rs, title: Permanent C1–C3, F1–F5 and I1 Column credit, policy and incident tests }
+  - { resource: /experiments/durable-wal-replay/tests/replay_integrity.rs, title: 'Permanent W1–W5 replay integrity, checkpoint binding and corruption test suite' }
+  - { resource: /experiments/per-cpu-soa-pipeline/tests/integration.rs, title: 'Permanent C1–C3, F1–F5 and I1 Column credit, policy and incident tests' }
   - { resource: /crates/arrow/src/tap.rs, title: Permanent C4 BatchTap close-during-admission and wake-sentinel drain unit tests }
   - { resource: /crates/capture/src/subscriber.rs, title: Permanent F1 Row moved-span metadata recovery unit test }
   - { resource: /experiments/shared-recording-exercise/tests/scorecard_tests.rs, title: Permanent cross-assembly F1–F5 and I1 parity tests }
-  - { resource: /experiments/zonal-compio-lanes/tests/integration.rs, title: Permanent Z1–Z4 migration, scale-down, concurrent and duplicate flush tests }
+  - { resource: /experiments/zonal-compio-lanes/tests/integration.rs, title: 'Permanent Z1–Z4 migration, scale-down, concurrent and duplicate flush tests' }
 ---
 
 # Collector graduation: open defects and verification gaps
 
-**All 19 reproduced defects (W1–W5, C1–C4, Z1–Z4, F1–F5, I1 — 22 acceptance probes) are closed**, graduated out of the temporary `tests/graduation.rs` files into permanent domain test suites, and passing cleanly under normal release test runs (`0` ignored). All three grab-bag `tests/graduation.rs` files have been retired.
+**The [original nineteen](#closed) are closed for their reported schedules.**
+Their 22 probes from `f1c1a301` moved to domain suites. At `b784ed44` all
+four crates have permanent homes. The new [assessment](after-graduation0.gpt63a.md)
+found additional schedules and limits on what callers can infer from success.
+Start with **W8 and W6** before relying on the WAL to acknowledge a change.
 
-**Status: 0 open reproduced defects** (19/19 closed from the
-`f1c1a30124defaed03a14129953c8cedb8e4d16d` baseline). The
-[additional checks](#additional-checks) (`B1`, `G1–G8`) remain open for explicit
-disposition before graduating new crates into the root workspace.
-[Graduation order](graduation0-syn0.gpt63a.md) explains the broader sequence.
+## Reproduce and close
+
+These are **open**. Each row is a regression test to add to the maintained
+crate. The linked review records the observations and parameters. C5 and
+F8 used controlled interleavings or counter seeding; the rest used public
+APIs. F6 and Z5 describe ambiguous interfaces, not lost storage bytes.
+
+### Replay and recovery
+
+[Writer and reader evidence](after-graduation0.gpt63a.md#writer-ownership-and-receipts)
+· [maintained suite](../../crates/lance/tests/replay_integrity.rs)
+
+| ID | Reproduction | Close when |
+|---|---|---|
+| W8 | Two synchronized first opens at one path and source. Both got receipts, each for a different UUID. Only one was discoverable by directory. | Serialize ownership before initialization and prefix scan. Concurrent callers cannot publish divergent identities. A fresh directory reader accounts for every acknowledged write, including during handover. |
+| W6 | Drop the first put future while awaiting a buffered flush. The next receipt said two rows; replay showed four. | After admission, dropped waits leave the writer fenced or work independently completed and accounted for. Cancel before and after enqueue; reconcile on reopen. Require every subsequent successful receipt to match replay. |
+| W7 | Keep a valid two-row checkpoint coordinate but replace its count with 200. Replay emitted the correct suffix and proposed 202. | Reject inconsistent prefix totals or derive them from verified data. Include a mid-entry cut and a zero-row epoch fence. No advancement on rejection. |
+
+### Complete recording and incident selection
+
+[Run and subscriber evidence](after-graduation0.gpt63a.md#fix-alongside-it-the-recording-needs-a-scope)
+· [field evidence](after-graduation0.gpt63a.md#fidelity-ask-whether-two-histories-can-still-be-distinguished)
+· [recorder suite](../../crates/flight-recorder/tests/flight_recorder_suite.rs)
+
+| ID | Reproduction | Close when |
+|---|---|---|
+| F6 | Two processes record the same span callsite on one shard. Both error rows have two matching opens after flat decode. | Preserve run scope across flattening or require scoped joins. Find exactly the correct parent after restart, even across a writer epoch change within one capture. |
+| F7 | Enter A's span, install B on the same thread, emit an implicit-parent event. B borrows A's parent on both direct subscribers. | Isolate entered context and `current_span` per subscriber. Exercise A → B → A and verify restoration on exit. |
+| F8 | Set the ordinal to 0 and `1 << 36` before identical open/error/close sequences. Each direct subscriber repeats its own exported open ID. | Prevent in-run aliasing across ordinal and thread-prefix reuse. Keep a live span across the boundary and verify its updates, links and close. |
+| F9 | Reverse signed/unsigned or text/unsigned `status` occurrences in a Row event. Both orders decode identically. | Return each original typed sequence and the correct last occurrence across inline, spill and promoted fields. Include G5 below. |
+| I4 | Set the Column manual trigger flag while the worker is idle with retained history and no max age. Output waited for close. | Wake the worker and deliver once before any more input or shutdown, with and without tile aging. |
+
+### Writer progress and ownership
+
+[Lifecycle controls](after-graduation0.gpt63a.md#lifecycle-the-same-pool-has-different-guarantees-under-different-drivers)
+· [tap implementation and tests](../../crates/arrow/src/tap.rs)
+
+| ID | Reproduction | Close when |
+|---|---|---|
+| I2 | A default Column recorder retains both capped tiles. The next error waits for credit from its own trigger. | Clamp retention, copy or reject the configuration. Require progress with a live reader and no manual trigger. Keep the explicit headroom control. |
+| I3 | Panic in the spawned Column recorder's export callback. After join the pool still accepted a row. | Abort the abandoned source, wake blocked writers and refuse new offers. Verify the normal drain path separately. |
+| C5 | Reserve a tap slot, pause, close, receive EOF, resume send. The send succeeded and the next receive returned a batch. | Once EOF is delivered no later send can succeed. Force the pause on all send paths, count the disposition once, and recover every credit. |
+
+<a id="elastic-topology"></a>
+
+### Topology and cooperative workers
+
+[Local controls](after-graduation0.gpt63a.md#lifecycle-the-same-pool-has-different-guarantees-under-different-drivers)
+· [cooperative suite](../../crates/topology/tests/compio_suite.rs).
+These cases use the `compio` path, independent of the elastic Row fixes.
+
+| ID | Reproduction | Close when |
+|---|---|---|
+| Z5 | Fill the bound local slot and remote slot. The third `try_emit_local` reports success and counts a refusal. | Direct callers can distinguish missing binding, full, closed and admitted. Count each refusal exactly once and compare admitted rows with actual IPC. |
+| Z6 | After drain-loop exit the local endpoint accepts a row and a new flush stays pending. | Stop closes both admission paths. Pending and late flushes resolve to a covered boundary or an explicit terminal result on stop and I/O failure. |
 
 ## Verify permanent suites
 
-Run the permanent test suites from the repository root on Linux with two allowed
-CPUs and the offline build cache:
+From the repository root on Linux with the offline build cache, run **both**
+workspaces. The shared exercise is still a comparison against experimental
+implementations (B2). The new schedules above are outside these totals.
 
 ```sh
-cargo test --workspace --offline
-cargo test --release --offline --manifest-path experiments/durable-wal-replay/Cargo.toml
-cargo test --release --offline --manifest-path experiments/per-cpu-soa-pipeline/Cargo.toml
-cargo test --release --offline --manifest-path experiments/shared-recording-exercise/Cargo.toml
-cargo test --release --offline --manifest-path experiments/zonal-compio-lanes/Cargo.toml
+cargo nextest run --workspace --locked --offline --release --all-features --test-threads 1
+cargo nextest run --manifest-path crates/lance/Cargo.toml --locked --offline --release --all-features --test-threads 1
+cargo nextest run --manifest-path experiments/shared-recording-exercise/Cargo.toml --locked --offline --release --all-features --test-threads 1
 ```
 
 ## Additional checks
 
-Outside the 19 closed defects, `G1` and `G3–G7` were closed during the
-graduation of `crates/{column,lance,flight-recorder,topology}`; **`B1`, `G2`
-(partial), and `G8`** remain open for explicit disposition.
+Use the [verification notes](after-graduation0.gpt63a.md#verification-and-limits)
+to interpret the old experiment results. The graduation commits below
+establish the listed properties; the new controls qualify their scope.
 
 | ID | Standing | Resolution / What remains |
 |---|---|---|
 | B1 | **Open** ([build failures](column-gates0.gpt63a.md#checks-and-performance)) | Align historical experiments `zero-registry-frontends`, `memory-geometry-allocators`, and `predecessor-free-and-flight-recorder` to Arrow `59.3.3` / `tracing 0.1.45` (or mark them archived/pinned to their baseline revision). |
-| G1 | **Closed (`3d8ca9ba`)** | [`crates/lance`](../../crates/lance/tests/replay_integrity.rs) recovers monotonic `cumulative_rows` across epochs, explicitly reports `DurabilityLevel`, and taints the writer fail-closed on `BeforePublish`/`AfterPublish`/put errors without false receipts or duplicate flush on close. |
-| G2 | **Partially closed (`2f6b2561`, `3d8ca9ba`)** | Nonempty bursts, contiguous sequence gaps, and foreign/impossible checkpoints are enforced on both IPC and Lance; remaining work is adding an explicit receipt-range vs. replay comparison helper distinguishing accepted/scanned/published/synced positions. |
+| B2 | **Open** | Exercise graduated Column, recorder and topology directly in the [scorecard](../../experiments/shared-recording-exercise/Cargo.toml). Refresh or freeze old WAL and zonal locks; remove the old Column timing race from correctness criteria. |
+| G1 | **Partial (`3d8ca9ba`)** | [Sequential recovery and injected error tests](../../crates/lance/tests/replay_integrity.rs) pass. Cancellation and concurrent first open fall outside the original closure (W6, W8). |
+| G2 | **Partial (`2f6b2561`, `3d8ca9ba`)** | Retained sequence holes, foreign identities and impossible offsets are checked. Verify counts (W7) and compare replay to an independently supplied receipt. Hide only the acknowledged suffix with an earlier checkpoint and require a shortfall, then restore and retry. Distinguish accepted, scanned, published and synced positions. |
 | G3 | **Closed (`3d8ca9ba`)** | [`crates/lance`](../../crates/lance/tests/row_and_column_qualification.rs) retires the stale string-`extra` decoder and qualifies real mixed `trace-column` output (WAL-only zero-copy, live MemTable via `put_detached_batch`, and multi-process `SIGKILL` + Epoch 2 resume) alongside Row. |
-| G4 | **Closed (`352b02be`)** | [`crates/column/src/zero_copy.rs`](../../crates/column/src/zero_copy.rs) binds slices to their owner via higher-ranked `FnOnce(&SoaTileData) -> &[T]` projections (26 code LOC), and `pool.abort()` / `AbortOnUnwind` wake blocked writers on consumer failure. |
-| G5 | **Closed (`352b02be`)** | [`crates/column`](../../crates/column/tests/column_suite.rs) preserves `follows_from` graph edges under `DropUnknowns` and documents `DropUnknowns` as a payload projection over a uniform schema; oversized Row spill-omission accounting remains a small follow-up if needed. |
-| G6 | **Closed (`f5e24606`)** | [`crates/flight-recorder`](../../crates/flight-recorder/tests/flight_recorder_suite.rs) separates shared `TriggerPolicy`/`RetentionBudget`/`BoundedAncestorTracker` (capped opens + spill byte budget + boundary-safe `trigger_now()`) from real `RowFlightRecorder` and `ColumnFlightRecorder` backends, tested on identical nested/overlap/headroom/continuous controls. |
-| G7 | **Closed (`e0e7a9b5`, software scope)** | [`crates/topology`](../../crates/topology/tests/compio_suite.rs) separates `placement` from Row/elastic/`compio`, propagates `TopologyError` on worker panics, reads back real decoded Arrow IPC `RecordBatch`es from `compio` WAL files, and accounts missing local bindings explicitly. Hardware multi-socket NUMA and real `io_uring` (blocked by sandbox `ENOSYS`) remain host-dependent benchmarks. |
+| G4 | **Closed for ordinary consumer (`352b02be`)** | [Owner-bound buffer projections](../../crates/column/src/zero_copy.rs) and the ordinary Arrow consumer's abort guard are in place. I3 covers the separate recorder entry point. |
+| G5 | **Partial (`352b02be`)** | [Column](../../crates/column/tests/column_suite.rs) preserves `follows_from` under `DropUnknowns`. Row lost 65,536 bytes of required text with zero drops. Check field and aggregate spill limits on both sides of the cutoff. Preserve the field or report a scoped omission that prevents a complete result. |
+| G6 | **Shared engine closed (`f5e24606`)** | [Real Row and Column adapters](../../crates/flight-recorder/tests/flight_recorder_suite.rs) share bounded tracking and selection policy. I2–I4 qualify the Column worker. Test [continuous plus incident selection](after-graduation0.gpt63a.md#the-missing-assembly) on the same input. Check that a latency trigger has its required input: [Column scans promoted `latency_us`](../../crates/flight-recorder/src/column.rs#L223-L246), not arbitrary extras. |
+| G7 | **Software extraction closed (`e0e7a9b5`)** | [Topology](../../crates/topology/tests/compio_suite.rs) separates placement, propagates elastic worker failure, reads back Arrow IPC and accounts for missing bindings. The new `IoUring` run verified two IPC rows here; Z5–Z6 qualify local operation. Multi-socket locality and performance remain unmeasured. |
 | G8 | **Open** ([perf comparability](graduation0.gpt63a.md#1-column-extract-ownership-leave-policy-replaceable)) | Re-run fresh mixed-schema Row vs. Column benchmarks at matched retained-byte budgets through independent decode (separating streaming vs. retaining sinks, paced vs. unpaced, synced vs. buffered) now that all four crates are graduated. |
 
 ## Closed
