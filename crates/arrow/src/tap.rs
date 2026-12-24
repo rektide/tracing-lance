@@ -110,6 +110,7 @@ struct BatchTapShared {
     stats: Arc<BatchTapStats>,
     in_flight: Arc<AtomicUsize>,
     receiver_dropped: AtomicBool,
+    sender_closed: AtomicBool,
 }
 
 /// RAII lease over a received `Arc<RecordBatch>`.
@@ -177,11 +178,16 @@ impl Drop for BatchTapLease {
 /// currently leased by the receiver). Passing `0` is clamped to `1`.
 pub fn batch_tap(capacity: usize) -> (BatchTapSender, BatchTapReceiver) {
     let capacity = capacity.max(1);
-    let (tx, rx) = mpsc::sync_channel(capacity);
+    // Reserve one extra channel slot exclusively for the single non-blocking
+    // `None` EOF sentinel sent by `BatchTapSender::close()`. Bounded batch
+    // capacity is strictly enforced by `in_flight < capacity` before sending
+    // any `Some(BatchTapLease)`, so the EOF sentinel never hits `Full`.
+    let (tx, rx) = mpsc::sync_channel(capacity + 1);
     let shared = Arc::new(BatchTapShared {
         stats: Arc::new(BatchTapStats::default()),
         in_flight: Arc::new(AtomicUsize::new(0)),
         receiver_dropped: AtomicBool::new(false),
+        sender_closed: AtomicBool::new(false),
     });
 
     let sender = BatchTapSender {
@@ -193,6 +199,7 @@ pub fn batch_tap(capacity: usize) -> (BatchTapSender, BatchTapReceiver) {
         rx,
         capacity,
         shared,
+        closed: AtomicBool::new(false),
     };
     (sender, receiver)
 }
@@ -200,7 +207,7 @@ pub fn batch_tap(capacity: usize) -> (BatchTapSender, BatchTapReceiver) {
 /// Non-blocking, cloneable sender half of a bounded [`batch_tap`] channel.
 #[derive(Clone)]
 pub struct BatchTapSender {
-    tx: SyncSender<BatchTapLease>,
+    tx: SyncSender<Option<BatchTapLease>>,
     capacity: usize,
     shared: Arc<BatchTapShared>,
 }
@@ -210,11 +217,34 @@ impl fmt::Debug for BatchTapSender {
         f.debug_struct("BatchTapSender")
             .field("capacity", &self.capacity)
             .field("in_flight", &self.in_flight())
+            .field("closed", &self.is_closed())
             .finish()
     }
 }
 
 impl BatchTapSender {
+    /// Explicitly close this tap without blocking.
+    ///
+    /// Marks the sender side closed so future `try_tap` / `try_tap_if` calls
+    /// return `false` cleanly, and sends a non-blocking EOF wake sentinel so
+    /// any paired [`BatchTapReceiver`] (or [`BatchTapHandle::join`]) drains
+    /// already-queued batches and then exits cleanly even while cloned
+    /// [`BatchTapSender`] handles (or a returned processor owning one) remain
+    /// alive.
+    pub fn close(&self) {
+        if !self.shared.sender_closed.swap(true, Ordering::AcqRel) {
+            let _ = self.tx.try_send(None);
+        }
+    }
+
+    /// Returns `true` if this tap has been closed via [`Self::close`] or the
+    /// paired [`BatchTapReceiver`] has been dropped.
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.shared.sender_closed.load(Ordering::Acquire)
+            || self.shared.receiver_dropped.load(Ordering::Acquire)
+    }
+
     #[inline]
     fn try_reserve_slot(&self) -> Option<usize> {
         self.shared
@@ -232,7 +262,7 @@ impl BatchTapSender {
             batch: Some(batch),
             in_flight: Arc::clone(&self.shared.in_flight),
         };
-        match self.tx.try_send(lease) {
+        match self.tx.try_send(Some(lease)) {
             Ok(()) => {
                 self.shared.stats.record_high_water(new_in_flight as u64);
                 self.shared.stats.record_forwarded(rows);
@@ -255,7 +285,7 @@ impl BatchTapSender {
     #[inline]
     fn try_tap_owned(&self, batch: RecordBatch) -> bool {
         let rows = batch.num_rows() as u64;
-        if self.shared.receiver_dropped.load(Ordering::Acquire) {
+        if self.is_closed() {
             self.shared.stats.record_disconnected_drop(rows);
             return false;
         }
@@ -268,12 +298,12 @@ impl BatchTapSender {
 
     /// Attempt to forward `batch` to the optional subscriber without blocking.
     ///
-    /// Checks disconnect and `in_flight < capacity` before cloning the `Arc`.
-    /// Returns `true` if forwarded or `false` if dropped.
+    /// Checks close/disconnect and `in_flight < capacity` before cloning the
+    /// `Arc`. Returns `true` if forwarded or `false` if dropped.
     #[inline]
     pub fn try_tap(&self, batch: &Arc<RecordBatch>) -> bool {
         let rows = batch.num_rows() as u64;
-        if self.shared.receiver_dropped.load(Ordering::Acquire) {
+        if self.is_closed() {
             self.shared.stats.record_disconnected_drop(rows);
             return false;
         }
@@ -287,7 +317,7 @@ impl BatchTapSender {
     /// Attempt to forward `batch` only when room exists *and* `allow_pin()`
     /// returns `true`.
     ///
-    /// Checks disconnect and `in_flight < capacity` before evaluating
+    /// Checks close/disconnect and `in_flight < capacity` before evaluating
     /// `allow_pin()`. When `allow_pin()` returns `false`, `batch` is never
     /// cloned or pinned, and `headroom_drops`, `dropped_batches`, and
     /// `dropped_rows` are incremented.
@@ -298,7 +328,7 @@ impl BatchTapSender {
         allow_pin: impl FnOnce() -> bool,
     ) -> bool {
         let rows = batch.num_rows() as u64;
-        if self.shared.receiver_dropped.load(Ordering::Acquire) {
+        if self.is_closed() {
             self.shared.stats.record_disconnected_drop(rows);
             return false;
         }
@@ -338,6 +368,14 @@ impl BatchTapSender {
 
 /// Combinator wrapping a required `Arc<RecordBatch>` consumer alongside one or
 /// more optional non-blocking [`BatchTapSender`] subscribers.
+///
+/// # Shutdown Ordering
+/// When this combinator is moved into a processor driven by a background driver
+/// (e.g., `DriverHandle::shutdown()`), the returned processor still owns the
+/// [`BatchTapSender`]s. Drop the returned processor (`drop(driver.shutdown())`)
+/// or explicitly call [`BatchTapSender::close`] / [`BatchTap::close_taps`]
+/// before calling [`BatchTapHandle::join`]; otherwise `join()` will block
+/// waiting for the sender side to close.
 pub struct BatchTap<Req> {
     required: Req,
     taps: Vec<BatchTapSender>,
@@ -362,7 +400,8 @@ impl<Req> BatchTap<Req> {
         &mut self.required
     }
 
-    /// Unwrap and return the inner required consumer, closing all tap senders.
+    /// Unwrap and return the inner required consumer, dropping this
+    /// combinator's tap senders.
     pub fn into_inner(self) -> Req {
         self.required
     }
@@ -371,6 +410,15 @@ impl<Req> BatchTap<Req> {
     #[inline]
     pub fn taps(&self) -> &[BatchTapSender] {
         &self.taps
+    }
+
+    /// Explicitly close every attached optional [`BatchTapSender`] without
+    /// blocking so paired receivers drain queued batches and observe EOF even
+    /// while this combinator or cloned senders remain alive.
+    pub fn close_taps(&self) {
+        for tap in &self.taps {
+            tap.close();
+        }
     }
 }
 
@@ -441,16 +489,23 @@ impl<Req: fmt::Debug> fmt::Debug for BatchTap<Req> {
 /// Wrap an existing `FnMut(RecordBatch)` required sink with a non-blocking
 /// [`BatchTapSender`].
 ///
-/// Always runs `required` first. When `tap` is already disconnected or full,
-/// passes `batch` by value directly to `required` with zero `Arc` allocation
-/// and zero [`RecordBatch::clone`].
+/// Always runs `required` first. When `tap` is already closed, disconnected, or
+/// full, passes `batch` by value directly to `required` with zero `Arc`
+/// allocation and zero [`RecordBatch::clone`].
+///
+/// # Shutdown Ordering
+/// The returned closure owns `tap`. When installed in a processor driven by a
+/// background driver, drop the returned processor (`drop(driver.shutdown())`)
+/// or call [`BatchTapSender::close`] on a retained clone before calling
+/// [`BatchTapHandle::join`]; binding `let _proc = driver.shutdown();` keeps the
+/// sender alive until end of scope and will deadlock a subsequent `join()`.
 pub fn wrap_batch_tap<Req: FnMut(RecordBatch)>(
     mut required: Req,
     tap: BatchTapSender,
 ) -> impl FnMut(RecordBatch) {
     move |batch: RecordBatch| {
         let rows = batch.num_rows() as u64;
-        if tap.shared.receiver_dropped.load(Ordering::Acquire) {
+        if tap.is_closed() {
             required(batch);
             tap.shared.stats.record_disconnected_drop(rows);
             return;
@@ -472,9 +527,10 @@ pub fn wrap_batch_tap<Req: FnMut(RecordBatch)>(
 /// threads via [`Self::try_recv`], [`Self::recv`], [`Self::recv_timeout`], or
 /// [`Self::drain_into`], or moved into a background thread via [`Self::spawn`].
 pub struct BatchTapReceiver {
-    rx: Receiver<BatchTapLease>,
+    rx: Receiver<Option<BatchTapLease>>,
     capacity: usize,
     shared: Arc<BatchTapShared>,
+    closed: AtomicBool,
 }
 
 impl fmt::Debug for BatchTapReceiver {
@@ -488,22 +544,85 @@ impl fmt::Debug for BatchTapReceiver {
 
 impl BatchTapReceiver {
     /// Attempt to receive the next [`BatchTapLease`] without blocking.
+    ///
+    /// Drains any already-queued batches before returning
+    /// [`TryRecvError::Disconnected`] after [`BatchTapSender::close`] or all
+    /// senders dropping.
     #[inline]
     pub fn try_recv(&self) -> Result<BatchTapLease, TryRecvError> {
-        self.rx.try_recv()
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TryRecvError::Disconnected);
+        }
+        match self.rx.try_recv() {
+            Ok(Some(lease)) => Ok(lease),
+            Ok(None) | Err(TryRecvError::Disconnected) => {
+                self.closed.store(true, Ordering::Relaxed);
+                Err(TryRecvError::Disconnected)
+            }
+            Err(TryRecvError::Empty) => {
+                if self.shared.sender_closed.load(Ordering::Acquire) {
+                    match self.rx.try_recv() {
+                        Ok(Some(lease)) => Ok(lease),
+                        Ok(None) | Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
+                            self.closed.store(true, Ordering::Relaxed);
+                            Err(TryRecvError::Disconnected)
+                        }
+                    }
+                } else {
+                    Err(TryRecvError::Empty)
+                }
+            }
+        }
     }
 
-    /// Block until the next [`BatchTapLease`] arrives or all senders drop.
+    /// Block until the next [`BatchTapLease`] arrives, [`BatchTapSender::close`]
+    /// is called (after queued batches drain), or all senders drop.
     #[inline]
     pub fn recv(&self) -> Result<BatchTapLease, RecvError> {
-        self.rx.recv()
+        match self.try_recv() {
+            Ok(lease) => return Ok(lease),
+            Err(TryRecvError::Disconnected) => return Err(RecvError),
+            Err(TryRecvError::Empty) => {}
+        }
+        match self.rx.recv() {
+            Ok(Some(lease)) => Ok(lease),
+            Ok(None) | Err(RecvError) => {
+                self.closed.store(true, Ordering::Relaxed);
+                Err(RecvError)
+            }
+        }
     }
 
-    /// Block until the next [`BatchTapLease`] arrives, `timeout` elapses, or
+    /// Block until the next [`BatchTapLease`] arrives, `timeout` elapses,
+    /// [`BatchTapSender::close`] is called (after queued batches drain), or
     /// all senders drop.
     #[inline]
     pub fn recv_timeout(&self, timeout: Duration) -> Result<BatchTapLease, RecvTimeoutError> {
-        self.rx.recv_timeout(timeout)
+        match self.try_recv() {
+            Ok(lease) => return Ok(lease),
+            Err(TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
+            Err(TryRecvError::Empty) => {}
+        }
+        match self.rx.recv_timeout(timeout) {
+            Ok(Some(lease)) => Ok(lease),
+            Ok(None) | Err(RecvTimeoutError::Disconnected) => {
+                self.closed.store(true, Ordering::Relaxed);
+                Err(RecvTimeoutError::Disconnected)
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if self.shared.sender_closed.load(Ordering::Acquire) {
+                    match self.rx.try_recv() {
+                        Ok(Some(lease)) => Ok(lease),
+                        Ok(None) | Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
+                            self.closed.store(true, Ordering::Relaxed);
+                            Err(RecvTimeoutError::Disconnected)
+                        }
+                    }
+                } else {
+                    Err(RecvTimeoutError::Timeout)
+                }
+            }
+        }
     }
 
     /// Cooperatively drain up to `max_batches` queued batches without blocking,
@@ -596,7 +715,16 @@ impl<F> BatchTapHandle<F> {
     }
 
     /// Wait for the background thread to finish draining after all paired
-    /// [`BatchTapSender`]s drop, returning the owned callback `F`.
+    /// [`BatchTapSender`]s drop or [`BatchTapSender::close`] is called,
+    /// returning the owned callback `F`.
+    ///
+    /// # Shutdown Ordering
+    /// Always drop the processor holding any [`BatchTapSender`] (for example,
+    /// `drop(driver.shutdown())` rather than `let _proc = driver.shutdown();`)
+    /// **or** explicitly call [`BatchTapSender::close`] /
+    /// [`BatchTap::close_taps`] before calling `join()`. Otherwise, any
+    /// remaining open [`BatchTapSender`] keeps the channel open and `join()`
+    /// will block indefinitely.
     pub fn join(self) -> F {
         self.join
             .join()
@@ -933,5 +1061,105 @@ mod tests {
         assert_eq!(wsnap.dropped_batches, 2);
         assert_eq!(wsnap.dropped_rows, 9);
         assert_eq!(wsnap.disconnected_drops, 1);
+    }
+
+    #[test]
+    fn batch_tap_sender_close_unblocks_join_while_sender_still_alive() {
+        // 1. Closing an empty channel while a cloned BatchTapSender stays alive
+        //    must wake and unblock BatchTapHandle::join() immediately.
+        {
+            let (tx, rx) = batch_tap(2);
+            let kept_alive = tx.clone();
+            assert!(!tx.is_closed());
+            assert!(!kept_alive.is_closed());
+
+            let seen_batches = Arc::new(AtomicUsize::new(0));
+            let seen_bg = Arc::clone(&seen_batches);
+            let handle = rx.spawn(move |_lease| {
+                seen_bg.fetch_add(1, Ordering::Relaxed);
+            });
+
+            // Give the worker thread a moment to park inside `recv()`.
+            thread::sleep(Duration::from_millis(10));
+
+            let started = Instant::now();
+            tx.close();
+            assert!(tx.is_closed());
+            assert!(kept_alive.is_closed());
+
+            // Subsequent taps on any live clone must fail cleanly without blocking.
+            let b = Arc::new(make_batch(0, 4));
+            assert!(!kept_alive.try_tap(&b));
+            assert!(!kept_alive.try_tap_if(&b, || true));
+            assert_eq!(Arc::strong_count(&b), 1);
+
+            let _worker = handle.join();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(250),
+                "join() after close() on empty channel took too long: {elapsed:?}"
+            );
+            assert_eq!(seen_batches.load(Ordering::Relaxed), 0);
+            assert_eq!(kept_alive.stats().snapshot().disconnected_drops, 2);
+            drop((tx, kept_alive));
+        }
+
+        // 2. Closing a FULL channel (capacity = 2, 2 batches queued while receiver
+        //    is paused) while BatchTapSender stays alive must drain BOTH queued
+        //    batches cleanly and then let BatchTapHandle::join() return immediately.
+        {
+            let (tx, rx) = batch_tap(2);
+            let kept_alive = tx.clone();
+
+            let b1 = Arc::new(make_batch(10, 5));
+            let b2 = Arc::new(make_batch(20, 7));
+            assert!(tx.try_tap(&b1));
+            assert!(tx.try_tap(&b2));
+            assert_eq!(tx.in_flight(), 2);
+
+            // Queue is full (capacity = 2); extra batch is dropped as full.
+            let b3 = Arc::new(make_batch(30, 3));
+            assert!(!tx.try_tap(&b3));
+
+            // Close while full AND while `tx` and `kept_alive` stay alive!
+            tx.close();
+            assert!(tx.is_closed());
+            assert!(kept_alive.is_closed());
+            // Idempotent repeat close must never block.
+            kept_alive.close();
+
+            // Spawning the receiver only AFTER filling + closing guarantees the
+            // channel was completely full when `close()` ran.
+            let drained_rows = Arc::new(AtomicUsize::new(0));
+            let drained_batches = Arc::new(AtomicUsize::new(0));
+            let dr = Arc::clone(&drained_rows);
+            let db = Arc::clone(&drained_batches);
+
+            let started = Instant::now();
+            let handle = rx.spawn(move |lease| {
+                db.fetch_add(1, Ordering::Relaxed);
+                dr.fetch_add(lease.num_rows(), Ordering::Relaxed);
+            });
+
+            let _worker = handle.join();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(250),
+                "join() after close() on full channel took too long: {elapsed:?}"
+            );
+            assert_eq!(drained_batches.load(Ordering::Relaxed), 2);
+            assert_eq!(drained_rows.load(Ordering::Relaxed), 12);
+            assert_eq!(kept_alive.in_flight(), 0);
+            assert_eq!(Arc::strong_count(&b1), 1);
+            assert_eq!(Arc::strong_count(&b2), 1);
+
+            // Also verify BatchTap::close_taps() works end-to-end.
+            let (ct_tx, ct_rx) = batch_tap(2);
+            let comb = BatchTap::new(|_b: Arc<RecordBatch>| {}, ct_tx);
+            let ct_handle = ct_rx.spawn(|_lease| {});
+            comb.close_taps();
+            let _ = ct_handle.join();
+            drop((comb, tx, kept_alive));
+        }
     }
 }

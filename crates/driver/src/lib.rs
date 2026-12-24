@@ -238,6 +238,11 @@ impl Drop for ExitGuard {
 /// Created by [`DriverHandle::begin_flush`] so multiple drivers can overlap
 /// their cut and `Processor::on_flush` I/O concurrently before awaiting
 /// completion via [`FlushTicket::try_wait`] or [`FlushTicket::wait`].
+///
+/// The `usize` returned on completion counts **only** the rows drained from the
+/// lease ring during that `Cut` barrier; rows already swept into `Processor` by
+/// the background consumer thread beforehand are not included (so `0` is normal
+/// even immediately after emitting events).
 #[must_use = "call try_wait() or wait() to await flush completion"]
 pub struct FlushTicket {
     reply: Arc<FlushReply>,
@@ -247,12 +252,26 @@ impl FlushTicket {
     /// Block until the driver finishes draining its finite `Cut` and running
     /// `Processor::on_flush`, returning the number of rows drained in the cut
     /// or [`DriverError`] if the driver stopped or panicked.
+    ///
+    /// Note that the returned `usize` counts **only rows drained from the lease
+    /// ring during this `Cut` barrier**. Because the background consumer thread
+    /// continuously sweeps rows into `Processor` in parallel, returning `0` is
+    /// normal even immediately after emitting events. Callers needing
+    /// cumulative row counts or durable write totals should inspect processor
+    /// or sink receipts directly.
     pub fn try_wait(self) -> Result<usize, DriverError> {
         self.reply.try_wait()
     }
 
     /// Block until the driver finishes draining its finite `Cut` and running
     /// `Processor::on_flush`, returning the number of rows drained in the cut.
+    ///
+    /// Note that the returned `usize` counts **only rows drained from the lease
+    /// ring during this `Cut` barrier**. Because the background consumer thread
+    /// continuously sweeps rows into `Processor` in parallel, returning `0` is
+    /// normal even immediately after emitting events. Callers needing
+    /// cumulative row counts or durable write totals should inspect processor
+    /// or sink receipts directly.
     ///
     /// Panics if the driver thread stopped or panicked instead of hanging.
     pub fn wait(self) -> usize {
@@ -373,6 +392,13 @@ impl<P: Send + 'static> DriverHandle<P> {
 
     /// Initiate a finite [`trace_lease::Cut`] flush barrier without blocking,
     /// returning a [`FlushTicket`] to await completion later.
+    ///
+    /// The `usize` yielded by the returned [`FlushTicket`] counts **only rows
+    /// drained from the lease ring during this `Cut` barrier**. Because the
+    /// background consumer thread continuously sweeps rows into `Processor` in
+    /// parallel, `0` is normal even immediately after emitting events; callers
+    /// needing cumulative or durable totals should inspect processor/sink
+    /// receipts.
     pub fn begin_flush(&self) -> FlushTicket {
         let reply = FlushReply::new();
         let pending = PendingFlush {
@@ -396,12 +422,24 @@ impl<P: Send + 'static> DriverHandle<P> {
     /// Snapshot and drain a finite [`trace_lease::Cut`] flush barrier, then
     /// flush the processor and return the number of rows drained in the cut
     /// or [`DriverError`] if the driver stopped or panicked.
+    ///
+    /// The returned `usize` counts **only rows drained from the lease ring
+    /// during this `Cut` barrier**. Because the background consumer thread
+    /// continuously sweeps rows into `Processor` in parallel, `0` is normal
+    /// even immediately after emitting events; callers needing cumulative or
+    /// durable totals should inspect processor/sink receipts.
     pub fn try_flush(&self) -> Result<usize, DriverError> {
         self.begin_flush().try_wait()
     }
 
     /// Snapshot and drain a finite [`trace_lease::Cut`] flush barrier, then
     /// flush the processor and return the number of rows drained in the cut.
+    ///
+    /// The returned `usize` counts **only rows drained from the lease ring
+    /// during this `Cut` barrier**. Because the background consumer thread
+    /// continuously sweeps rows into `Processor` in parallel, `0` is normal
+    /// even immediately after emitting events; callers needing cumulative or
+    /// durable totals should inspect processor/sink receipts.
     ///
     /// Panics if the driver thread stopped or panicked instead of hanging.
     pub fn flush(&self) -> usize {
@@ -477,8 +515,14 @@ impl<P: Send + 'static> ShardedDriver<P> {
     }
 
     /// Execute a finite `cut()` flush concurrently across every shard and
-    /// return total rows drained, or the first [`DriverError`] if any shard
-    /// stopped or panicked.
+    /// return the total rows drained during those cuts, or the first
+    /// [`DriverError`] if any shard stopped or panicked.
+    ///
+    /// The returned `usize` counts **only rows drained from the lease rings
+    /// during this `Cut` barrier**. Because each shard's background consumer
+    /// thread continuously sweeps rows into its `Processor` in parallel, `0` is
+    /// normal even immediately after emitting events; callers needing
+    /// cumulative or durable totals should inspect processor/sink receipts.
     pub fn try_flush_all(&self) -> Result<usize, DriverError> {
         let tickets: Vec<FlushTicket> = self.drivers.iter().map(DriverHandle::begin_flush).collect();
         let mut total = 0usize;
@@ -500,7 +544,13 @@ impl<P: Send + 'static> ShardedDriver<P> {
     }
 
     /// Execute a finite `cut()` flush concurrently across every shard and
-    /// return total rows drained.
+    /// return the total rows drained during those cuts.
+    ///
+    /// The returned `usize` counts **only rows drained from the lease rings
+    /// during this `Cut` barrier**. Because each shard's background consumer
+    /// thread continuously sweeps rows into its `Processor` in parallel, `0` is
+    /// normal even immediately after emitting events; callers needing
+    /// cumulative or durable totals should inspect processor/sink receipts.
     ///
     /// Panics if any shard driver stopped or panicked instead of hanging.
     pub fn flush_all(&self) -> usize {
