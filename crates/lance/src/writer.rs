@@ -127,12 +127,10 @@ pub struct LanceWalWriter {
     dir_id: String,
     enable_memtable: bool,
     durability: DurabilityLevel,
-    writer: ShardWriter,
+    writer: Option<ShardWriter>,
     cumulative_rows: u64,
     tainted: bool,
-    // Declared last so `writer` is always dropped before releasing the
-    // directory writer lock even if `LanceWalWriter` is dropped implicitly.
-    _dir_lock: DirWriterLock,
+    dir_lock: Option<DirWriterLock>,
 }
 
 impl LanceWalWriter {
@@ -201,11 +199,17 @@ impl LanceWalWriter {
             dir_id: opts.dir_id,
             enable_memtable: opts.enable_memtable,
             durability: DurabilityLevel::ProcessCrashAtomic,
-            writer,
+            writer: Some(writer),
             cumulative_rows: post.cumulative_rows,
             tainted: false,
-            _dir_lock: dir_lock,
+            dir_lock: Some(dir_lock),
         })
+    }
+
+    fn shard_writer(&self) -> &ShardWriter {
+        self.writer
+            .as_ref()
+            .expect("LanceWalWriter holds an active ShardWriter until close/abort/drop")
     }
 
     pub fn dir(&self) -> &Path {
@@ -229,7 +233,7 @@ impl LanceWalWriter {
     }
 
     pub fn epoch(&self) -> u64 {
-        self.writer.epoch()
+        self.shard_writer().epoch()
     }
 
     pub fn cumulative_rows(&self) -> u64 {
@@ -301,13 +305,13 @@ impl LanceWalWriter {
         // and prevents false undercounted receipts on later puts.
         self.tainted = true;
 
-        if let Err(err) = self.writer.put(batches).await {
+        if let Err(err) = self.shard_writer().put(batches).await {
             return Err(LanceWalError::WriteFailed {
                 detail: err.to_string(),
             });
         }
 
-        let next_pos = self.writer.wal_stats().next_wal_entry_position;
+        let next_pos = self.shard_writer().wal_stats().next_wal_entry_position;
         let entry_seq = next_pos.saturating_sub(1).max(1);
         self.cumulative_rows = self.cumulative_rows.saturating_add(rows_in_entry as u64);
         self.tainted = false;
@@ -315,7 +319,7 @@ impl LanceWalWriter {
         Ok(LanceWalReceipt {
             source_id: self.source_id.clone(),
             shard_id: self.shard_id,
-            epoch: self.writer.epoch(),
+            epoch: self.shard_writer().epoch(),
             entry_seq,
             rows_in_entry,
             cumulative_rows: self.cumulative_rows,
@@ -343,7 +347,7 @@ impl LanceWalWriter {
                 detail: "injected write failure before WAL publish".into(),
             }),
             WriteFault::AfterPublish => {
-                if let Err(err) = self.writer.put(vec![batch]).await {
+                if let Err(err) = self.shard_writer().put(vec![batch]).await {
                     return Err(LanceWalError::WriteFailed {
                         detail: format!("underlying write error during injected fault: {err}"),
                     });
@@ -359,34 +363,81 @@ impl LanceWalWriter {
     ///
     /// If the writer is tainted, aborts the underlying `ShardWriter` instead of
     /// flushing any pending state and returns [`LanceWalError::Tainted`].
-    pub async fn close(self) -> Result<(), LanceWalError> {
-        let Self {
-            writer,
-            tainted,
-            _dir_lock,
-            ..
-        } = self;
+    pub async fn close(mut self) -> Result<(), LanceWalError> {
+        let writer = self.writer.take();
+        let dir_lock = self.dir_lock.take();
+        let tainted = self.tainted;
+        let Some(writer) = writer else {
+            drop(dir_lock);
+            return Ok(());
+        };
         if tainted {
             let res = writer.abort().await;
-            drop(_dir_lock);
+            drop(dir_lock);
             res?;
             return Err(LanceWalError::Tainted);
         }
         let res = writer.close().await;
-        drop(_dir_lock);
+        drop(dir_lock);
         res?;
         Ok(())
     }
 
     /// Abort the underlying `ShardWriter` immediately without flushing pending
     /// MemTable or WAL buffers.
-    pub async fn abort(self) -> Result<(), LanceWalError> {
-        let Self {
-            writer, _dir_lock, ..
-        } = self;
-        let res = writer.abort().await;
-        drop(_dir_lock);
-        res?;
+    pub async fn abort(mut self) -> Result<(), LanceWalError> {
+        let writer = self.writer.take();
+        let dir_lock = self.dir_lock.take();
+        if let Some(writer) = writer {
+            let res = writer.abort().await;
+            drop(dir_lock);
+            res?;
+        } else {
+            drop(dir_lock);
+        }
         Ok(())
+    }
+}
+
+impl Drop for LanceWalWriter {
+    fn drop(&mut self) {
+        let Some(writer) = self.writer.take() else {
+            return;
+        };
+        let lock = self.dir_lock.take();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| {
+                    handle.block_on(async move {
+                        let _ = writer.abort().await;
+                        drop(lock);
+                    });
+                });
+            }
+            Ok(handle) => {
+                // On a current-thread Tokio runtime, `block_in_place` is not
+                // available. Keep `DirWriterLock` held inside the spawned
+                // cleanup task until `writer.abort().await` finishes stopping
+                // the background flusher so no immediate reopen can race Epoch 1.
+                handle.spawn(async move {
+                    let _ = writer.abort().await;
+                    drop(lock);
+                });
+            }
+            Err(_) => {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    rt.block_on(async move {
+                        let _ = writer.abort().await;
+                        drop(lock);
+                    });
+                } else {
+                    drop(writer);
+                    drop(lock);
+                }
+            }
+        }
     }
 }

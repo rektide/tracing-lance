@@ -49,11 +49,14 @@ use common::{
 use std::{
     fs,
     future::Future,
+    io::{BufRead, BufReader, Write as _},
+    path::Path,
     pin::pin,
+    process::{Command, Stdio},
     sync::{Arc, Barrier},
     task::{Context, Poll, Waker},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use trace_arrow::ArrowProcessor;
 use trace_capture::{DeliveryPolicy, RingweaveSubscriber, TracingSite};
@@ -61,7 +64,8 @@ use trace_driver::{DriverHandle, ParkedWake};
 use trace_event::{EventSlot, NoClock};
 use trace_lance::{
     DurabilityLevel, LanceCheckpoint, LanceWalConfig, LanceWalError, LanceWalReader,
-    LanceWalWriter, WriteFault, load_shard_meta, try_decode_batches,
+    LanceWalWriter, SHARD_META_FILENAME, WriteFault, load_or_create_shard_meta, load_shard_meta,
+    try_decode_batches,
 };
 use trace_lease::{Config as LeaseConfig, pool as lease_pool};
 use tracing::Dispatch;
@@ -1071,4 +1075,336 @@ async fn replay_covering_detects_hidden_acknowledged_suffix_and_recovers_after_r
             .unwrap_err(),
         LanceWalError::InvalidReceipt { .. }
     ));
+}
+
+async fn run_implicit_drop_after_cancelled_put(
+    wal_dir: &Path,
+    source_id: &str,
+    current_thread: bool,
+) {
+    let schema = id_schema();
+    let buffered_cfg = LanceWalConfig {
+        max_wal_buffer_size: 64 * 1024 * 1024,
+        max_wal_flush_interval: Duration::from_millis(150),
+        enable_memtable: false,
+        ..LanceWalConfig::default()
+    };
+
+    // 1. Open Epoch 1 with large buffer and 150ms flush interval.
+    let mut w1 = LanceWalWriter::open(wal_dir, source_id, schema.clone(), buffered_cfg)
+        .await
+        .unwrap();
+    assert_eq!(w1.epoch(), 1);
+
+    // 2. Submit 2-row batch #1 under a 20ms timeout -> Elapsed (taints writer).
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(20),
+        w1.put_batch(make_id_batch(&[1, 2])),
+    )
+    .await;
+    assert!(timed_out.is_err(), "expected 20ms timeout before 150ms flush");
+    assert!(w1.is_tainted());
+
+    // 3. Implicitly drop `w1` WITHOUT calling `.close().await` or `.abort().await`.
+    drop(w1);
+
+    // 4. Reopen Epoch 2.
+    //    - On multi-thread Tokio, Drop synchronously aborted Epoch 1 and released
+    //      DirWriterLock before returning, so reopen must succeed immediately.
+    //    - On current-thread Tokio, Drop spawned an abort task holding
+    //      DirWriterLock, so immediate reopen without yielding sees
+    //      `WriterAlreadyActive` until the spawned abort finishes.
+    let mut w2 = if current_thread {
+        let immediate =
+            LanceWalWriter::open(wal_dir, source_id, schema.clone(), LanceWalConfig::default())
+                .await;
+        assert!(
+            matches!(immediate, Err(LanceWalError::WriterAlreadyActive { .. })),
+            "current-thread Drop must hold DirWriterLock until spawned abort finishes"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            match LanceWalWriter::open(
+                wal_dir,
+                source_id,
+                schema.clone(),
+                LanceWalConfig::default(),
+            )
+            .await
+            {
+                Ok(writer) => break writer,
+                Err(LanceWalError::WriterAlreadyActive { .. }) if Instant::now() < deadline => {
+                    continue;
+                }
+                Err(err) => panic!("failed to reopen Epoch 2 after implicit Drop: {err:?}"),
+            }
+        }
+    } else {
+        LanceWalWriter::open(wal_dir, source_id, schema.clone(), LanceWalConfig::default())
+            .await
+            .expect("multi-thread Drop must stop Epoch 1 and release lock synchronously")
+    };
+    assert_eq!(w2.epoch(), 2);
+    let initial_e2_rows = w2.cumulative_rows();
+
+    // 5. Wait 250ms (past the old 150ms periodic flush interval) so any leaked
+    //    Epoch 1 background flusher WOULD have fired and appended after Epoch 2 opened.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // 6. Write a 2-row batch in Epoch 2, close, and replay from disk.
+    let r2 = w2.put_batch(make_id_batch(&[3, 4])).await.unwrap();
+    assert_eq!(r2.epoch, 2);
+    assert_eq!(r2.rows_in_entry, 2);
+    assert_eq!(r2.cumulative_rows, initial_e2_rows + 2);
+    w2.close().await.unwrap();
+
+    let reader = LanceWalReader::open(wal_dir).await.unwrap();
+    let replay = reader.replay_from(None).await.unwrap();
+    assert_eq!(
+        r2.cumulative_rows, replay.recovered_rows as u64,
+        "receipt cumulative_rows ({}) diverged from replay recovered_rows ({}) — leaked Epoch 1 flush!",
+        r2.cumulative_rows, replay.recovered_rows
+    );
+    assert_eq!(replay.next_checkpoint.cumulative_rows, r2.cumulative_rows);
+}
+
+#[test]
+fn implicit_drop_after_cancelled_put_never_allows_late_epoch1_append() {
+    let tmp = TempScratchDir::new("implicit-drop-lock").unwrap();
+
+    // Case A: Multi-thread Tokio runtime (both inside block_on and on a worker task).
+    let mt_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    mt_rt.block_on(async {
+        let wal_mt_main = tmp.path().join("wal-mt-main");
+        run_implicit_drop_after_cancelled_put(&wal_mt_main, "drop-mt-main", false).await;
+
+        let wal_mt_spawn = tmp.path().join("wal-mt-spawn");
+        tokio::spawn(async move {
+            run_implicit_drop_after_cancelled_put(&wal_mt_spawn, "drop-mt-spawn", false).await;
+        })
+        .await
+        .unwrap();
+    });
+
+    // Case B: Current-thread Tokio runtime.
+    let ct_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    ct_rt.block_on(async {
+        let wal_ct = tmp.path().join("wal-ct");
+        run_implicit_drop_after_cancelled_put(&wal_ct, "drop-ct", true).await;
+    });
+}
+
+fn list_meta_temp_files(dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.starts_with(".lance_wal_meta.tmp."))
+        .collect()
+}
+
+#[test]
+fn metadata_creation_is_atomic_and_never_leaves_empty_meta_file() {
+    const CHILD_ENV: &str = "TRACE_LANCE_META_SIGKILL_CHILD_ROOT";
+    if let Some(root) = std::env::var_os(CHILD_ENV) {
+        let root = std::path::PathBuf::from(root);
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "READY");
+        let _ = stdout.flush();
+        for i in 0..2000u32 {
+            let dir = root.join(format!("d-{i:04}"));
+            let _ = load_or_create_shard_meta(&dir, "meta-sigkill", "");
+        }
+        return;
+    }
+
+    let tmp = TempScratchDir::new("atomic-meta").unwrap();
+
+    // 1. Fresh creation leaves zero `.lance_wal_meta.tmp.*` files and writes a complete meta file.
+    let dir_a = tmp.path().join("fresh");
+    let first = load_or_create_shard_meta(&dir_a, "meta-src", "sub_ns").unwrap();
+    assert!(
+        list_meta_temp_files(&dir_a).is_empty(),
+        "leftover temp files after create: {:?}",
+        list_meta_temp_files(&dir_a)
+    );
+    let meta_path = dir_a.join(SHARD_META_FILENAME);
+    let original_bytes = fs::read(&meta_path).unwrap();
+    assert!(!original_bytes.is_empty());
+
+    // 2. Subsequent calls hit hard_link `AlreadyExists`, preserve original UUID/bytes,
+    //    and leave zero `.lance_wal_meta.tmp.*` files (both matching and mismatched inputs).
+    let second = load_or_create_shard_meta(&dir_a, "meta-src", "sub_ns").unwrap();
+    assert_eq!(second, first);
+    assert_eq!(fs::read(&meta_path).unwrap(), original_bytes);
+    assert!(list_meta_temp_files(&dir_a).is_empty());
+
+    assert!(matches!(
+        load_or_create_shard_meta(&dir_a, "wrong-src", "sub_ns").unwrap_err(),
+        LanceWalError::InvalidMeta(_)
+    ));
+    assert!(matches!(
+        load_or_create_shard_meta(&dir_a, "meta-src", "wrong_ns").unwrap_err(),
+        LanceWalError::InvalidMeta(_)
+    ));
+    assert_eq!(fs::read(&meta_path).unwrap(), original_bytes);
+    assert!(list_meta_temp_files(&dir_a).is_empty());
+
+    // 3. Synchronized concurrent `load_or_create_shard_meta` race elects one UUID and
+    //    leaves zero leftover temp files.
+    let dir_race = tmp.path().join("race");
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let d = dir_race.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            load_or_create_shard_meta(&d, "meta-race", "").unwrap()
+        }));
+    }
+    let elected: Vec<_> = handles
+        .into_iter()
+        .map(|h| h.join().expect("race thread panicked"))
+        .collect();
+    for m in &elected[1..] {
+        assert_eq!(m.shard_id, elected[0].shard_id);
+    }
+    assert!(list_meta_temp_files(&dir_race).is_empty());
+
+    // 4. Abandoned pre-link temp files (0-byte and partial) NEVER block `LanceWalWriter::open`.
+    let dir_abandoned = tmp.path().join("abandoned-tmp");
+    fs::create_dir_all(&dir_abandoned).unwrap();
+    fs::write(
+        dir_abandoned.join(".lance_wal_meta.tmp.99999.00000000000000000000000000000001"),
+        b"",
+    )
+    .unwrap();
+    fs::write(
+        dir_abandoned.join(".lance_wal_meta.tmp.99999.00000000000000000000000000000002"),
+        b"source_id=partial\n",
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut writer = LanceWalWriter::open(
+            &dir_abandoned,
+            "after-abandoned-tmp",
+            id_schema(),
+            LanceWalConfig::default(),
+        )
+        .await
+        .unwrap();
+        let r1 = writer.put_batch(make_id_batch(&[10, 20])).await.unwrap();
+        assert_eq!(r1.cumulative_rows, 2);
+        writer.close().await.unwrap();
+
+        let reader = LanceWalReader::open(&dir_abandoned).await.unwrap();
+        let replay = reader.replay_from(None).await.unwrap();
+        assert_eq!(replay.recovered_rows, 2);
+        assert_eq!(extract_ids(&replay.batches), vec![10, 20]);
+    });
+
+    // 5. Real OS `SIGKILL` stress loop during rapid metadata creation:
+    //    no `lance_wal_meta.txt` is ever 0-byte or partial, and every directory
+    //    (including the killed frontier) opens cleanly afterwards.
+    let exe = std::env::current_exe().expect("current test executable");
+    let mut total_dirs_checked = 0usize;
+    let mut last_frontier_dir = None;
+    for iter in 0..8u64 {
+        let iter_root = tmp.path().join(format!("sigkill-iter-{iter}"));
+        fs::create_dir_all(&iter_root).unwrap();
+
+        let mut child = Command::new(&exe)
+            .args([
+                "--exact",
+                "metadata_creation_is_atomic_and_never_leaves_empty_meta_file",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, &iter_root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn meta SIGKILL child");
+
+        let stdout = child.stdout.take().expect("child stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut ready = false;
+        let mut line = String::new();
+        while reader.read_line(&mut line).expect("read child stdout") > 0 {
+            if line.trim() == "READY" {
+                ready = true;
+                break;
+            }
+            line.clear();
+        }
+        assert!(ready, "child exited without printing READY");
+
+        thread::sleep(Duration::from_micros(400 + iter * 250));
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let mut dirs: Vec<_> = fs::read_dir(&iter_root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        if let Some(frontier) = dirs.last() {
+            last_frontier_dir = Some(frontier.clone());
+        }
+
+        for d in dirs {
+            total_dirs_checked += 1;
+            let mp = d.join(SHARD_META_FILENAME);
+            if mp.exists() {
+                let len = fs::metadata(&mp).unwrap().len();
+                assert!(
+                    len > 0,
+                    "SIGKILL left a 0-byte {}!",
+                    mp.display()
+                );
+                let parsed = load_shard_meta(&d).expect("existing meta after SIGKILL must be valid");
+                assert_eq!(parsed.source_id, "meta-sigkill");
+            }
+            // Every directory—published or interrupted pre-link—must resolve cleanly.
+            let resolved = load_or_create_shard_meta(&d, "meta-sigkill", "").unwrap();
+            assert_eq!(resolved.source_id, "meta-sigkill");
+        }
+    }
+    assert!(
+        total_dirs_checked > 0,
+        "expected SIGKILL child to touch at least one directory"
+    );
+
+    if let Some(frontier) = last_frontier_dir {
+        rt.block_on(async {
+            let mut w = LanceWalWriter::open(
+                &frontier,
+                "meta-sigkill",
+                id_schema(),
+                LanceWalConfig::default(),
+            )
+            .await
+            .unwrap();
+            let r = w.put_batch(make_id_batch(&[7, 8])).await.unwrap();
+            assert_eq!(r.cumulative_rows, 2);
+            w.close().await.unwrap();
+        });
+    }
 }

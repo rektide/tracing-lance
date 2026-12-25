@@ -409,10 +409,12 @@ pub fn load_shard_meta(dir: &Path) -> Result<LanceShardMeta, LanceWalError> {
 /// Resolve or create the persisted shard identity stored under
 /// `<dir>/lance_wal_meta.txt`.
 ///
-/// Publishes initial metadata exclusively via `create_new(true)` so an existing
-/// shard identity is never silently overwritten. If metadata already exists,
-/// verifies that both `source_id` and `dir_id` match the persisted shard so
-/// unrelated streams cannot silently share one WAL directory.
+/// Publishes initial metadata atomically and without overwrite via sibling temp
+/// file + `sync_data` + `hard_link` so a crash (`SIGKILL`) at any point never
+/// leaves a 0-byte or partial `lance_wal_meta.txt`, and an existing shard
+/// identity is never replaced. If metadata already exists, verifies that both
+/// `source_id` and `dir_id` match the persisted shard so unrelated streams
+/// cannot silently share one WAL directory.
 pub fn load_or_create_shard_meta(
     dir: &Path,
     source_id: &str,
@@ -422,25 +424,44 @@ pub fn load_or_create_shard_meta(
     fs::create_dir_all(dir)?;
     let meta_path = dir.join(SHARD_META_FILENAME);
 
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&meta_path)
-    {
-        Ok(mut file) => {
-            let meta = LanceShardMeta {
-                source_id: source_id.to_owned(),
-                shard_id: Uuid::new_v4(),
-                dir_id: dir_id.to_owned(),
-            };
-            let mut body = format!("source_id={}\nshard_id={}\n", meta.source_id, meta.shard_id);
-            if !meta.dir_id.is_empty() {
-                body.push_str(&format!("dir_id={}\n", meta.dir_id));
-            }
-            if let Err(err) = file.write_all(body.as_bytes()).and_then(|()| file.sync_data()) {
-                drop(file);
-                let _ = fs::remove_file(&meta_path);
-                return Err(LanceWalError::Io(err));
+    let meta = LanceShardMeta {
+        source_id: source_id.to_owned(),
+        shard_id: Uuid::new_v4(),
+        dir_id: dir_id.to_owned(),
+    };
+    let mut body = format!("source_id={}\nshard_id={}\n", meta.source_id, meta.shard_id);
+    if !meta.dir_id.is_empty() {
+        body.push_str(&format!("dir_id={}\n", meta.dir_id));
+    }
+
+    let tmp_name = format!(
+        ".lance_wal_meta.tmp.{}.{}",
+        std::process::id(),
+        Uuid::new_v4().simple(),
+    );
+    let tmp_path = dir.join(tmp_name);
+
+    let write_res = (|| -> io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_data()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(LanceWalError::Io(err));
+    }
+
+    let link_res = fs::hard_link(&tmp_path, &meta_path);
+    let _ = fs::remove_file(&tmp_path);
+
+    match link_res {
+        Ok(()) => {
+            if let Ok(dir_file) = fs::File::open(dir) {
+                let _ = dir_file.sync_all();
             }
             Ok(meta)
         }
