@@ -3,7 +3,7 @@
 
 use crate::error::LanceWalError;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fmt, fs,
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -140,6 +140,26 @@ pub(crate) fn validate_shard_meta_inputs(
     Ok(())
 }
 
+/// Validate a logical `capture_run_id` before persisting it into shard metadata
+/// or receipts.
+pub(crate) fn validate_capture_run_id(capture_run_id: &str) -> Result<(), LanceWalError> {
+    if capture_run_id.trim().is_empty() {
+        return Err(LanceWalError::InvalidConfig(
+            "capture_run_id must not be empty".into(),
+        ));
+    }
+    if capture_run_id.contains('\n')
+        || capture_run_id.contains('\r')
+        || capture_run_id.contains(' ')
+        || capture_run_id.contains('=')
+    {
+        return Err(LanceWalError::InvalidConfig(
+            "capture_run_id must not contain whitespace, newlines, or `=`".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Explicit durability guarantee actually provided by the underlying storage
 /// backend when a [`LanceWalReceipt`] is returned.
 ///
@@ -195,6 +215,7 @@ pub struct LanceWalReceipt {
     pub rows_in_entry: usize,
     pub cumulative_rows: u64,
     pub durability: DurabilityLevel,
+    pub capture_run_id: String,
 }
 
 impl LanceWalReceipt {
@@ -202,7 +223,7 @@ impl LanceWalReceipt {
     /// and diagnostics.
     pub fn to_kv_line(&self) -> String {
         format!(
-            "RECEIPT source_id={} shard_id={} epoch={} entry_seq={} rows_in_entry={} cumulative_rows={} durability={}",
+            "RECEIPT source_id={} shard_id={} epoch={} entry_seq={} rows_in_entry={} cumulative_rows={} durability={} capture_run_id={}",
             self.source_id,
             self.shard_id,
             self.epoch,
@@ -210,6 +231,7 @@ impl LanceWalReceipt {
             self.rows_in_entry,
             self.cumulative_rows,
             self.durability,
+            self.capture_run_id,
         )
     }
 
@@ -223,6 +245,7 @@ impl LanceWalReceipt {
         let mut rows_in_entry = None;
         let mut cumulative_rows = None;
         let mut durability = None;
+        let mut capture_run_id = None;
 
         for token in rest.split_whitespace() {
             let (k, v) = token.split_once('=')?;
@@ -234,18 +257,21 @@ impl LanceWalReceipt {
                 "rows_in_entry" => rows_in_entry = v.parse().ok(),
                 "cumulative_rows" => cumulative_rows = v.parse().ok(),
                 "durability" => durability = DurabilityLevel::from_label(v),
+                "capture_run_id" => capture_run_id = Some(v.to_owned()),
                 _ => {}
             }
         }
 
+        let epoch = epoch?;
         Some(Self {
             source_id: source_id?,
             shard_id: shard_id?,
-            epoch: epoch?,
+            epoch,
             entry_seq: entry_seq?,
             rows_in_entry: rows_in_entry?,
             cumulative_rows: cumulative_rows?,
             durability: durability?,
+            capture_run_id: capture_run_id.unwrap_or_else(|| format!("epoch-{epoch}")),
         })
     }
 }
@@ -352,6 +378,31 @@ pub struct LanceShardMeta {
     pub source_id: String,
     pub shard_id: Uuid,
     pub dir_id: String,
+    /// Mapping from writer epoch (1-based) to the logical `capture_run_id`
+    /// active during that epoch, persisted atomically on writer open.
+    pub epoch_runs: BTreeMap<u64, String>,
+}
+
+impl LanceShardMeta {
+    /// Resolve the logical `capture_run_id` for `epoch`, falling back to
+    /// `format!("epoch-{epoch}")` for pre-`epoch_runs` metadata files.
+    pub fn run_id_for_epoch(&self, epoch: u64) -> String {
+        self.epoch_runs
+            .get(&epoch)
+            .cloned()
+            .unwrap_or_else(|| format!("epoch-{epoch}"))
+    }
+
+    fn format_text(&self) -> String {
+        let mut body = format!("source_id={}\nshard_id={}\n", self.source_id, self.shard_id);
+        if !self.dir_id.is_empty() {
+            body.push_str(&format!("dir_id={}\n", self.dir_id));
+        }
+        for (epoch, run_id) in &self.epoch_runs {
+            body.push_str(&format!("epoch_run.{epoch}={run_id}\n"));
+        }
+        body
+    }
 }
 
 /// Load persisted shard identity from `<dir>/lance_wal_meta.txt`.
@@ -361,9 +412,11 @@ pub fn load_shard_meta(dir: &Path) -> Result<LanceShardMeta, LanceWalError> {
     let mut source_id = None;
     let mut shard_id = None;
     let mut dir_id = String::new();
+    let mut epoch_runs = BTreeMap::new();
     for line in text.lines() {
         if let Some((k, v)) = line.split_once('=') {
-            match k.trim() {
+            let key = k.trim();
+            match key {
                 "source_id" => {
                     let v = v.trim();
                     if !v.is_empty() {
@@ -381,7 +434,20 @@ pub fn load_shard_meta(dir: &Path) -> Result<LanceShardMeta, LanceWalError> {
                 "dir_id" => {
                     dir_id = v.trim().to_owned();
                 }
-                _ => {}
+                other => {
+                    if let Some(epoch_str) = other.strip_prefix("epoch_run.") {
+                        let epoch: u64 = epoch_str.parse().map_err(|e| {
+                            LanceWalError::InvalidMeta(format!(
+                                "invalid epoch_run key `{other}` in {}: {e}",
+                                meta_path.display()
+                            ))
+                        })?;
+                        let run_id = v.trim();
+                        if !run_id.is_empty() {
+                            epoch_runs.insert(epoch, run_id.to_owned());
+                        }
+                    }
+                }
             }
         }
     }
@@ -390,6 +456,7 @@ pub fn load_shard_meta(dir: &Path) -> Result<LanceShardMeta, LanceWalError> {
             source_id,
             shard_id,
             dir_id,
+            epoch_runs,
         }),
         (_, None) => Err(LanceWalError::InvalidMeta(format!(
             "missing shard_id in {}",
@@ -404,6 +471,24 @@ pub fn load_shard_meta(dir: &Path) -> Result<LanceShardMeta, LanceWalError> {
             meta_path.display()
         ))),
     }
+}
+
+/// Atomically persist an `(epoch, capture_run_id)` entry inside
+/// `<dir>/lance_wal_meta.txt` while holding `DirWriterLock`.
+pub(crate) fn record_epoch_run(
+    dir: &Path,
+    meta: &mut LanceShardMeta,
+    epoch: u64,
+    capture_run_id: &str,
+) -> Result<(), LanceWalError> {
+    validate_capture_run_id(capture_run_id)?;
+    meta.epoch_runs.insert(epoch, capture_run_id.to_owned());
+    let meta_path = dir.join(SHARD_META_FILENAME);
+    atomic_write_text(&meta_path, &meta.format_text())?;
+    if let Ok(dir_file) = fs::File::open(dir) {
+        let _ = dir_file.sync_all();
+    }
+    Ok(())
 }
 
 /// Resolve or create the persisted shard identity stored under
@@ -428,11 +513,9 @@ pub fn load_or_create_shard_meta(
         source_id: source_id.to_owned(),
         shard_id: Uuid::new_v4(),
         dir_id: dir_id.to_owned(),
+        epoch_runs: BTreeMap::new(),
     };
-    let mut body = format!("source_id={}\nshard_id={}\n", meta.source_id, meta.shard_id);
-    if !meta.dir_id.is_empty() {
-        body.push_str(&format!("dir_id={}\n", meta.dir_id));
-    }
+    let body = meta.format_text();
 
     let tmp_name = format!(
         ".lance_wal_meta.tmp.{}.{}",

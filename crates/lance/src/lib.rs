@@ -30,8 +30,8 @@ pub mod receipt;
 pub mod writer;
 
 pub use decode::{
-    DecodeError, NormalizedKind, NormalizedObservation, TypedValue, decode_batches,
-    try_decode_batches,
+    DecodeError, DecodedObservation, NormalizedKind, NormalizedObservation, TypedValue,
+    decode_batches, join_parent_in_run, try_decode_batches, verify_scoped_parent_links,
 };
 pub use error::LanceWalError;
 pub use reader::{LanceWalReader, ReplayBatch, ReplayEntry, strip_lance_internal_columns};

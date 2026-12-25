@@ -39,7 +39,8 @@ use trace_driver::{DriverHandle, ParkedWake};
 use trace_event::{ClockCalibration, EventSlot, NoClock};
 use trace_lance::{
     DurabilityLevel, LanceCheckpoint, LanceWalConfig, LanceWalReader, LanceWalReceipt,
-    LanceWalWriter, NormalizedKind, TypedValue, try_decode_batches,
+    LanceWalWriter, NormalizedKind, TypedValue, join_parent_in_run, try_decode_batches,
+    verify_scoped_parent_links,
 };
 use trace_lease::{Config as LeaseConfig, pool as lease_pool};
 use tracing::Dispatch;
@@ -49,6 +50,7 @@ const HELPER_DIR_ENV: &str = "TRACE_LANCE_HELPER_DIR";
 const HELPER_SOURCE_ENV: &str = "TRACE_LANCE_HELPER_SOURCE";
 const HELPER_CKPT_ENV: &str = "TRACE_LANCE_HELPER_CKPT";
 const HELPER_EXPECT_ENV: &str = "TRACE_LANCE_HELPER_EXPECT";
+const HELPER_RUN_LABEL_ENV: &str = "TRACE_LANCE_HELPER_RUN_LABEL";
 
 /// Isolated ~10-line `unsafe` helper strictly for sending real `SIGKILL` to a
 /// spawned child OS process during crash-and-replay qualification.
@@ -96,6 +98,10 @@ fn helper_subprocess_dispatch() {
     match mode.as_str() {
         "row-epoch1-burst" => run_row_writer_helper(&dir, &source_id, true),
         "row-epoch2" => run_row_writer_helper(&dir, &source_id, false),
+        "row-f6-restart" => {
+            let run_label = env::var(HELPER_RUN_LABEL_ENV).expect("HELPER_RUN_LABEL_ENV");
+            run_row_f6_restart_helper(&dir, &source_id, &run_label);
+        }
         "column-epoch1-burst" => run_column_writer_helper(&dir, &source_id, true),
         "column-epoch2" => run_column_writer_helper(&dir, &source_id, false),
         "replay-reader" => {
@@ -187,6 +193,73 @@ fn run_row_writer_helper(dir: &Path, source_id: &str, epoch1_then_burst: bool) {
         if let Some(w) = shared_writer.lock().unwrap().take() {
             rt.block_on(w.close()).expect("close Row LanceWalWriter");
         }
+    }
+}
+
+fn run_row_f6_restart_helper(dir: &Path, source_id: &str, run_label: &str) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    let known = standard_known_keys();
+    let schema = ArrowProcessor::new(&known, 16, |_| {}).schema().clone();
+    let writer = rt
+        .block_on(LanceWalWriter::open(
+            dir,
+            source_id,
+            schema,
+            LanceWalConfig::default(),
+        ))
+        .expect("open F6 Row LanceWalWriter");
+
+    let shared_writer = Arc::new(Mutex::new(Some(writer)));
+    let writer_sink = Arc::clone(&shared_writer);
+    let rt_handle = rt.handle().clone();
+    let last_receipt: Arc<Mutex<Option<LanceWalReceipt>>> = Arc::new(Mutex::new(None));
+    let receipt_sink = Arc::clone(&last_receipt);
+
+    let (pool, reader) = lease_pool::<EventSlot<TracingSite>>(LeaseConfig::fixed(8, 64, 8 * 1024));
+    let processor = ArrowProcessor::new(&known, 16, move |batch| {
+        let mut guard = writer_sink.lock().unwrap();
+        let w = guard.as_mut().expect("LanceWalWriter open");
+        let receipt = rt_handle
+            .block_on(w.put_batch(batch))
+            .expect("put F6 Row batch to Lance WAL");
+        *receipt_sink.lock().unwrap() = Some(receipt);
+    });
+    let driver = DriverHandle::spawn(reader, processor, ParkedWake::default(), 64);
+
+    let sub = RingweaveSubscriber::new(
+        Arc::clone(&pool),
+        NoClock,
+        RowDeliveryPolicy::Authoritative,
+    );
+    let drops = Arc::clone(sub.drops());
+    let dispatch = Dispatch::new(sub);
+
+    reset_thread_cursor();
+    tracing::dispatcher::with_default(&dispatch, || {
+        let req = tracing::info_span!(parent: None, "request", run = run_label);
+        tracing::error!(parent: &req, status = 503_u64, run = run_label);
+        drop(req);
+    });
+    reset_thread_cursor();
+
+    let _ = driver.flush();
+    assert_eq!(drops.total_dropped(), 0);
+    let receipt = last_receipt
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("F6 restart receipt");
+    assert_eq!(receipt.rows_in_entry, 3);
+    println!("{}", receipt.to_kv_line());
+    io::stdout().flush().unwrap();
+
+    let _ = driver.shutdown();
+    if let Some(w) = shared_writer.lock().unwrap().take() {
+        rt.block_on(w.close()).expect("close F6 Row LanceWalWriter");
     }
 }
 
@@ -986,4 +1059,243 @@ fn decoupled_batch_tap_isolates_lance_wal_receipts_from_50ms_stalled_optional() 
         snap.forwarded_batches,
         snap.dropped_batches
     );
+}
+
+// ---------------------------------------------------------------------------
+// F6: Run-scoped `(capture_run_id, stamp)` joins across restarts & writer epochs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn two_process_restarts_on_one_shard_resolve_unambiguous_scoped_parents() {
+    let tmp = TempScratchDir::new("f6-two-process-restarts").unwrap();
+    let wal_dir = tmp.path().join("wal");
+    let source_id = "f6-restart-stream";
+
+    let run_proc = |run_label: &str| -> LanceWalReceipt {
+        let out = spawn_helper_cmd("row-f6-restart", &wal_dir, source_id)
+            .env(HELPER_RUN_LABEL_ENV, run_label)
+            .output()
+            .expect("spawn row-f6-restart helper");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "row-f6-restart ({run_label}) failed: status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        );
+        stdout
+            .lines()
+            .find_map(LanceWalReceipt::from_kv_line)
+            .unwrap_or_else(|| panic!("missing RECEIPT line for {run_label}:\n{stdout}"))
+    };
+
+    let receipt1 = run_proc("run-1");
+    let receipt2 = run_proc("run-2");
+
+    assert_eq!(receipt1.shard_id, receipt2.shard_id);
+    assert_eq!(receipt1.epoch, 1);
+    assert_eq!(receipt2.epoch, 2);
+    assert_eq!(receipt1.cumulative_rows, 3);
+    assert_eq!(receipt2.cumulative_rows, 6);
+    assert!(!receipt1.capture_run_id.is_empty());
+    assert!(!receipt2.capture_run_id.is_empty());
+    assert_ne!(
+        receipt1.capture_run_id, receipt2.capture_run_id,
+        "independent process restarts must mint distinct capture_run_ids"
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let reader = rt.block_on(LanceWalReader::open(&wal_dir)).unwrap();
+    let report = rt.block_on(reader.replay_from(None)).unwrap();
+    assert_eq!(report.recovered_entries, 2);
+    assert_eq!(report.recovered_rows, 6);
+    assert_eq!(report.epochs_seen, vec![1, 2]);
+    assert_eq!(report.entries[0].capture_run_id, receipt1.capture_run_id);
+    assert_eq!(report.entries[1].capture_run_id, receipt2.capture_run_id);
+
+    // Flatten ALL batches from both processes into one `Vec<DecodedObservation>`.
+    let obs = try_decode_batches(&report.batches).expect("decode flattened F6 batches");
+    assert_eq!(obs.len(), 6);
+
+    let opens: Vec<_> = obs
+        .iter()
+        .filter(|o| o.kind == NormalizedKind::Open && o.name == "request")
+        .collect();
+    let errors: Vec<_> = obs
+        .iter()
+        .filter(|o| o.kind == NormalizedKind::Event)
+        .collect();
+    assert_eq!(opens.len(), 2);
+    assert_eq!(errors.len(), 2);
+
+    // Confirm both fresh OS processes emitted the EXACT same raw numeric stamp (reproducing F6)!
+    assert_eq!(
+        opens[0].stamp, opens[1].stamp,
+        "fresh processes should emit identical raw RingweaveSubscriber initial stamps"
+    );
+    assert_eq!(errors[0].related, opens[0].stamp);
+    assert_eq!(errors[1].related, opens[1].stamp);
+
+    // Scoped parent verification succeeds with zero ambiguity!
+    verify_scoped_parent_links(&obs).expect("all parent links must resolve uniquely within run");
+
+    for expected_run in ["run-1", "run-2"] {
+        let err = errors
+            .iter()
+            .copied()
+            .find(|e| e.field("run") == Some(&TypedValue::Str(expected_run.to_owned())))
+            .unwrap_or_else(|| panic!("missing error row for `{expected_run}`"));
+        let parents = join_parent_in_run(&obs, err);
+        assert_eq!(
+            parents.len(),
+            1,
+            "error for `{expected_run}` must join to EXACTLY ONE parent Open in its run"
+        );
+        assert_eq!(
+            parents[0].field("run"),
+            Some(&TypedValue::Str(expected_run.to_owned()))
+        );
+        assert_eq!(parents[0].capture_run_id, err.capture_run_id);
+    }
+}
+
+#[test]
+fn single_capture_across_writer_epoch_change_preserves_shared_run_scope() {
+    let tmp = TempScratchDir::new("f6-shared-run-across-epochs").unwrap();
+    let wal_dir = tmp.path().join("wal");
+    let source_id = "f6-shared-run-stream";
+    let shared_run_id = "cap-shared-1";
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let known = standard_known_keys();
+    let schema = ArrowProcessor::new(&known, 16, |_| {}).schema().clone();
+
+    let (pool, reader) = lease_pool::<EventSlot<TracingSite>>(LeaseConfig::fixed(8, 64, 8 * 1024));
+    let batches_out: Arc<Mutex<Vec<arrow_array::RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
+    let batches_sink = Arc::clone(&batches_out);
+    let processor = ArrowProcessor::new(&known, 16, move |batch| {
+        batches_sink.lock().unwrap().push(batch);
+    });
+    let driver = DriverHandle::spawn(reader, processor, ParkedWake::default(), 64);
+
+    let sub = RingweaveSubscriber::new(
+        Arc::clone(&pool),
+        NoClock,
+        RowDeliveryPolicy::Authoritative,
+    );
+    let drops = Arc::clone(sub.drops());
+    let dispatch = Dispatch::new(sub);
+
+    reset_thread_cursor();
+    // 1. Epoch 1: open span, flush Open batch, commit to Epoch 1 WAL, close writer.
+    let live_span = tracing::dispatcher::with_default(&dispatch, || {
+        tracing::info_span!(parent: None, "request", stage = "epoch1")
+    });
+    let _ = driver.flush();
+    let epoch1_batches: Vec<_> = batches_out.lock().unwrap().drain(..).collect();
+    assert_eq!(epoch1_batches.len(), 1);
+    assert_eq!(epoch1_batches[0].num_rows(), 1);
+
+    let receipt1 = {
+        let mut w1 = rt
+            .block_on(LanceWalWriter::open(
+                &wal_dir,
+                source_id,
+                schema.clone(),
+                LanceWalConfig::default().with_capture_run_id(shared_run_id),
+            ))
+            .unwrap();
+        assert_eq!(w1.epoch(), 1);
+        assert_eq!(w1.capture_run_id(), shared_run_id);
+        let r = rt.block_on(w1.put_batches(epoch1_batches)).unwrap();
+        rt.block_on(w1.close()).unwrap();
+        r
+    };
+    assert_eq!(receipt1.epoch, 1);
+    assert_eq!(receipt1.capture_run_id, shared_run_id);
+    assert_eq!(receipt1.cumulative_rows, 1);
+
+    // 2. Epoch 2 (same logical capture_run_id): emit Error(parent: &live_span) and Close(live_span).
+    tracing::dispatcher::with_default(&dispatch, || {
+        tracing::error!(parent: &live_span, status = 503_u64, stage = "epoch2");
+        drop(live_span);
+    });
+    reset_thread_cursor();
+    let _ = driver.flush();
+    let _ = driver.shutdown();
+    assert_eq!(drops.total_dropped(), 0);
+    drop(dispatch);
+
+    let epoch2_batches: Vec<_> = batches_out.lock().unwrap().drain(..).collect();
+    assert_eq!(epoch2_batches.len(), 1);
+    assert_eq!(epoch2_batches[0].num_rows(), 2);
+
+    let receipt2 = {
+        let mut w2 = rt
+            .block_on(LanceWalWriter::open(
+                &wal_dir,
+                source_id,
+                schema,
+                LanceWalConfig::default().with_capture_run_id(shared_run_id),
+            ))
+            .unwrap();
+        assert_eq!(w2.epoch(), 2);
+        assert_eq!(w2.capture_run_id(), shared_run_id);
+        let r = rt.block_on(w2.put_batches(epoch2_batches)).unwrap();
+        rt.block_on(w2.close()).unwrap();
+        r
+    };
+    assert_eq!(receipt2.epoch, 2);
+    assert_eq!(receipt2.capture_run_id, shared_run_id);
+    assert_eq!(receipt2.cumulative_rows, 3);
+
+    // 3. Independent replay across BOTH epochs joins Epoch-2 Error & Close unambiguously to Epoch-1 Open!
+    let wal_reader = rt.block_on(LanceWalReader::open(&wal_dir)).unwrap();
+    let report = rt.block_on(wal_reader.replay_from(None)).unwrap();
+    assert_eq!(report.recovered_entries, 2);
+    assert_eq!(report.recovered_rows, 3);
+    assert_eq!(report.epochs_seen, vec![1, 2]);
+    assert_eq!(report.entries[0].epoch, 1);
+    assert_eq!(report.entries[0].capture_run_id, shared_run_id);
+    assert_eq!(report.entries[1].epoch, 2);
+    assert_eq!(report.entries[1].capture_run_id, shared_run_id);
+
+    let obs = try_decode_batches(&report.batches).expect("decode shared-run multi-epoch batches");
+    assert_eq!(obs.len(), 3);
+    assert!(obs.iter().all(|o| o.capture_run_id == shared_run_id));
+    verify_scoped_parent_links(&obs)
+        .expect("Epoch-2 error and close must resolve unambiguously to Epoch-1 open under cap-shared-1");
+
+    let open = obs
+        .iter()
+        .find(|o| o.kind == NormalizedKind::Open)
+        .expect("Epoch-1 Open");
+    let err = obs
+        .iter()
+        .find(|o| o.kind == NormalizedKind::Event)
+        .expect("Epoch-2 Error");
+    let close = obs
+        .iter()
+        .find(|o| o.kind == NormalizedKind::Close)
+        .expect("Epoch-2 Close");
+
+    let err_parents = join_parent_in_run(&obs, err);
+    assert_eq!(err_parents.len(), 1);
+    assert_eq!(err_parents[0], open);
+    assert_eq!(
+        err_parents[0].field("stage"),
+        Some(&TypedValue::Str("epoch1".to_owned()))
+    );
+
+    let close_parents = join_parent_in_run(&obs, close);
+    assert_eq!(close_parents.len(), 1);
+    assert_eq!(close_parents[0], open);
 }

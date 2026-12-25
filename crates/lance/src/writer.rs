@@ -16,7 +16,8 @@ use crate::{
     reader::{scan_retained_wal_summary, scan_retained_wal_tail},
     receipt::{
         DirWriterLock, DurabilityLevel, LanceWalReceipt, dir_to_file_uri,
-        load_or_create_shard_meta, validate_shard_meta_inputs,
+        load_or_create_shard_meta, record_epoch_run, validate_capture_run_id,
+        validate_shard_meta_inputs,
     },
 };
 use arrow_array::RecordBatch;
@@ -57,6 +58,15 @@ pub struct LanceWalConfig {
     /// Periodic WAL flush ticker required by `lance 15.0.0` when
     /// `durable_write = true`.
     pub max_wal_flush_interval: Duration,
+    /// Logical capture run identifier scoping 64-bit `(stamp, related)` join
+    /// keys across process restarts and writer epochs.
+    ///
+    /// When empty (the default), [`LanceWalWriter::open`] uses any
+    /// `ringweave:capture_run_id` stamped on `schema.metadata()`, or mints a
+    /// fresh UUID v4 per open. Set explicitly via [`Self::with_capture_run_id`]
+    /// so one logical capture spanning multiple writer epochs shares the same
+    /// run scope.
+    pub capture_run_id: String,
 }
 
 impl Default for LanceWalConfig {
@@ -69,11 +79,19 @@ impl Default for LanceWalConfig {
             max_unflushed_memtable_bytes: 1024 * 1024 * 1024,
             max_wal_buffer_size: 1,
             max_wal_flush_interval: Duration::from_millis(5),
+            capture_run_id: String::new(),
         }
     }
 }
 
 impl LanceWalConfig {
+    /// Set an explicit logical `capture_run_id` for this writer epoch so a
+    /// single capture spanning multiple writer epochs shares one run scope.
+    pub fn with_capture_run_id(mut self, id: impl Into<String>) -> Self {
+        self.capture_run_id = id.into();
+        self
+    }
+
     /// Validate configuration invariants before opening a Lance `ShardWriter`.
     pub fn validate(&self) -> Result<(), LanceWalError> {
         if self.max_memtable_rows == 0 {
@@ -102,6 +120,9 @@ impl LanceWalConfig {
                 "max_wal_flush_interval must be non-zero".into(),
             ));
         }
+        if !self.capture_run_id.is_empty() {
+            validate_capture_run_id(&self.capture_run_id)?;
+        }
         Ok(())
     }
 }
@@ -125,6 +146,7 @@ pub struct LanceWalWriter {
     source_id: String,
     shard_id: Uuid,
     dir_id: String,
+    capture_run_id: String,
     enable_memtable: bool,
     durability: DurabilityLevel,
     writer: Option<ShardWriter>,
@@ -152,13 +174,25 @@ impl LanceWalWriter {
         opts.validate()?;
         let source_id = source_id.into();
         validate_shard_meta_inputs(&source_id, &opts.dir_id)?;
+        let capture_run_id = if !opts.capture_run_id.is_empty() {
+            opts.capture_run_id.clone()
+        } else if let Some(schema_run) = schema
+            .metadata()
+            .get(trace_arrow::CAPTURE_RUN_METADATA_KEY)
+            .filter(|s| !s.is_empty())
+        {
+            validate_capture_run_id(schema_run)?;
+            schema_run.clone()
+        } else {
+            Uuid::new_v4().to_string()
+        };
 
         // 1. Serialize local directory ownership before creating identity or
         //    scanning retained WAL entries.
         let dir_lock = DirWriterLock::acquire(dir)?;
 
         // 2. Load existing or exclusively create initial shard identity.
-        let meta = load_or_create_shard_meta(dir, &source_id, &opts.dir_id)?;
+        let mut meta = load_or_create_shard_meta(dir, &source_id, &opts.dir_id)?;
         let shard_id = meta.shard_id;
         let uri = dir_to_file_uri(dir)?;
 
@@ -191,12 +225,20 @@ impl LanceWalWriter {
             }
         };
 
+        // Record this epoch's logical `capture_run_id` atomically in
+        // `lance_wal_meta.txt` while holding `DirWriterLock`.
+        if let Err(err) = record_epoch_run(dir, &mut meta, writer.epoch(), &capture_run_id) {
+            let _ = writer.abort().await;
+            return Err(err);
+        }
+
         Ok(Self {
             dir: dir.to_path_buf(),
             uri,
             source_id: meta.source_id,
             shard_id,
             dir_id: opts.dir_id,
+            capture_run_id,
             enable_memtable: opts.enable_memtable,
             durability: DurabilityLevel::ProcessCrashAtomic,
             writer: Some(writer),
@@ -230,6 +272,10 @@ impl LanceWalWriter {
 
     pub fn dir_id(&self) -> &str {
         &self.dir_id
+    }
+
+    pub fn capture_run_id(&self) -> &str {
+        &self.capture_run_id
     }
 
     pub fn epoch(&self) -> u64 {
@@ -324,6 +370,7 @@ impl LanceWalWriter {
             rows_in_entry,
             cumulative_rows: self.cumulative_rows,
             durability: self.durability,
+            capture_run_id: self.capture_run_id.clone(),
         })
     }
 

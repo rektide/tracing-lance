@@ -13,7 +13,7 @@ use arrow_array::{
 };
 use arrow_schema::DataType;
 use std::fmt;
-use trace_arrow::{ExtraValueTag, decode_extra_row};
+use trace_arrow::{CAPTURE_RUN_METADATA_KEY, ExtraValueTag, decode_extra_row};
 
 /// Lifecycle / observation kind matching `trace_event::Kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -121,6 +121,7 @@ impl std::error::Error for DecodeError {}
 /// Arrow `RecordBatch`es.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NormalizedObservation {
+    pub capture_run_id: String,
     pub kind: NormalizedKind,
     pub level: u8,
     pub target: String,
@@ -128,6 +129,53 @@ pub struct NormalizedObservation {
     pub stamp: u64,
     pub related: u64,
     pub fields: Vec<(String, TypedValue)>,
+}
+
+/// Alias for [`NormalizedObservation`].
+pub type DecodedObservation = NormalizedObservation;
+
+/// Find all matching parent `Open` observations for `target` within the same
+/// logical capture run, joining strictly on
+/// `(o.capture_run_id, o.stamp) == (target.capture_run_id, target.related)`.
+///
+/// Returns an empty `Vec` when `target.related == 0` (root span / root event).
+pub fn join_parent_in_run<'a>(
+    obs: &'a [NormalizedObservation],
+    target: &NormalizedObservation,
+) -> Vec<&'a NormalizedObservation> {
+    if target.related == 0 {
+        return Vec::new();
+    }
+    obs.iter()
+        .filter(|o| {
+            o.kind == NormalizedKind::Open
+                && o.capture_run_id == target.capture_run_id
+                && o.stamp == target.related
+        })
+        .collect()
+}
+
+/// Verify that every observation with `related != 0` resolves to **exactly one**
+/// parent `Open` observation within its own `capture_run_id`.
+pub fn verify_scoped_parent_links(obs: &[NormalizedObservation]) -> Result<(), String> {
+    for (idx, item) in obs.iter().enumerate() {
+        if item.related == 0 {
+            continue;
+        }
+        let matches = join_parent_in_run(obs, item);
+        if matches.len() != 1 {
+            return Err(format!(
+                "observation #{idx} ({:?} {}::{} run=`{}` related={}) matched {} parent Open(s) in run",
+                item.kind,
+                item.target,
+                item.name,
+                item.capture_run_id,
+                item.related,
+                matches.len()
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl NormalizedObservation {
@@ -201,6 +249,11 @@ pub fn try_decode_batches(
     let mut out = Vec::new();
     for batch in batches {
         let schema = batch.schema();
+        let capture_run_id = schema
+            .metadata()
+            .get(CAPTURE_RUN_METADATA_KEY)
+            .cloned()
+            .unwrap_or_default();
         let stamps = batch
             .column_by_name("stamp")
             .ok_or(DecodeError::MissingColumn("stamp"))?
@@ -399,6 +452,7 @@ pub fn try_decode_batches(
             }
 
             out.push(NormalizedObservation {
+                capture_run_id: capture_run_id.clone(),
                 kind: NormalizedKind::try_from_u8(kinds.value(row))?,
                 level: levels.value(row),
                 target,

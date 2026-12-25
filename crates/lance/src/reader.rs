@@ -15,12 +15,18 @@ use crate::{
     },
 };
 use arrow_array::RecordBatch;
+use arrow_schema::Schema;
 use lance::dataset::mem_wal::{
     WalTailer,
     util::{parse_bit_reversed_filename, shard_wal_path},
 };
 use lance_io::object_store::ObjectStore;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use trace_arrow::CAPTURE_RUN_METADATA_KEY;
 use uuid::Uuid;
 
 /// Strip Lance `15.0.0` MemWAL internal system columns (such as `_tombstone`,
@@ -38,6 +44,33 @@ pub fn strip_lance_internal_columns(batch: RecordBatch) -> Result<RecordBatch, L
         .filter_map(|(i, f)| (f.name() != "_tombstone").then_some(i))
         .collect();
     batch.project(&keep).map_err(LanceWalError::Arrow)
+}
+
+/// Stamp `CAPTURE_RUN_METADATA_KEY` onto a `RecordBatch`'s Arrow schema
+/// metadata with zero data copy so flattened batch streams preserve run scope.
+fn attach_capture_run_metadata(
+    batch: RecordBatch,
+    capture_run_id: &str,
+) -> Result<RecordBatch, LanceWalError> {
+    let schema = batch.schema();
+    if schema
+        .metadata()
+        .get(CAPTURE_RUN_METADATA_KEY)
+        .map(String::as_str)
+        == Some(capture_run_id)
+    {
+        return Ok(batch);
+    }
+    let mut metadata = schema.metadata().clone();
+    metadata.insert(
+        CAPTURE_RUN_METADATA_KEY.to_owned(),
+        capture_run_id.to_owned(),
+    );
+    let new_schema = Arc::new(Schema::new_with_metadata(
+        schema.fields().clone(),
+        metadata,
+    ));
+    RecordBatch::try_new(new_schema, batch.columns().to_vec()).map_err(LanceWalError::Arrow)
 }
 
 fn slice_batches_from_row(batches: Vec<RecordBatch>, mut skip_rows: usize) -> Vec<RecordBatch> {
@@ -227,6 +260,7 @@ struct VerifiedReplay {
 pub struct ReplayEntry {
     pub epoch: u64,
     pub entry_seq: u64,
+    pub capture_run_id: String,
     pub batches: Vec<RecordBatch>,
 }
 
@@ -300,6 +334,7 @@ impl LanceWalReader {
                 source_id,
                 shard_id,
                 dir_id: dir_id.into(),
+                epoch_runs: BTreeMap::new(),
             },
         })
     }
@@ -413,6 +448,15 @@ impl LanceWalReader {
     ) -> Result<VerifiedReplay, LanceWalError> {
         let (tailer, listed_positions, highest_pos) =
             open_tailer_and_positions(&self.uri, &self.meta.dir_id, self.meta.shard_id).await?;
+
+        // Refresh persisted `epoch_runs` from disk when attached to a directory
+        // so a long-lived reader observes newly opened epochs' capture_run_ids.
+        let epoch_runs = match &self.dir {
+            Some(dir) => load_shard_meta(dir)
+                .map(|m| m.epoch_runs)
+                .unwrap_or_else(|_| self.meta.epoch_runs.clone()),
+            None => self.meta.epoch_runs.clone(),
+        };
 
         let (initial_seq, initial_row, prior_cumulative_rows) = match checkpoint {
             Some(ckpt) => {
@@ -577,9 +621,28 @@ impl LanceWalReader {
                 wal_entry.batches
             };
 
-            let batches = raw_batches
+            let stripped = raw_batches
                 .into_iter()
                 .map(strip_lance_internal_columns)
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let capture_run_id = epoch_runs
+                .get(&wal_entry.writer_epoch)
+                .cloned()
+                .or_else(|| {
+                    stripped.iter().find_map(|b| {
+                        b.schema()
+                            .metadata()
+                            .get(CAPTURE_RUN_METADATA_KEY)
+                            .filter(|s| !s.is_empty())
+                            .cloned()
+                    })
+                })
+                .unwrap_or_else(|| format!("epoch-{}", wal_entry.writer_epoch));
+
+            let batches = stripped
+                .into_iter()
+                .map(|b| attach_capture_run_metadata(b, &capture_run_id))
                 .collect::<Result<Vec<_>, _>>()?;
 
             let yielded_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
@@ -599,6 +662,7 @@ impl LanceWalReader {
             entries.push(ReplayEntry {
                 epoch: wal_entry.writer_epoch,
                 entry_seq: pos,
+                capture_run_id,
                 batches,
             });
             next_ckpt.last_entry_seq = pos;
