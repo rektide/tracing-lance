@@ -318,14 +318,32 @@ impl LanceWalWriter {
         &mut self,
         batch: &RecordBatch,
     ) -> Result<LanceWalReceipt, LanceWalError> {
+        self.put_detached_batches(std::slice::from_ref(batch)).await
+    }
+
+    /// Deep-copy a slice of `RecordBatch`es into standalone Arrow buffers via
+    /// [`trace_column::detach_record_batch`] and publish them together as a
+    /// single retained WAL entry.
+    ///
+    /// Severs all `trace_column::SoaTilePool` `TileGuard` pins before handing
+    /// the batches to Lance so grouped capped Column pools never stall when
+    /// `enable_memtable == true`.
+    pub async fn put_detached_batches(
+        &mut self,
+        batches: &[RecordBatch],
+    ) -> Result<LanceWalReceipt, LanceWalError> {
         if self.tainted {
             return Err(LanceWalError::Tainted);
         }
-        if batch.num_rows() == 0 {
+        let rows_in_entry: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        if rows_in_entry == 0 {
             return Err(LanceWalError::EmptyBatch);
         }
-        let detached = trace_column::detach_record_batch(batch);
-        self.put_batches(vec![detached]).await
+        let detached: Vec<RecordBatch> = batches
+            .iter()
+            .map(trace_column::detach_record_batch)
+            .collect();
+        self.put_batches(detached).await
     }
 
     /// Publish one or more `RecordBatch`es in a single `ShardWriter::put(...)`

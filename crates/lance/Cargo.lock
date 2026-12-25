@@ -4909,6 +4909,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-data",
+ "arrow-ipc",
  "arrow-schema",
  "lance",
  "lance-io",
@@ -4918,10 +4919,12 @@ dependencies = [
  "trace-capture",
  "trace-clock-rdtsc",
  "trace-column",
+ "trace-cpu-hint",
  "trace-driver",
  "trace-event",
  "trace-lease",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

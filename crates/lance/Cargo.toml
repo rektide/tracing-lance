@@ -20,10 +20,13 @@ trace-arrow = { path = "../arrow" }
 trace-column = { path = "../column" }
 
 [dev-dependencies]
+arrow-ipc = "=59.3.3"
 libc = "=0.2.192"
 tracing = { version = "=0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["registry"] }
 trace-capture = { path = "../capture" }
 trace-clock-rdtsc = { path = "../clock-rdtsc" }
+trace-cpu-hint = { path = "../cpu-hint" }
 trace-driver = { path = "../driver" }
 trace-event = { path = "../event" }
 trace-lease = { path = "../lease" }
