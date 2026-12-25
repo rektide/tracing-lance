@@ -12,10 +12,10 @@
 //! without an active thread-local `compio` binding, emissions do **not** drop
 //! silently: [`ZonalEmitSink::missing_local_binding_drops`] and
 //! [`DropStats::closed`] are both incremented, and [`ZonalEmitSink::try_emit_local`]
-//! returns `Err(MissingLocalBinding)`.
+//! returns `Err(LocalEmitError::MissingBinding)`.
 
 #[cfg(feature = "compio")]
-use crate::compio_core::CompioLocalEndpoint;
+use crate::compio_core::{CompioLocalEndpoint, LocalAdmitPath};
 use crate::zonal::{ZonalCursor, ZonalPool};
 use std::{
     cell::{Cell, RefCell},
@@ -54,18 +54,54 @@ thread_local! {
     static REMOTE_POOL_EMITS: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Error returned when a local-only emit is attempted on a thread that has no
-/// active thread-local `compio` `LocalBypass` binding.
+/// Explicit disposition returned by direct local emit attempts
+/// (`LocalBypass::try_push`, `CompioLocalEndpoint::emit_local`, and
+/// [`ZonalEmitSink::try_emit_local`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalEmitError {
+    /// No thread-local `compio` `LocalBypass` sink is bound on this thread.
+    MissingBinding,
+    /// Both the local bypass ring and any fallback mailbox are currently full or busy.
+    Full,
+    /// The local bypass or fallback mailbox has been closed.
+    Closed,
+    /// The record's spill payload exceeds the configured spill capacity.
+    SpillTooLarge,
+}
+
+impl fmt::Display for LocalEmitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingBinding => {
+                f.write_str("no thread-local compio LocalBypass sink is bound on this thread")
+            }
+            Self::Full => f.write_str("local compio bypass and fallback mailbox are full"),
+            Self::Closed => f.write_str("local compio bypass endpoint is closed"),
+            Self::SpillTooLarge => f.write_str("record spill payload exceeds configured capacity"),
+        }
+    }
+}
+
+impl std::error::Error for LocalEmitError {}
+
+/// Legacy unit error marker for a missing thread-local `compio` binding;
+/// converts directly into [`LocalEmitError::MissingBinding`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MissingLocalBinding;
 
 impl fmt::Display for MissingLocalBinding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("no thread-local compio LocalBypass sink is bound on this thread")
+        LocalEmitError::MissingBinding.fmt(f)
     }
 }
 
 impl std::error::Error for MissingLocalBinding {}
+
+impl From<MissingLocalBinding> for LocalEmitError {
+    fn from(_: MissingLocalBinding) -> Self {
+        Self::MissingBinding
+    }
+}
 
 /// Scoped RAII guard installing a `!Send` thread-local `compio` `LocalBypass`
 /// sink on the current OS thread.
@@ -154,7 +190,7 @@ impl ZonalEmitSink {
     ///
     /// Emitting on a thread without an active binding increments
     /// [`Self::missing_local_binding_drops`] and `drops().record(Refusal::Closed)`
-    /// (or returns `Err(MissingLocalBinding)` from [`Self::try_emit_local`]).
+    /// (or returns `Err(LocalEmitError::MissingBinding)` from [`Self::try_emit_local`]).
     pub fn local_only() -> Self {
         Self {
             zonal_pool: None,
@@ -165,32 +201,42 @@ impl ZonalEmitSink {
     }
 
     /// Directly attempt to emit a slot to the current thread's bound local
-    /// `compio` endpoint, returning `Err(MissingLocalBinding)` — and recording
-    /// the drop in both [`Self::missing_local_binding_drops`] and `drops()` —
-    /// when no local binding is active on this thread.
+    /// `compio` endpoint, returning an explicit [`LocalEmitError`] disposition
+    /// (`MissingBinding`, `Full`, `Closed`, or `SpillTooLarge`) and recording
+    /// every refusal into `drops()` **exactly once** (and never returning
+    /// `Ok(())` when the slot was refused).
     #[inline]
     pub fn try_emit_local(
         &self,
         slot: EventSlot<TracingSite>,
         spill: &[u8],
-    ) -> Result<(), MissingLocalBinding> {
+    ) -> Result<(), LocalEmitError> {
         #[cfg(feature = "compio")]
         if HAS_COMPIO_SINK.with(Cell::get) {
             let res = COMPIO_SINK
-                .with_borrow(|opt| opt.as_ref().map(|ep| ep.emit_local(slot, spill)));
-            if let Some(r) = res {
-                LOCAL_BYPASS_EMITS.with(|c| c.set(c.get().wrapping_add(1)));
-                if let Err(reason) = r {
-                    self.drops.record(reason);
-                }
-                return Ok(());
+                .with_borrow(|opt| opt.as_ref().map(|ep| ep.emit_local_classified(slot, spill)));
+            if let Some(outcome) = res {
+                return match outcome {
+                    Ok(LocalAdmitPath::LocalBypass) => {
+                        LOCAL_BYPASS_EMITS.with(|c| c.set(c.get().wrapping_add(1)));
+                        Ok(())
+                    }
+                    Ok(LocalAdmitPath::RemoteMailbox) => {
+                        REMOTE_POOL_EMITS.with(|c| c.set(c.get().wrapping_add(1)));
+                        Ok(())
+                    }
+                    Err((err, refusal)) => {
+                        self.drops.record(refusal);
+                        Err(err)
+                    }
+                };
             }
         }
         #[cfg(not(feature = "compio"))]
         let _ = (slot, spill);
 
         self.record_missing_local_binding();
-        Err(MissingLocalBinding)
+        Err(LocalEmitError::MissingBinding)
     }
 
     #[cold]
@@ -235,11 +281,18 @@ impl EmitSink for ZonalEmitSink {
         #[cfg(feature = "compio")]
         if HAS_COMPIO_SINK.with(Cell::get) {
             let res = COMPIO_SINK
-                .with_borrow(|opt| opt.as_ref().map(|ep| ep.emit_local(slot, spill)));
-            if let Some(r) = res {
-                LOCAL_BYPASS_EMITS.with(|c| c.set(c.get().wrapping_add(1)));
-                if let Err(reason) = r {
-                    self.drops.record(reason);
+                .with_borrow(|opt| opt.as_ref().map(|ep| ep.emit_local_classified(slot, spill)));
+            if let Some(outcome) = res {
+                match outcome {
+                    Ok(LocalAdmitPath::LocalBypass) => {
+                        LOCAL_BYPASS_EMITS.with(|c| c.set(c.get().wrapping_add(1)));
+                    }
+                    Ok(LocalAdmitPath::RemoteMailbox) => {
+                        REMOTE_POOL_EMITS.with(|c| c.set(c.get().wrapping_add(1)));
+                    }
+                    Err((_, refusal)) => {
+                        self.drops.record(refusal);
+                    }
                 }
                 return;
             }
@@ -512,7 +565,10 @@ mod tests {
             count: 0,
             _pad: [0; 7],
         };
-        assert_eq!(sink.try_emit_local(slot, &[]), Err(MissingLocalBinding));
+        assert_eq!(
+            sink.try_emit_local(slot, &[]),
+            Err(LocalEmitError::MissingBinding)
+        );
         assert_eq!(sink.missing_local_binding_drops(), 1);
         assert_eq!(sink.drops().closed.load(Ordering::Relaxed), 1);
         assert_eq!(sink.drops().total_dropped(), 1);

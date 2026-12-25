@@ -4,9 +4,11 @@
 use arrow_array::{
     Array, DictionaryArray, StringArray, UInt8Array, UInt64Array, types::UInt16Type,
 };
+use compio::buf::BufResult;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    io,
     path::{Path, PathBuf},
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
@@ -16,12 +18,13 @@ use std::{
 use trace_arrow::{ExtraValueTag, KnownKey, decode_extra_row};
 use trace_capture::{DeliveryPolicy, EmitSink, RingweaveSubscriber, TracingSite};
 use trace_event::{EventSlot, Kind, NoClock};
-use trace_lease::Config;
+use trace_lease::{Config, Cursor, Refusal};
 use trace_topology::{
-    CompioArrowWalProcessor, LocalWalQueue, MissingLocalBinding, PollBudget, ZonalEmitSink,
-    ZonalTracingLayer, ZonalTracingSubscriber, create_compio_runtime, enter_compio_local_sink,
-    is_compio_local_sink_bound, new_compio_core, read_compio_arrow_wal, reset_thread_state,
-    run_compio_drain_loop, verify_wal_file, yield_now,
+    CompioArrowWalProcessor, CompioFlushError, CompioWalWriter, LocalEmitError, LocalWalQueue,
+    PollBudget, ZonalEmitSink, ZonalTracingLayer, ZonalTracingSubscriber, create_compio_runtime,
+    enter_compio_local_sink, is_compio_local_sink_bound, new_compio_core, read_compio_arrow_wal,
+    reset_thread_state, run_compio_drain_loop, run_compio_drain_loop_with_writer, verify_wal_file,
+    yield_now,
 };
 use tracing_subscriber::prelude::*;
 
@@ -198,7 +201,8 @@ fn compio_local_bypass_and_remote_mailbox_roundtrip_decoded_arrow_batches() {
             h.join().expect("remote emitter thread panicked");
         }
 
-        bundle.control.flush().await;
+        let flushed_rows = bundle.control.flush().await.expect("flush ok");
+        assert_eq!(flushed_rows, expected_total_rows);
         bundle.control.request_stop();
 
         let (finished_proc, stats) = drain_task.await.expect("join drain").expect("drain ok");
@@ -405,7 +409,7 @@ fn local_only_sink_without_binding_reports_explicit_error_and_counts_drop() {
     reset_thread_state();
     assert!(!is_compio_local_sink_bound());
 
-    // 1. Direct try_emit_local returns Err(MissingLocalBinding) and accounts drops.
+    // 1. Direct try_emit_local returns Err(LocalEmitError::MissingBinding) and accounts drops.
     let sink = ZonalEmitSink::local_only();
     let slot = EventSlot {
         site: TracingSite(trace_capture::follows_from_metadata()),
@@ -424,7 +428,10 @@ fn local_only_sink_without_binding_reports_explicit_error_and_counts_drop() {
         count: 0,
         _pad: [0; 7],
     };
-    assert_eq!(sink.try_emit_local(slot, &[]), Err(MissingLocalBinding));
+    assert_eq!(
+        sink.try_emit_local(slot, &[]),
+        Err(LocalEmitError::MissingBinding)
+    );
     assert_eq!(sink.missing_local_binding_drops(), 1);
     assert_eq!(sink.drops().closed.load(Ordering::Relaxed), 1);
     assert_eq!(sink.drops().total_dropped(), 1);
@@ -458,7 +465,7 @@ fn local_only_sink_without_binding_reports_explicit_error_and_counts_drop() {
     assert_eq!(layer_drops.total_dropped(), 5);
 
     // 4. Binding a thread-local CompioLocalSinkGuard makes try_emit_local succeed,
-    //    and dropping the guard restores explicit MissingLocalBinding errors.
+    //    and dropping the guard restores explicit LocalEmitError::MissingBinding errors.
     let bundle = new_compio_core::<EventSlot<TracingSite>>(64, 4096, Config::fixed(2, 16, 256));
     {
         let _guard = enter_compio_local_sink(bundle.local_endpoint.clone());
@@ -468,8 +475,408 @@ fn local_only_sink_without_binding_reports_explicit_error_and_counts_drop() {
         assert_eq!(bundle.local_endpoint.local_bypass().pending_len(), 1);
     }
     assert!(!is_compio_local_sink_bound());
-    assert_eq!(sink.try_emit_local(slot, &[]), Err(MissingLocalBinding));
+    assert_eq!(
+        sink.try_emit_local(slot, &[]),
+        Err(LocalEmitError::MissingBinding)
+    );
     assert_eq!(sink.missing_local_binding_drops(), 2);
     assert_eq!(sink.drops().total_dropped(), 2);
     reset_thread_state();
+}
+
+fn make_test_slot(stamp: u64) -> EventSlot<TracingSite> {
+    EventSlot {
+        site: TracingSite(trace_capture::follows_from_metadata()),
+        timestamp: 0,
+        stamp,
+        related: 0,
+        v0: 0,
+        v1: 0,
+        spill_bytes: 0,
+        spill_fields: 0,
+        kind: Kind::Event,
+        idx0: 0,
+        tag0: trace_event::ScalarTag::Empty,
+        idx1: 0,
+        tag1: trace_event::ScalarTag::Empty,
+        count: 0,
+        _pad: [0; 7],
+    }
+}
+
+#[test]
+fn try_emit_local_distinguishes_admitted_missing_full_and_closed_matching_ipc() {
+    reset_thread_state();
+    assert!(!is_compio_local_sink_bound());
+
+    let temp = TempTestDir::new("z5-local-emit-dispositions");
+    let wal_path = temp.path().join("z5_dispositions.rwal");
+    let (rt, driver_type) = create_compio_runtime().expect("create compio runtime");
+    let wal_path_run = wal_path.clone();
+
+    let admitted_stamps: Vec<u64> = rt.block_on(async move {
+        let sink = ZonalEmitSink::local_only();
+
+        // 1. Unbound -> MissingBinding, refusal counted exactly once.
+        assert_eq!(
+            sink.try_emit_local(make_test_slot(100), &[]),
+            Err(LocalEmitError::MissingBinding)
+        );
+        assert_eq!(sink.missing_local_binding_drops(), 1);
+        assert_eq!(sink.drops().closed.load(Ordering::Relaxed), 1);
+        assert_eq!(sink.drops().total_dropped(), 1);
+
+        // 2. Bound with capacity-1 local ring + capacity-1 remote mailbox (drain loop not started yet).
+        let bundle =
+            new_compio_core::<EventSlot<TracingSite>>(1, 64, Config::fixed(1, 1, 64));
+        let _sink_guard = enter_compio_local_sink(bundle.local_endpoint.clone());
+
+        let mut admitted = Vec::new();
+
+        // Oversized spill (> 64 bytes) -> SpillTooLarge, counted exactly once.
+        let oversized = [0xABu8; 65];
+        assert_eq!(
+            sink.try_emit_local(make_test_slot(1000), &oversized),
+            Err(LocalEmitError::SpillTooLarge)
+        );
+        assert_eq!(sink.drops().spill_too_large.load(Ordering::Relaxed), 1);
+        assert_eq!(sink.drops().total_dropped(), 2);
+
+        // 1st try_emit_local -> Ok(()) (fills the 1-slot local bypass ring).
+        assert_eq!(sink.try_emit_local(make_test_slot(101), &[]), Ok(()));
+        admitted.push(101);
+        assert_eq!(sink.local_bypass_emits(), 1);
+        assert_eq!(sink.remote_pool_emits(), 0);
+        assert_eq!(sink.drops().total_dropped(), 2);
+
+        // 2nd try_emit_local -> Ok(()) (local full -> fills the 1-slot remote mailbox).
+        assert_eq!(sink.try_emit_local(make_test_slot(102), &[]), Ok(()));
+        admitted.push(102);
+        assert_eq!(sink.local_bypass_emits(), 1);
+        assert_eq!(sink.remote_pool_emits(), 1);
+        assert_eq!(sink.drops().total_dropped(), 2);
+
+        // 3rd try_emit_local -> Err(LocalEmitError::Full) (NEVER Ok(())!), refusal counted once.
+        assert_eq!(
+            sink.try_emit_local(make_test_slot(103), &[]),
+            Err(LocalEmitError::Full)
+        );
+        assert_eq!(sink.local_bypass_emits(), 1);
+        assert_eq!(sink.remote_pool_emits(), 1);
+        let full_drops = sink.drops().no_grant.load(Ordering::Relaxed)
+            + sink.drops().busy.load(Ordering::Relaxed);
+        assert_eq!(full_drops, 1);
+        assert_eq!(sink.drops().total_dropped(), 3);
+
+        // 3. Run drain loop, flush, and stop.
+        let wal_queue = Rc::new(RefCell::new(LocalWalQueue::new(4, 16 * 1024, 4096)));
+        let proc = CompioArrowWalProcessor::new(&[], 16, wal_queue.clone(), false);
+        let local_for_drain = bundle.local_endpoint.local_bypass().clone();
+        let ctrl = bundle.control.clone();
+        let reader = bundle.reader;
+
+        let drain_task = compio::runtime::spawn(async move {
+            run_compio_drain_loop(
+                driver_type,
+                local_for_drain,
+                reader,
+                proc,
+                wal_queue,
+                &wal_path_run,
+                PollBudget::default(),
+                ctrl,
+            )
+            .await
+        });
+
+        let covered = bundle
+            .control
+            .request_flush()
+            .await
+            .expect("flush should cover the 2 admitted rows");
+        assert_eq!(covered, 2);
+
+        bundle.control.request_stop();
+        let (finished_proc, stats) = drain_task.await.expect("join drain").expect("drain ok");
+        assert_eq!(stats.local_rows, 1);
+        assert_eq!(stats.remote_rows, 1);
+        assert_eq!(finished_proc.rows_encoded(), 2);
+
+        // 4. After stop -> 4th try_emit_local returns Err(LocalEmitError::Closed), counted once.
+        assert_eq!(
+            sink.try_emit_local(make_test_slot(104), &[]),
+            Err(LocalEmitError::Closed)
+        );
+        assert_eq!(sink.drops().closed.load(Ordering::Relaxed), 2);
+        assert_eq!(sink.drops().total_dropped(), 4);
+        assert_eq!(bundle.local_endpoint.local_bypass().pending_len(), 0);
+
+        admitted
+    });
+
+    reset_thread_state();
+
+    // 5. Decode Arrow IPC WAL and assert exact 1-to-1 match with admitted Ok(()) rows.
+    let decoded_batches =
+        read_compio_arrow_wal(&wal_path).expect("decode Arrow IPC WAL after Z5 run");
+    let mut decoded_stamps = Vec::new();
+    for batch in &decoded_batches {
+        let stamps = batch
+            .column_by_name("stamp")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            decoded_stamps.push(stamps.value(row));
+        }
+    }
+    decoded_stamps.sort_unstable();
+    assert_eq!(decoded_stamps, admitted_stamps);
+    assert_eq!(decoded_stamps.len(), 2);
+}
+
+struct FailingWalWriter {
+    error_message: &'static str,
+}
+
+impl CompioWalWriter for FailingWalWriter {
+    async fn write_frame_at(&mut self, buf: Vec<u8>, _offset: u64) -> BufResult<(), Vec<u8>> {
+        BufResult(
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, self.error_message)),
+            buf,
+        )
+    }
+
+    async fn sync_data(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    async fn close(self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn drain_loop_stop_and_io_failure_close_both_paths_and_resolve_flushes() {
+    reset_thread_state();
+    let temp = TempTestDir::new("z6-stop-and-io-failure");
+    let wal_path_a = temp.path().join("z6_normal_stop.rwal");
+    let dir_as_wal_path = temp.path().join("existing_dir_not_a_file");
+    std::fs::create_dir_all(&dir_as_wal_path).expect("create dir for EISDIR test");
+
+    let (rt, driver_type) = create_compio_runtime().expect("create compio runtime");
+    let wal_path_a_run = wal_path_a.clone();
+    let dir_as_wal_path_run = dir_as_wal_path.clone();
+
+    rt.block_on(async move {
+        // ---- Case A: Normal stop closes BOTH admission paths and resolves late flushes ----
+        {
+            let bundle =
+                new_compio_core::<EventSlot<TracingSite>>(8, 4096, Config::fixed(2, 8, 4096));
+            let wal_queue = Rc::new(RefCell::new(LocalWalQueue::new(4, 16 * 1024, 4096)));
+            let proc = CompioArrowWalProcessor::new(&[], 16, wal_queue.clone(), false);
+            let local_for_drain = bundle.local_endpoint.local_bypass().clone();
+            let ctrl = bundle.control.clone();
+            let reader = bundle.reader;
+
+            let drain_task = compio::runtime::spawn(async move {
+                run_compio_drain_loop(
+                    driver_type,
+                    local_for_drain,
+                    reader,
+                    proc,
+                    wal_queue,
+                    &wal_path_a_run,
+                    PollBudget::default(),
+                    ctrl,
+                )
+                .await
+            });
+
+            let sink = ZonalEmitSink::local_only();
+            let _guard = enter_compio_local_sink(bundle.local_endpoint.clone());
+
+            // Emit 1 local row and 1 remote row.
+            assert_eq!(sink.try_emit_local(make_test_slot(201), &[]), Ok(()));
+            let mut remote_cursor = Cursor::default();
+            bundle
+                .remote_mailbox
+                .try_emit(&mut remote_cursor, make_test_slot(202), &[])
+                .expect("remote row admitted before stop");
+
+            let covered = bundle
+                .control
+                .request_flush()
+                .await
+                .expect("flush before stop succeeds");
+            assert_eq!(covered, 2);
+
+            // Emit one more row, register a pending flush, and immediately request stop:
+            // the pending flush must resolve to the covered boundary (3), while any late
+            // flush after exit resolves immediately with Err(CompioFlushError::Stopped).
+            assert_eq!(sink.try_emit_local(make_test_slot(205), &[]), Ok(()));
+            let pending_at_stop = bundle.control.request_flush();
+            bundle.control.request_stop();
+            let (_finished_proc, stats) =
+                drain_task.await.expect("join drain").expect("drain stop ok");
+            assert_eq!(stats.local_rows, 2);
+            assert_eq!(stats.remote_rows, 1);
+            assert_eq!(pending_at_stop.await, Ok(3));
+
+            // Both admission paths MUST be closed after drain-loop exit.
+            assert!(bundle.local_endpoint.local_bypass().is_closed());
+            assert!(bundle.remote_mailbox.is_closed());
+            assert_eq!(
+                sink.try_emit_local(make_test_slot(203), &[]),
+                Err(LocalEmitError::Closed)
+            );
+            assert_eq!(bundle.local_endpoint.local_bypass().pending_len(), 0);
+            assert_eq!(
+                bundle
+                    .remote_mailbox
+                    .try_emit(&mut remote_cursor, make_test_slot(204), &[]),
+                Err(Refusal::Closed)
+            );
+
+            // Late flush MUST resolve immediately with Err(CompioFlushError::Stopped), never hang.
+            assert_eq!(
+                bundle.control.request_flush().await,
+                Err(CompioFlushError::Stopped)
+            );
+        }
+
+        // ---- Case B1: WAL write I/O failure mid-loop while a flush is pending ----
+        {
+            let bundle =
+                new_compio_core::<EventSlot<TracingSite>>(8, 4096, Config::fixed(2, 8, 4096));
+            let wal_queue = Rc::new(RefCell::new(LocalWalQueue::new(4, 16 * 1024, 4096)));
+            let proc = CompioArrowWalProcessor::new(&[], 16, wal_queue.clone(), false);
+            let local_for_drain = bundle.local_endpoint.local_bypass().clone();
+            let ctrl = bundle.control.clone();
+            let reader = bundle.reader;
+
+            let drain_task = compio::runtime::spawn(async move {
+                run_compio_drain_loop_with_writer(
+                    driver_type,
+                    local_for_drain,
+                    reader,
+                    proc,
+                    wal_queue,
+                    FailingWalWriter {
+                        error_message: "injected wal write failure",
+                    },
+                    PollBudget::default(),
+                    ctrl,
+                )
+                .await
+            });
+
+            // Let the drain loop start and reach its idle wait.
+            yield_now().await;
+
+            let sink = ZonalEmitSink::local_only();
+            let _guard = enter_compio_local_sink(bundle.local_endpoint.clone());
+            assert_eq!(sink.try_emit_local(make_test_slot(301), &[]), Ok(()));
+
+            // Register a pending flush BEFORE the failing WAL write executes.
+            let pending_flush = bundle.control.request_flush();
+
+            let drain_err = drain_task
+                .await
+                .expect("join drain")
+                .err()
+                .expect("drain loop must return the WAL I/O error");
+            assert_eq!(drain_err.kind(), io::ErrorKind::BrokenPipe);
+
+            // Both admission paths MUST be closed immediately on I/O failure.
+            assert!(bundle.local_endpoint.local_bypass().is_closed());
+            assert!(bundle.remote_mailbox.is_closed());
+            assert_eq!(
+                sink.try_emit_local(make_test_slot(302), &[]),
+                Err(LocalEmitError::Closed)
+            );
+            let mut remote_cursor = Cursor::default();
+            assert_eq!(
+                bundle
+                    .remote_mailbox
+                    .try_emit(&mut remote_cursor, make_test_slot(303), &[]),
+                Err(Refusal::Closed)
+            );
+
+            // Both the in-flight pending flush AND a late flush resolve with Err(Io(_)).
+            match pending_flush.await {
+                Err(CompioFlushError::Io(msg)) => {
+                    assert!(
+                        msg.contains("injected wal write failure"),
+                        "unexpected Io message: {msg}"
+                    );
+                }
+                other => panic!("expected pending flush Err(Io), got {other:?}"),
+            }
+            match bundle.control.request_flush().await {
+                Err(CompioFlushError::Io(msg)) => {
+                    assert!(
+                        msg.contains("injected wal write failure"),
+                        "unexpected late Io message: {msg}"
+                    );
+                }
+                other => panic!("expected late flush Err(Io), got {other:?}"),
+            }
+        }
+
+        // ---- Case B2: Real OS File::create I/O failure through run_compio_drain_loop ----
+        {
+            let bundle =
+                new_compio_core::<EventSlot<TracingSite>>(8, 4096, Config::fixed(2, 8, 4096));
+            let wal_queue = Rc::new(RefCell::new(LocalWalQueue::new(4, 16 * 1024, 4096)));
+            let proc = CompioArrowWalProcessor::new(&[], 16, wal_queue.clone(), false);
+            let local_for_drain = bundle.local_endpoint.local_bypass().clone();
+            let ctrl = bundle.control.clone();
+            let reader = bundle.reader;
+
+            let pending_flush = bundle.control.request_flush();
+            let drain_res = run_compio_drain_loop(
+                driver_type,
+                local_for_drain,
+                reader,
+                proc,
+                wal_queue,
+                &dir_as_wal_path_run,
+                PollBudget::default(),
+                ctrl,
+            )
+            .await;
+            assert!(drain_res.is_err(), "opening a directory as WAL must fail");
+
+            let sink = ZonalEmitSink::local_only();
+            let _guard = enter_compio_local_sink(bundle.local_endpoint.clone());
+            assert_eq!(
+                sink.try_emit_local(make_test_slot(401), &[]),
+                Err(LocalEmitError::Closed)
+            );
+            let mut remote_cursor = Cursor::default();
+            assert_eq!(
+                bundle
+                    .remote_mailbox
+                    .try_emit(&mut remote_cursor, make_test_slot(402), &[]),
+                Err(Refusal::Closed)
+            );
+            assert!(matches!(
+                pending_flush.await,
+                Err(CompioFlushError::Io(_))
+            ));
+            assert!(matches!(
+                bundle.control.request_flush().await,
+                Err(CompioFlushError::Io(_))
+            ));
+        }
+    });
+
+    reset_thread_state();
+
+    // Case A WAL must contain exactly the 3 rows emitted before stop.
+    let decoded_a = read_compio_arrow_wal(&wal_path_a).expect("decode Case A WAL");
+    let rows_a: usize = decoded_a.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(rows_a, 3);
 }

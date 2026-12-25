@@ -19,8 +19,8 @@
 //!    worker panic/stop propagation so flush/shutdown callers never hang.
 //! 4. [`frontend`] — Zero-copy-paste [`trace_capture::EmitSink`] integration
 //!    (`ZonalEmitSink`, `ZonalTracingSubscriber`, `ZonalTracingLayer`) with
-//!    explicit accounting (`MissingLocalBinding`, `missing_local_binding_drops`,
-//!    `DropStats`) when local-only mode runs without an active thread binding.
+//!    explicit dispositions and accounting (`LocalEmitError`,
+//!    `missing_local_binding_drops`, `DropStats`).
 //! 5. `compio_core` (`#[cfg(feature = "compio")]`) — Opt-in `!Send`
 //!    thread-per-core `compio` cooperative proactor adapter with 0-atomic
 //!    `LocalBypass<T>`, cross-core mailbox, reusable `IoBuf` framing, and real
@@ -42,7 +42,7 @@ pub use elastic::{
     ElasticConfig, ElasticZonePool, TopologyError, ZoneMetrics, ZoneMetricsSnapshot,
 };
 pub use frontend::{
-    MissingLocalBinding, ZonalEmitSink, ZonalTracingLayer, ZonalTracingSubscriber,
+    LocalEmitError, MissingLocalBinding, ZonalEmitSink, ZonalTracingLayer, ZonalTracingSubscriber,
     reset_thread_state,
 };
 pub use placement::{
@@ -55,9 +55,10 @@ pub use zonal::{ZonalCursor, ZonalPool, zonal_pool};
 #[cfg(feature = "compio")]
 pub use compio_core::{
     CompioArrowWalProcessor, CompioCoreBundle, CompioCoreControl, CompioCoreStats,
-    CompioLocalEndpoint, CompioRawWalProcessor, LocalBypass, LocalWalQueue, PollBudget,
-    WAL_FRAME_MAGIC, WAL_HEADER_LEN, create_compio_runtime, create_compio_runtime_with_diag,
-    new_compio_core, read_compio_arrow_wal, run_compio_drain_loop, verify_wal_file, yield_now,
+    CompioFlushError, CompioFlushFuture, CompioLocalEndpoint, CompioRawWalProcessor,
+    CompioWalWriter, LocalBypass, LocalWalQueue, PollBudget, WAL_FRAME_MAGIC, WAL_HEADER_LEN,
+    create_compio_runtime, create_compio_runtime_with_diag, new_compio_core, read_compio_arrow_wal,
+    run_compio_drain_loop, run_compio_drain_loop_with_writer, verify_wal_file, yield_now,
 };
 #[cfg(feature = "compio")]
 pub use frontend::{CompioLocalSinkGuard, enter_compio_local_sink, is_compio_local_sink_bound};
