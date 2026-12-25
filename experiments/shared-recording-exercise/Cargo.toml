@@ -14,11 +14,13 @@ tracing-subscriber = { version = "=0.3.24", default-features = false, features =
 
 trace-arrow = { path = "../../crates/arrow" }
 trace-capture = { path = "../../crates/capture" }
+trace-column = { path = "../../crates/column" }
+trace-cpu-hint = { path = "../../crates/cpu-hint" }
 trace-driver = { path = "../../crates/driver" }
 trace-event = { path = "../../crates/event" }
+trace-flight-recorder = { path = "../../crates/flight-recorder" }
 trace-lease = { path = "../../crates/lease" }
-per-cpu-soa-pipeline = { path = "../per-cpu-soa-pipeline" }
-zonal-compio-lanes = { path = "../zonal-compio-lanes" }
+trace-topology = { path = "../../crates/topology" }
 
 [profile.release]
 opt-level = 3

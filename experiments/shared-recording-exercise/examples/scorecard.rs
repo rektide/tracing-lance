@@ -1,6 +1,7 @@
-//! Runs all five shared adversarial recording exercises against both embedded
-//! assemblies (Row `crates/*` vs. Column `experiments/per-cpu-soa-pipeline`)
-//! and prints a Markdown scorecard.
+//! Runs all five shared adversarial recording exercises against both graduated
+//! workspace assemblies (Row `crates/*` vs. Column
+//! `crates/{column,flight-recorder,topology,cpu-hint}`) and prints a Markdown
+//! scorecard.
 
 #![deny(unsafe_code)]
 
@@ -42,7 +43,7 @@ fn main() {
     // --- Executive Summary Table ---
     println!("## Summary Matrix");
     println!();
-    println!("| Exercise / Contract | Row Assembly (`crates/*`) | Column Assembly (`per-cpu-soa-pipeline`) |");
+    println!("| Exercise / Contract | Row Assembly (`crates/*`) | Column Assembly (`crates/{{column,flight-recorder,topology}}`) |");
     println!("|---|---|---|");
     println!(
         "| **Ex1a** 4,080-row burst, 4 CPUs spread, reader stopped | {} ({}/4080, {} drops) | {} ({}/4080, {} drops; actual {} slots) |",
@@ -249,18 +250,18 @@ fn main() {
     .iter()
     .all(|c| c.triggers_fired == 2 && c.dropped_events == 0 && c.recycled_all);
     println!(
-        "| **Ex4d** `Capped(3)` write headroom + combined 3-tile recorder+tap control | N/A (Row copies out of transport pool) | Single-control: Default {} ({} drop) / `with_pool_write_headroom(1)` {} ({} drops, {} trigger); **Combined 3-tile (nothing / lease / cloned col)**: {} (all 3: `2` triggers, `0` drops, recycled) |",
+        "| **Ex4d** `Capped(3)` write headroom + combined 3-tile recorder+tap control | N/A (Row copies out of transport pool) | Single-control: `with_pool_write_headroom(0)` {} ({} drop) / Default (`min_write_headroom=1`) {} ({} drops, {} trigger); **Combined 3-tile (nothing / lease / cloned col)**: {} (all 3: `2` triggers, `0` drops, recycled) |",
         pass_fail(
-            sc.ex4.col_headroom_default.dropped_events == 0
-                && sc.ex4.col_headroom_default.error_exported
+            sc.ex4.col_headroom_unprotected.dropped_events == 0
+                && sc.ex4.col_headroom_unprotected.error_exported
         ),
-        sc.ex4.col_headroom_default.dropped_events,
+        sc.ex4.col_headroom_unprotected.dropped_events,
         pass_fail(
-            sc.ex4.col_headroom_protected.dropped_events == 0
-                && sc.ex4.col_headroom_protected.error_exported
+            sc.ex4.col_headroom_default_protected.dropped_events == 0
+                && sc.ex4.col_headroom_default_protected.error_exported
         ),
-        sc.ex4.col_headroom_protected.dropped_events,
-        sc.ex4.col_headroom_protected.triggers_fired,
+        sc.ex4.col_headroom_default_protected.dropped_events,
+        sc.ex4.col_headroom_default_protected.triggers_fired,
         pass_fail(combined_3_ok),
     );
     println!(
@@ -548,7 +549,7 @@ fn main() {
             m.total_ingested,
             m.exported_rows,
             m.quiet_sweep_tiles,
-            m.resolved_late_parent_tiles,
+            m.resolved_late_parent_units,
             m.has_open,
             m.has_error,
             m.has_close,
@@ -586,8 +587,8 @@ fn main() {
     println!("| Mode | Effective Pre-Window | Ingested / Emitted | Drops | Triggers | Evictions | Exported Rows | ERROR Exported | Recycled All |");
     println!("|---|---:|---:|---:|---:|---:|---:|---|---|");
     for h in [
-        &sc.ex4.col_headroom_default,
-        &sc.ex4.col_headroom_protected,
+        &sc.ex4.col_headroom_unprotected,
+        &sc.ex4.col_headroom_default_protected,
     ] {
         println!(
             "| {} | {} | {}/{} | {} | {} | {} | {} | {} | {} |",

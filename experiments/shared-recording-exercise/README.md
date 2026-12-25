@@ -1,12 +1,13 @@
 ---
 type: ExperimentReport
-title: "Shared Recording Exercise — Row vs. Column Scorecard (Post toolkit-review0 Hardening)"
-description: "Falsifiable, schema-neutral, producer-free recording harness comparing Row (crates/*) and Column (per-cpu-soa-pipeline) embedded assemblies across five adversarial ordinary-tracing workloads, including tightened Ex2/Ex4 controls, hardened symbolic completeness verification, and Exercise 5 post-producer-death independent decoding."
+title: "Shared Recording Exercise — Row vs. Column Scorecard (Graduated Workspace Crates)"
+description: "Falsifiable, schema-neutral, producer-free recording harness comparing graduated Row (crates/{lease,event,capture,arrow,driver,flight-recorder}) and Column (crates/{column,flight-recorder,topology,cpu-hint}) assemblies across five adversarial ordinary-tracing workloads, including barrier-verified Ex2/Ex4 controls, hardened symbolic completeness verification, and Exercise 5 post-producer-death independent decoding."
 resource: /experiments/shared-recording-exercise/README.md
 status: observed
 generated: { by: 'model:google/antigravity', at: 2026-12-23 }
-updated: 2026-12-24
+updated: 2026-12-25
 sources:
+  - { resource: 'agy://46fff74d-391b-44fa-b172-2c92bffe911b', title: 'B2 graduation repoint: switched shared-recording-exercise from experimental per-cpu-soa-pipeline and zonal-compio-lanes to graduated crates/{column,flight-recorder,topology,cpu-hint}, routed Row/Column flight recorders through RowFlightRecorder/ColumnFlightRecorder (with explicit with_pool_write_headroom(0) starvation control vs I2 default capped headroom), and replaced wall-clock timing-race assertions with barrier/counter checks' }
   - { resource: 'agy://54f93c04-a053-43e1-8751-ed7f398a7859', title: 'Built the shared-recording-exercise crate, common verification model, 4 adversarial exercises, release tests, and baseline scorecard' }
   - { resource: 'agy://369c01b8-b469-4d60-b78a-a0b75f00fbe2', title: 'Row Step 4 verification: added Ex3b uncapped mode + segment reuse, updated Ex3c decoded status assertion, added Ex4b max_batch_age=10ms idle-flush check, and recorded Row Before vs. After scorecard' }
   - { resource: 'agy://c16983fa-3651-4183-bec4-68e857fbc1db', title: 'Column Step 4 verification: updated Ex1b exact 4096-slot lazy-slot check, added Ex2 & Ex3b Column uncapped controls, updated Ex3c lossless extra fidelity check, added Ex4a trigger_pool_sweep, Ex4b max_tile_age=10ms, and Ex4d write-headroom controls, and recorded Column Before vs. After scorecard' }
@@ -25,9 +26,11 @@ sources:
   - { resource: /crates/arrow/src/lib.rs, title: 'Row ArrowProcessor self-contained extra Dictionary(UInt16, Utf8) + ExtraValueTag, decode_extra_row, and opt-in max_batch_age on_idle flushing' }
   - { resource: /crates/arrow/src/tap.rs, title: 'Seam #2 BatchTap / wrap_batch_tap zero-copy Arc<RecordBatch> optional consumer tap with headroom gating' }
   - { resource: /crates/driver/src/lib.rs, title: 'DriverHandle ParkedWake on_idle dispatch and error/shutdown propagation' }
-  - { resource: /experiments/per-cpu-soa-pipeline/src/soa_pool.rs, title: 'Column per-CPU SoaTilePool with caller-configured SoaColumnSpec promoted columns, unified flat typed extra (List<Struct<key_sym: Dictionary(UInt16, Utf8), val: Utf8, tag: UInt8>>), lazy CPU slots, exact CapacityMode::Capped / Uncapped, unwind-safe checkout, TileOriginMismatch origin binding, single-owner available_write_tiles, and headroom_batch_tap' }
-  - { resource: /experiments/per-cpu-soa-pipeline/src/frontends.rs, title: 'Column lossless typed-field mismatch routing into unified typed extra, compile-time ExtraPolicy (LosslessTypedExtra / DropUnknowns), and record_follows_from support' }
-  - { resource: /experiments/per-cpu-soa-pipeline/src/flight_recorder.rs, title: 'Column SoaFlightRecorder with opt-in with_pool_trigger_sweep, unresolved incident parent resolution across publication orders, with_max_tile_age, with_pool_write_headroom, and spawn' }
+  - { resource: /crates/column/src/pool.rs, title: 'Graduated Column per-CPU SoaTilePool with caller-configured SoaColumnSpec promoted columns, unified flat typed extra (List<Struct<key_sym: Dictionary(UInt16, Utf8), val: Utf8, tag: UInt8>>), lazy CPU slots, exact CapacityMode::Capped / Uncapped, unwind-safe checkout, TileOriginMismatch origin binding, and single-owner available_write_tiles' }
+  - { resource: /crates/column/src/frontends.rs, title: 'Graduated Column lossless typed-field mismatch routing into unified typed extra, compile-time ExtraPolicy / IntPolicy / BytesPolicy, and record_follows_from support' }
+  - { resource: /crates/flight-recorder/src/column.rs, title: 'Graduated ColumnFlightRecorder with I2 default capped write headroom (min_write_headroom=1), explicit with_pool_write_headroom(0) opt-out, with_pool_trigger_sweep, unresolved incident parent resolution across publication orders, with_max_tile_age, and spawn' }
+  - { resource: /crates/flight-recorder/src/row.rs, title: 'Graduated RowFlightRecorder with bounded circular history, strict max_spill_bytes enforcement, and shared TriggerPolicy/RetentionBudget' }
+  - { resource: /crates/topology/src/placement.rs, title: 'Graduated topology placement affinity/CPU probing (allowed_cpus, pin_current_thread) backed by trace-cpu-hint' }
 ---
 
 # Shared Recording Exercise — Row vs. Column Scorecard
@@ -36,8 +39,8 @@ An honest, falsifiable recording harness (`#![deny(unsafe_code)]`, offline-only)
 running the **exact same ordinary `tracing` workloads and strict completeness
 checks** against both embedded assemblies:
 
-1. **Row Assembly**: workspace [`crates/{lease,event,capture,arrow,driver}`](../../Cargo.toml)
-2. **Column Assembly**: [`experiments/per-cpu-soa-pipeline`](../per-cpu-soa-pipeline/README.md)
+1. **Row Assembly**: graduated workspace [`crates/{lease,event,capture,arrow,driver,flight-recorder}`](../../Cargo.toml)
+2. **Column Assembly**: graduated workspace [`crates/{column,flight-recorder,topology,cpu-hint}`](../../Cargo.toml)
 
 No shared internal batch type is forced and **no producer-side dictionaries are
 borrowed**. Each assembly emits its native Arrow `RecordBatch`es sharing the
@@ -61,25 +64,25 @@ ordered field occurrence vectors (`Vec<(String, TypedValue)>`) and verifies via
 | **§4 Hardened completeness, control-char fidelity & all 3 publication orders** (Steps 4–5 + unified Column `extra`) | Added `SymbolicExpected` / `ExpectedLink::{None, Span(&'static str)}` / `verify_symbolic_completeness` tracking `wrong_parent_links`, `missing_fields`, and `unexpected_fields` over ordered `Vec<(String, TypedValue)>`. Both Row and Column store control chars (`a\u{0001}b`) verbatim as raw UTF-8 in `extra.val` with zero JSON escaping/unescaping. Ex4a verifies `with_pool_trigger_sweep()` across all **3** publication orders (`process_before_close`, `close_first`, `rotate_zero_age_first`) — all export `3,074` rows with parent `Open` and **`0` broken links**. |
 | **Suggested Next Turn — Exercise 5 Independent Post-Producer-Death Reader** (Step 5 + `863eec60` + `RingweaveSubscriber`) | Opens `req_a` + `req_b`, records `req_b.follows_from(&req_a)`, moves `req_a` to another OS worker/CPU (`Cpus_allowed_list`), updates `stage` twice (`parsed`, `routed`), emits quiet `ERROR` with `status = -3_i64` and `payload = "a\u{0001}b"`, **explicitly drops all producers/pools/drivers/subscribers/`ArrowProcessor`s BEFORE decoding**, and proves all 3 negative verifier controls fail cleanly (substituted & cleared `0` parent, omitted & unexpected field, bare-`UInt16` missing dictionary). **Row (`TracingLayer + Registry`), graduated Row (`RingweaveSubscriber`, zero-`Registry`), AND Column all pass the full 8/8 contract** (`follows_from = true`, `missing_events = 0`, `wrong_parent_links = 0`). |
 
-## Current Scorecard (Release Run)
+## Current Scorecard (Release Run — Graduated Crates)
 
 Observed on Linux x86-64 (Ex1 spread `[0, 1, 2, 3]`, Ex4 migration
 `CPU 1 <-> CPU 0`, Ex5 cross-worker `CPU 1 -> CPU 0`) via
-`cargo run --manifest-path experiments/shared-recording-exercise/Cargo.toml --release --offline --example scorecard`:
+`cargo run --manifest-path experiments/shared-recording-exercise/Cargo.toml --release --locked --offline --example scorecard`:
 
-| Exercise / Contract | Row Assembly (`crates/*`) | Column Assembly (`per-cpu-soa-pipeline`) |
+| Exercise / Contract | Row Assembly (`crates/*`) | Column Assembly (`crates/{column,flight-recorder,topology}`) |
 |---|---|---|
 | **Ex1a** 4,080-row burst, 4 CPUs spread, reader stopped | PASS (`4080/4080`, `0` drops) | PASS (`4080/4080`, `0` drops; actual `4096` slots) |
 | **Ex1b** 4,080-row burst, 1 pinned CPU, reader stopped | PASS (`4080/4080`, `0` drops) | PASS (`4080/4080`, `0` drops; actual `4096` slots, `0` idle tiles stranded) |
 | **Ex1c** Eventual delivery with active reader (`Authoritative`) | PASS (`4080/4080`, `0` drops) | PASS (`4080/4080`, `0` drops) |
-| **Ex2** Slow optional export / pinned `ArrayRef` (50 ms, barrier-verified) | `FanOut` **BLOCKS** (`0` rows, `50.4 ms`); **`NonBlockingTap`**: PASS (`1984` rows, `0.04 ms`, `barrier-held=true`, `8/8` blocks free); **`BatchTap`**: PASS (`31 b / 1984 r`, `0.03 ms`, `barrier-held=true`, `8/8` blocks free) | `Capped(4)` unguarded: `1` pin=`185 KiB` (progress `5120`); `4` pins exhaust (`52.1 ms` Auth / `2048` Obs drops); Uncapped: PASS (`2048 r`, `0.02 ms`); **`Capped(4)` + `headroom_batch_tap(2)`**: Auth PASS (`5120 r`, `1.03 ms`, `0` drops) / Obs paced (20ms yield) PASS (`5120 r`, `1.09 ms`, `0` drops) / Obs unpaced (tight loop) FAIL (`3072 r`, `0.02 ms`, `2048` drops) |
-| **Ex3a** Stalled required consumer (30 ms, capped `Authoritative`) | PASS (blocked `30.4 ms`, `1024/1024`, `0` drops) | PASS (blocked `30.8 ms`, `4096/4096`, `0` drops) |
-| **Ex3b** >1,024-block backlog stress (20,000 rows + spill, reader stopped) | Capped `max=1024`: FAIL (`16384/20000`, `3616` drops); Uncapped: PASS (`20000/20000`, `0` drops, `1250` blocks / `2` segs, wave2 reuse=`Some(true)`) | Capped `max=2048`: PASS (`20000/20000`, `0` drops, `20` tiles); Uncapped `new_uncapped(4, 2)`: PASS (`20000/20000`, `0` drops, `20` tiles / `3708 KiB`, wave2 reuse=`Some(true)`) |
+| **Ex2** Slow optional export / pinned `ArrayRef` (50 ms, barrier-verified) | `FanOut` **BLOCKS** (`0` rows, `50.1 ms`); **`NonBlockingTap`**: PASS (`1984` rows, `0.03 ms`, `barrier-held=true`, `8/8` blocks free); **`BatchTap`**: PASS (`31 b / 1984 r`, `0.13 ms`, `barrier-held=true`, `8/8` blocks free) | `Capped(4)` unguarded: `1` pin=`188 KiB` (progress `5120`); `4` pins exhaust (`51.8 ms` Auth / `2048` Obs drops); Uncapped: PASS (`2048 r`, `0.02 ms`); **`Capped(4)` + `headroom_batch_tap(2)`**: Auth PASS (`5120 r`, `0.84 ms`, `0` drops) / Obs paced (20ms yield) PASS (`5120 r`, `0.95 ms`, `0` drops) / Obs unpaced (tight loop) FAIL (`3072 r`, `0.01 ms`, `2048` drops) |
+| **Ex3a** Stalled required consumer (30 ms, capped `Authoritative`) | PASS (blocked `30.4 ms`, `1024/1024`, `0` drops) | PASS (blocked `30.6 ms`, `4096/4096`, `0` drops) |
+| **Ex3b** >1,024-block backlog stress (20,000 rows + spill, reader stopped) | Capped `max=1024`: FAIL (`16384/20000`, `3616` drops); Uncapped: PASS (`20000/20000`, `0` drops, `1250` blocks / `2` segs, wave2 reuse=`Some(true)`) | Capped `max=2048`: PASS (`20000/20000`, `0` drops, `20` tiles); Uncapped `new_uncapped(4, 2)`: PASS (`20000/20000`, `0` drops, `20` tiles / `3766 KiB`, wave2 reuse=`Some(true)`) |
 | **Ex3c** Strict typed value fidelity (`status = -3_i64`, `custom_neg = -99_i64`, `pos = 3_i64` vs `cnt = 3_u64`, producer-free) | PASS w/ `i64` schema (`0` mismatches); PASS w/ `status:u64` schema (`0` mismatches; typed `status` NULL=`Some(true)`, `status=Some(I64(-3))`, `pos=Some(I64(3))`, `cnt=Some(U64(3))` lossless via `ExtraValueTag`) | PASS (`0` mismatches; typed `status` NULL=`Some(true)`, `status=Some(I64(-3))`, `pos=Some(I64(3))`, `cnt=Some(U64(3))` lossless via unified `ExtraValueTag`) |
 | **Ex4a** Two-CPU quiet-lane migration (complete recording) | PASS (`3074/3074`, `open=true`, `err=true`, `close=true`, `broken=0`) | PASS (`3074/3074`, `open=true`, `err=true`, `close=true`, `broken=0`) |
-| **Ex4a** Two-CPU quiet-lane migration (triggered, all 3 publication orders) | PASS (exported `3072`, error parent `found=true`, `broken=0`) | Default: PASS (`broken=0`, late-resolved=`1`); Flush-on-move: PASS; **`with_pool_trigger_sweep()` all 3 orders**: PASS (`process_before_close=PASS`, `close_first=PASS`, `rotate_zero_age_first=PASS`; all `0` broken links) |
-| **Ex4b** Lone `ERROR` visibility without explicit flush (50 ms window) | Default (`max_batch_age=None`): Transport PASS (`Some(9) us`), Arrow[64] FAIL; Opt-in (`max_batch_age=10ms`): Arrow[64] PASS (`Some(10347) us`, `1` row) | Default (no `max_tile_age`): FAIL; Opt-in (`max_tile_age=10ms`): PASS (`Some(10144) us`, `1` row) |
-| **Ex4d** `Capped(3)` write headroom + combined 3-tile recorder+tap control | N/A (Row copies out of transport pool) | Single-control: Default FAIL (`1` drop) / `with_pool_write_headroom(1)` PASS (`0` drops, `1` trigger); **Combined 3-tile (nothing / lease / cloned col)**: PASS (all 3: `2` triggers, `0` drops, recycled) |
+| **Ex4a** Two-CPU quiet-lane migration (triggered, all 3 publication orders) | PASS (`RowFlightRecorder`, exported `3072`, error parent `found=true`, `broken=0`) | Default: PASS (`broken=0`, late-resolved=`1`); Flush-on-move: PASS; **`with_pool_trigger_sweep()` all 3 orders**: PASS (`process_before_close=PASS`, `close_first=PASS`, `rotate_zero_age_first=PASS`; all `0` broken links) |
+| **Ex4b** Lone `ERROR` visibility without explicit flush (50 ms window) | Default (`max_batch_age=None`): Transport PASS (`Some(16) us`), Arrow[64] FAIL; Opt-in (`max_batch_age=10ms`): Arrow[64] PASS (`Some(10388) us`, `1` row) | Default (no `max_tile_age`): FAIL; Opt-in (`max_tile_age=10ms`): PASS (`Some(10181) us`, `1` row) |
+| **Ex4d** `Capped(3)` write headroom + combined 3-tile recorder+tap control | N/A (Row copies out of transport pool) | Single-control: `with_pool_write_headroom(0)` FAIL (`1` drop) / Default (`min_write_headroom=1`) PASS (`0` drops, `1` trigger); **Combined 3-tile (nothing / lease / cloned col)**: PASS (all 3: `2` triggers, `0` drops, recycled) |
 | **Ex4c** Forced gap check (drop middle row & drop `Open`) | PASS (mid `complete=false`, `missing=1`; open `broken=2`) | PASS (mid `complete=false`, `missing=1`; open `broken=2`) |
 | **Ex5** Independent post-producer-death reader + hardened symbolic verifier | `TracingLayer`: PASS (`8/8`, `follows_from=true`, `status=Some(I64(-3))`, `payload=Some(Str("a\u{1}b"))`); **`RingweaveSubscriber` (zero-`Registry`)**: PASS (`8/8`, `follows_from=true`, `status=Some(I64(-3))`, `payload=Some(Str("a\u{1}b"))`) | Full 8/8: PASS (`8/8`, producer dropped before decode, `follows_from=true`, `status=Some(I64(-3))`, `payload=Some(Str("a\u{1}b"))`) |
 
@@ -140,7 +143,7 @@ Observed on Linux x86-64 (Ex1 spread `[0, 1, 2, 3]`, Ex4 migration
 | Assembly | Mode | Batch/Tile Sizes | Ingested | Exported | Swept / Late-Resolved | Open / Err / Close | Error Parent Found | Broken Links |
 |---|---|---|---:|---:|---|---|---|---:|
 | Row | Complete recording | `[1024, 1024, 1024, 2]` | `3074` | `3074` | `0 / 0` | `true / true / true` | `true` | `0` |
-| Row | Triggered flight recorder | `[1024, 1024, 1024, 2]` | `3074` | `3072` | `0 / 0` | `true / true / false` | `true` | `0` |
+| Row | Triggered flight recorder (`RowFlightRecorder`) | `[1024, 1024, 1024]` | `3074` | `3072` | `0 / 0` | `true / true / false` | `true` | `0` |
 | Column | Complete recording | `[1024, 1024, 1024, 2]` | `3074` | `3074` | `0 / 0` | `true / true / true` | `true` | `0` |
 | Column | Triggered flight recorder (ordinary rotation) | `[1024, 1024, 1024, 2]` | `3074` | `3074` | `0 / 1` | `true / true / true` | `true` | `0` |
 | Column | Triggered flight recorder (flush on move control) | `[1, 1024, 1024, 1024, 1]` | `3074` | `3073` | `0 / 0` | `true / true / false` | `true` | `0` |
@@ -152,17 +155,17 @@ Observed on Linux x86-64 (Ex1 spread `[0, 1, 2, 3]`, Ex4 migration
 
 | Assembly | Transport Visible (us) | Arrow Batch Visible (us) | Rows Before Flush | After Explicit Flush |
 |---|---|---|---:|---|
-| Row (`DriverHandle` + `ArrowProcessor[64]`, `max_batch_age=None`) | PASS (`Some(9)`) | FAIL (`None`) | `0` | PASS |
-| Row (`ArrowProcessor[64]` + `max_batch_age=10ms`) | PASS (`Some(17)`) | PASS (`Some(10347)`) | `1` | PASS |
+| Row (`DriverHandle` + `ArrowProcessor[64]`, `max_batch_age=None`) | PASS (`Some(16)`) | FAIL (`None`) | `0` | PASS |
+| Row (`ArrowProcessor[64]` + `max_batch_age=10ms`) | PASS (`Some(20)`) | PASS (`Some(10388)`) | `1` | PASS |
 | Column (`SoaTilePool` + arrow consumer) | FAIL (`None`) | FAIL (`None`) | `0` | PASS |
-| Column (`SoaFlightRecorder` + `max_tile_age=10ms`) | PASS (`Some(10144)`) | PASS (`Some(10144)`) | `1` | PASS |
+| Column (`ColumnFlightRecorder` + `max_tile_age=10ms`) | PASS (`Some(10181)`) | PASS (`Some(10181)`) | `1` | PASS |
 
 #### 4d — `Capped(3)`, `pre_window=8` Write Headroom & Combined 3-Tile Recorder+Tap Control
 
 | Mode | Effective Pre-Window | Ingested / Emitted | Drops | Triggers | Evictions | Exported Rows | ERROR Exported | Recycled All |
 |---|---:|---:|---:|---:|---:|---:|---|---|
-| Default (no write headroom, `pre_window=8`) | `8` | `3072/3073` | `1` | `0` | `0` | `0` | `false` | `true` |
-| Opt-in `with_pool_write_headroom(1)` | `2` | `3073/3073` | `0` | `1` | `1` | `2049` | `true` | `true` |
+| Explicit `with_pool_write_headroom(0)` (unprotected control, `pre_window=8`) | `3` | `3072/3073` | `1` | `0` | `0` | `0` | `false` | `true` |
+| Default capped headroom (`min_write_headroom=1`) | `2` | `3073/3073` | `0` | `1` | `1` | `2049` | `true` | `true` |
 
 | Combined 3-Tile Control (`Capped(3)`, `pre=8`, `post=0`, `headroom=1` on recorder & tap) | Tap Leases Before 2nd Err | In-Flight Tiles Before 2nd Err | Avail Write Tiles Before 2nd Err | Triggers | Drops | Evictions | Req Errors | Recycled |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
@@ -176,7 +179,7 @@ Observed on Linux x86-64 (Ex1 spread `[0, 1, 2, 3]`, Ex4 migration
 |---|---|---:|---:|---|---|---|---|---|
 | Row (`TracingLayer + Registry`) | `true` | `1` | `8` | PASS (`missing=0`) | N/A (full 8/8 PASS) | `["parsed", "routed"]` | `Some(I64(-3))` / `Some(Str("a\u{1}b"))` | Complete `8/8` including `follows_from`, cross-worker record updates, control-char `\u0001`, and signed `-3_i64` |
 | Row (`RingweaveSubscriber`, zero-`Registry`) | `true` | `1` | `8` | PASS (`missing=0`) | N/A (full 8/8 PASS) | `["parsed", "routed"]` | `Some(I64(-3))` / `Some(Str("a\u{1}b"))` | Complete `8/8` including `follows_from`, cross-worker record updates, control-char `\u0001`, and signed `-3_i64` |
-| Column (`per-cpu-soa-pipeline`) | `true` | `2` | `8` | PASS (`missing=0`) | N/A (full 8/8 PASS) | `["parsed", "routed"]` | `Some(I64(-3))` / `Some(Str("a\u{1}b"))` | Complete `8/8` including `follows_from`, cross-worker record updates, control-char `\u0001`, and signed `-3_i64` |
+| Column (`trace-column` + `ColumnFlightRecorder`) | `true` | `2` | `8` | PASS (`missing=0`) | N/A (full 8/8 PASS) | `["parsed", "routed"]` | `Some(I64(-3))` / `Some(Str("a\u{1}b"))` | Complete `8/8` including `follows_from`, cross-worker record updates, control-char `\u0001`, and signed `-3_i64` |
 
 #### Ex5 Negative Verifier & Dictionary Proofs
 
@@ -193,7 +196,8 @@ Observed on Linux x86-64 (Ex1 spread `[0, 1, 2, 3]`, Ex4 migration
 
 ```sh
 cargo clippy --manifest-path experiments/shared-recording-exercise/Cargo.toml --all-targets --offline -- -D warnings
-cargo test --manifest-path experiments/shared-recording-exercise/Cargo.toml --release --offline -- --nocapture
-cargo run --manifest-path experiments/shared-recording-exercise/Cargo.toml --release --offline --example scorecard
+cargo check --manifest-path experiments/shared-recording-exercise/Cargo.toml --locked --offline --all-targets
+cargo test --manifest-path experiments/shared-recording-exercise/Cargo.toml --release --locked --offline -- --nocapture
+cargo run --manifest-path experiments/shared-recording-exercise/Cargo.toml --release --locked --offline --example scorecard
 cargo test --workspace --offline
 ```

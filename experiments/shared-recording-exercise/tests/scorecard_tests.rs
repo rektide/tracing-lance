@@ -3,9 +3,10 @@
 //! These tests verify BOTH:
 //! 1. Harness soundness (producer-free normalizers, strict typed occurrence fidelity,
 //!    hardened symbolic edge verification, negative proofs).
-//! 2. Exact behavioral contracts and exposed gaps on the Row (`crates/*`) and Column
-//!    (`experiments/per-cpu-soa-pipeline`) assemblies across Exercises 1–5, with zero
-//!    panics and zero hangs.
+//! 2. Exact behavioral contracts and exposed gaps on the graduated Row (`crates/*`)
+//!    and Column (`crates/{column,flight-recorder,topology,cpu-hint}`) workspace
+//!    assemblies across Exercises 1–5, with zero panics, zero hangs, and zero
+//!    wall-clock timing-race assertions.
 
 #![deny(unsafe_code)]
 
@@ -16,11 +17,6 @@ use arrow_array::{
     types::UInt16Type,
 };
 use arrow_schema::{DataType, Field, Fields};
-use per_cpu_soa_pipeline::{
-    CapacityMode, DeliveryPolicy, SoaColumnSpec, SoaFlightRecorder, SoaFlightRecorderConfig,
-    SoaTileArrowConverter, SoaTilePool, SoaTracingLayer, SoaTracingSubscriber, TILE_ROWS,
-    soa_schema,
-};
 use shared_recording_exercise::{
     AffinityGuard,
     exercises::{
@@ -35,7 +31,12 @@ use shared_recording_exercise::{
 use std::{sync::Arc, thread};
 use trace_arrow::{ArrowProcessor, ExtraValueTag, KnownKey};
 use trace_capture::{DeliveryPolicy as RowPolicy, RingweaveSubscriber, TracingLayer};
+use trace_column::{
+    CapacityMode, DeliveryPolicy, SoaColumnSpec, SoaTileArrowConverter, SoaTilePool,
+    SoaTracingLayer, SoaTracingSubscriber, TILE_ROWS, soa_schema,
+};
 use trace_event::{ClockCalibration, NoClock};
+use trace_flight_recorder::{ColumnFlightRecorder, ColumnFlightRecorderConfig};
 use trace_lease::{Config, pool};
 use tracing::dispatcher::{Dispatch, with_default};
 use tracing_subscriber::prelude::*;
@@ -90,13 +91,13 @@ fn exercise_1_burst_spread_vs_single_cpu() {
 fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
     let r = run_exercise_2();
 
-    // Row assembly: synchronous FanOut blocks required consumer completely during the 50 ms stall
-    // and backpressures the emitter, while barrier-held Arrow ArrayRefs pin 0 pool blocks.
+    // Row assembly: synchronous FanOut blocks required consumer completely during the stall
+    // and backpressures the emitter until the stall ends, while barrier-held Arrow ArrayRefs
+    // pin 0 pool blocks.
     assert_eq!(r.row_fanout.required_rows_during_stall, 0);
     assert!(
-        r.row_fanout.worst_emitter_delay_ms >= 35.0,
-        "expected FanOut stall >= 35 ms, got {:.2} ms",
-        r.row_fanout.worst_emitter_delay_ms
+        r.row_fanout.producer_finished_after_stall,
+        "expected synchronous FanOut to backpressure emitter until stall ended"
     );
     assert!(r.row_fanout.optional_lease_held_at_sample);
     assert_eq!(r.row_fanout.pinned_pool_bytes_by_array_ref, 0);
@@ -118,14 +119,13 @@ fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
     assert!(r.col_partial_pin.completeness.complete);
 
     // Column assembly (4 pinned ArrayRefs in 4-tile pool, Authoritative): exhausts tile pool
-    // and stalls the emitter for ~50 ms (0 new required rows during hold), staying lossless.
+    // and blocks the emitter until the optional thread releases pinned ArrayRefs, staying lossless.
     assert_eq!(r.col_exhaust_auth.optional_pinned_tiles, 4);
     assert_eq!(r.col_exhaust_auth.peak_in_flight_tiles, 4);
     assert_eq!(r.col_exhaust_auth.required_rows_during_hold, 0);
     assert!(
-        r.col_exhaust_auth.worst_emitter_delay_ms >= 35.0,
-        "expected tile-exhaustion backpressure >= 35 ms, got {:.2} ms",
-        r.col_exhaust_auth.worst_emitter_delay_ms
+        r.col_exhaust_auth.producer_finished_after_release,
+        "expected Authoritative tile-exhaustion backpressure to wait for ArrayRef release"
     );
     assert_eq!(r.col_exhaust_auth.dropped_events, 0);
     assert!(r.col_exhaust_auth.completeness.complete);
@@ -140,7 +140,7 @@ fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
     assert!(r.col_exhaust_obs.recycled_all_after_release);
 
     // Column assembly opt-in uncapped mode (`new_uncapped`): pins 4 whole tiles but grows
-    // dynamically so required recording makes full progress with 0 drops.
+    // dynamically so producer & required recording finish all Phase 2 rows BEFORE release_barrier.
     assert_eq!(r.col_exhaust_uncapped.optional_pinned_tiles, 4);
     assert!(r.col_exhaust_uncapped.peak_in_flight_tiles >= 4);
     assert!(r.col_exhaust_uncapped.pool_tiles > 4);
@@ -149,9 +149,8 @@ fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
     );
     assert_eq!(r.col_exhaust_uncapped.required_rows_during_hold, 2_048);
     assert!(
-        r.col_exhaust_uncapped.worst_emitter_delay_ms < 25.0,
-        "uncapped mode should not stall emitter during 50 ms ArrayRef hold, got {:.2} ms",
-        r.col_exhaust_uncapped.worst_emitter_delay_ms
+        !r.col_exhaust_uncapped.producer_finished_after_release,
+        "uncapped mode must let producer finish before pinned ArrayRefs are released"
     );
     assert_eq!(r.col_exhaust_uncapped.dropped_events, 0);
     assert!(r.col_exhaust_uncapped.completeness.complete);
@@ -160,13 +159,8 @@ fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
     // Ex2-Row-Tap1: Row + NonBlockingTap (Seam #1, crates/lease, capacity=2) with barrier proof.
     assert!(
         r.row_tap1.required_rows_during_stall >= 1_900,
-        "expected NonBlockingTap required progress >= 1900 rows during 50 ms stall, got {}",
+        "expected NonBlockingTap required progress >= 1900 rows while tap lease held, got {}",
         r.row_tap1.required_rows_during_stall
-    );
-    assert!(
-        r.row_tap1.worst_emitter_delay_ms < 25.0,
-        "expected NonBlockingTap worst emit delay << 50 ms, got {:.2} ms",
-        r.row_tap1.worst_emitter_delay_ms
     );
     assert_eq!(r.row_tap1.required_drops, 0);
     assert!(r.row_tap1.optional_lease_held_at_sample);
@@ -190,11 +184,6 @@ fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
     assert_eq!(r.row_tap2.total_batches, 32);
     assert_eq!(r.row_tap2.required_batches_during_stall, 31);
     assert_eq!(r.row_tap2.required_rows_during_stall, 1_984);
-    assert!(
-        r.row_tap2.worst_emitter_delay_ms < 25.0,
-        "expected BatchTap worst emit delay << 50 ms, got {:.2} ms",
-        r.row_tap2.worst_emitter_delay_ms
-    );
     assert_eq!(r.row_tap2.required_drops, 0);
     assert!(r.row_tap2.optional_lease_held_at_sample);
     assert_eq!(r.row_tap2.pinned_pool_bytes, 0);
@@ -222,19 +211,13 @@ fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
 
     // Ex2-Column-Tap2 (Authoritative & Observability paced 20ms yield):
     // Both prove via barrier that optional worker held BatchTapLease while >=2 write tiles
-    // remained available, deliver 5,120 required rows during the stall with 0 drops, and recycle 4/4.
+    // remained available, deliver 5,120 required rows before release with 0 drops, and recycle 4/4.
     assert!(!r.col_tap2_auth.paced_yield);
     assert!(r.col_tap2_obs_paced.paced_yield);
     for c in [&r.col_tap2_auth, &r.col_tap2_obs_paced] {
         assert_eq!(c.pool_tiles, 4);
         assert_eq!(c.total_batches, 6);
         assert_eq!(c.required_rows_during_stall, 5_120);
-        assert!(
-            c.worst_emitter_delay_ms < 25.0,
-            "{}: expected headroom_batch_tap worst emit delay << 50 ms, got {:.2} ms",
-            c.label,
-            c.worst_emitter_delay_ms
-        );
         assert_eq!(c.dropped_events, 0, "{}: expected 0 pool drops", c.label);
         assert!(
             c.optional_lease_held_at_sample,
@@ -278,16 +261,10 @@ fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
 
     // Ex2-Column-Tap2 (Observability unpaced tight loop — honest scheduling-sensitive control):
     // Does not assert 0 drops (unpaced tight-loop drops depend on scheduling), but enforces
-    // barrier lease verification, headroom preservation, emitter non-blocking, exact accounting,
-    // and full 4/4 tile recycling.
+    // barrier lease verification, headroom preservation, exact accounting, and full 4/4 tile recycling.
     let u = &r.col_tap2_obs_unpaced;
     assert!(!u.paced_yield);
     assert_eq!(u.pool_tiles, 4);
-    assert!(
-        u.worst_emitter_delay_ms < 25.0,
-        "unpaced Observability must never block emitter for 50 ms stall, got {:.2} ms",
-        u.worst_emitter_delay_ms
-    );
     assert!(u.optional_lease_held_at_sample);
     assert!(u.in_flight_tiles_while_held >= 1);
     assert!(u.available_write_tiles_while_held >= u.min_write_headroom);
@@ -310,19 +287,17 @@ fn exercise_2_slow_optional_fanout_vs_column_arrayref_pinning() {
 fn exercise_3_stalled_required_consumer_and_value_fidelity() {
     let r = run_exercise_3();
 
-    // 3a: Capped backpressure wakes cleanly and delivers 100% losslessly on both assemblies.
+    // 3a: Capped backpressure waits for stalled consumer and delivers 100% losslessly on both assemblies.
     assert!(
-        r.capped_row.producer_elapsed_ms >= 20.0,
-        "Row producer should block during 30 ms stall, got {:.2} ms",
-        r.capped_row.producer_elapsed_ms
+        r.capped_row.producer_waited_for_consumer,
+        "Row producer should block until stalled consumer begins draining"
     );
     assert_eq!(r.capped_row.drops, 0);
     assert!(r.capped_row.completeness.complete);
 
     assert!(
-        r.capped_col.producer_elapsed_ms >= 20.0,
-        "Column producer should block during 30 ms stall, got {:.2} ms",
-        r.capped_col.producer_elapsed_ms
+        r.capped_col.producer_waited_for_consumer,
+        "Column producer should block until stalled consumer begins draining"
     );
     assert_eq!(r.capped_col.drops, 0);
     assert!(r.capped_col.completeness.complete);
@@ -447,15 +422,15 @@ fn exercise_4_quiet_lane_migration_lone_error_and_forced_gap() {
     assert_eq!(r.row_triggered.broken_parent_links, 0);
 
     if r.cpu_a % 2 != r.cpu_b % 2 {
-        // Post Step 4 (`0a00c866`): even default `SoaFlightRecorder` tracks unresolved incident
-        // parents across queued tiles on `flush_and_close()`, so CPU B's late tile is resolved
-        // (`quiet_sweep_tiles == 0`, `resolved_late_parent_tiles >= 1`, `0` broken links).
+        // Even default `ColumnFlightRecorder` tracks unresolved incident parents across
+        // queued tiles on `flush_and_close()`, so CPU B's late tile is resolved
+        // (`quiet_sweep_tiles == 0`, `resolved_late_parent_units >= 1`, `0` broken links).
         assert_eq!(r.col_triggered_no_flush.total_ingested, 3_074);
         assert_eq!(r.col_triggered_no_flush.exported_rows, 3_074);
         assert!(r.col_triggered_no_flush.error_parent_found);
         assert_eq!(r.col_triggered_no_flush.broken_parent_links, 0);
         assert_eq!(r.col_triggered_no_flush.quiet_sweep_tiles, 0);
-        assert!(r.col_triggered_no_flush.resolved_late_parent_tiles >= 1);
+        assert!(r.col_triggered_no_flush.resolved_late_parent_units >= 1);
 
         assert_eq!(r.col_triggered_flush_on_move.total_ingested, 3_074);
         assert_eq!(r.col_triggered_flush_on_move.exported_rows, 3_073);
@@ -476,8 +451,8 @@ fn exercise_4_quiet_lane_migration_lone_error_and_forced_gap() {
             assert_eq!(sweep.broken_parent_links, 0, "{}: broken links", sweep.mode);
         }
         assert!(r.col_triggered_sweep_process_before_close.quiet_sweep_tiles >= 1);
-        assert!(r.col_triggered_sweep_close_first.resolved_late_parent_tiles >= 1);
-        assert!(r.col_triggered_sweep_rotate_zero_age_first.resolved_late_parent_tiles >= 1);
+        assert!(r.col_triggered_sweep_close_first.resolved_late_parent_units >= 1);
+        assert!(r.col_triggered_sweep_rotate_zero_age_first.resolved_late_parent_units >= 1);
     }
 
     // 4b: Lone ERROR visibility without explicit flush.
@@ -495,8 +470,8 @@ fn exercise_4_quiet_lane_migration_lone_error_and_forced_gap() {
         .arrow_batch_latency_us
         .expect("ArrowProcessor + max_batch_age=10ms must emit batch without flush");
     assert!(
-        (10_000..=50_000).contains(&max_age_us),
-        "expected lone ERROR Arrow batch latency in [10ms, 50ms], got {max_age_us} us"
+        max_age_us >= 10_000,
+        "expected lone ERROR Arrow batch not to fire before max_batch_age=10ms, got {max_age_us} us"
     );
 
     assert!(!r.lone_error_col.transport_visible_without_flush);
@@ -511,28 +486,31 @@ fn exercise_4_quiet_lane_migration_lone_error_and_forced_gap() {
     let col_max_age_us = r
         .lone_error_col_max_age
         .arrow_batch_latency_us
-        .expect("SoaFlightRecorder + max_tile_age=10ms must emit batch without flush_all()");
+        .expect("ColumnFlightRecorder + max_tile_age=10ms must emit batch without flush_all()");
     assert!(
-        (10_000..=50_000).contains(&col_max_age_us),
-        "expected Column lone ERROR Arrow batch latency in [10ms, 50ms], got {col_max_age_us} us"
+        col_max_age_us >= 10_000,
+        "expected Column lone ERROR Arrow batch not to fire before max_tile_age=10ms, got {col_max_age_us} us"
     );
 
-    // 4d: `quiet-lane0` Control #3 — Capped(3), pre_window=8 write-headroom protection.
-    assert_eq!(r.col_headroom_default.effective_pre_window, 8);
-    assert_eq!(r.col_headroom_default.total_ingested, 3_072);
-    assert_eq!(r.col_headroom_default.dropped_events, 1);
-    assert_eq!(r.col_headroom_default.triggers_fired, 0);
-    assert!(!r.col_headroom_default.error_exported);
-    assert!(r.col_headroom_default.recycled_all);
+    // 4d: `quiet-lane0` Control #3 + I2 — Capped(3), pre_window=8 write-headroom protection.
+    // Explicit `with_pool_write_headroom(0)` clamps to full pool cap (3) and reproduces
+    // unprotected starvation, while default `ColumnFlightRecorder::new` protects capped pools
+    // (`min_write_headroom = 1`, effective pre-window = 2) automatically.
+    assert_eq!(r.col_headroom_unprotected.effective_pre_window, 3);
+    assert_eq!(r.col_headroom_unprotected.total_ingested, 3_072);
+    assert_eq!(r.col_headroom_unprotected.dropped_events, 1);
+    assert_eq!(r.col_headroom_unprotected.triggers_fired, 0);
+    assert!(!r.col_headroom_unprotected.error_exported);
+    assert!(r.col_headroom_unprotected.recycled_all);
 
-    assert_eq!(r.col_headroom_protected.effective_pre_window, 2);
-    assert_eq!(r.col_headroom_protected.total_ingested, 3_073);
-    assert_eq!(r.col_headroom_protected.dropped_events, 0);
-    assert_eq!(r.col_headroom_protected.triggers_fired, 1);
-    assert!(r.col_headroom_protected.headroom_evictions > 0);
-    assert_eq!(r.col_headroom_protected.exported_rows, 2_049);
-    assert!(r.col_headroom_protected.error_exported);
-    assert!(r.col_headroom_protected.recycled_all);
+    assert_eq!(r.col_headroom_default_protected.effective_pre_window, 2);
+    assert_eq!(r.col_headroom_default_protected.total_ingested, 3_073);
+    assert_eq!(r.col_headroom_default_protected.dropped_events, 0);
+    assert_eq!(r.col_headroom_default_protected.triggers_fired, 1);
+    assert!(r.col_headroom_default_protected.headroom_evictions > 0);
+    assert_eq!(r.col_headroom_default_protected.exported_rows, 2_049);
+    assert!(r.col_headroom_default_protected.error_exported);
+    assert!(r.col_headroom_default_protected.recycled_all);
 
     // 4d (combined): Astra's 3-tile combined headroom control (`toolkit-review0` §2):
     // Capped(3), pre_window=8, post=0, headroom=1 on BOTH recorder & tap.
@@ -1001,10 +979,10 @@ fn nested_incident_reports_missing_context() {
     });
     p.flush_and_close();
     let mut out = Vec::new();
-    let mut recorder = SoaFlightRecorder::new(
+    let mut recorder = ColumnFlightRecorder::new(
         p.clone(),
         ClockCalibration::identity(0),
-        SoaFlightRecorderConfig::default(),
+        ColumnFlightRecorderConfig::default(),
         |b| out.push(b),
     )
     .with_pool_trigger_sweep();

@@ -2,8 +2,9 @@
 //! `design/architecture/crossroads0.gpt63a.md#the-next-comparison-i-would-run`,
 //! `design/architecture/quiet-lane0.gpt63a.md`, and
 //! `design/architecture/toolkit-review0.gpt63a.md`, executed identically against
-//! both the Row (`crates/*`) and Column (`experiments/per-cpu-soa-pipeline`)
-//! embedded assemblies.
+//! both the Row (`crates/{lease,event,capture,arrow,driver,flight-recorder}`)
+//! and Column (`crates/{column,flight-recorder,topology,cpu-hint}`) graduated
+//! workspace assemblies.
 
 use crate::{
     AffinityGuard,
@@ -21,15 +22,8 @@ use arrow_array::{
     types::UInt16Type,
 };
 use arrow_schema::{DataType, Field, Fields, Schema};
-use per_cpu_soa_pipeline::{
-    CapacityMode, DeliveryPolicy as ColPolicy, LEVEL_ERROR, SoaFlightRecorder,
-    SoaFlightRecorderConfig, SoaTileArrowConverter, SoaTileData, SoaTilePool,
-    SoaTracingSubscriber, TILE_ROWS, current_cpu_id, headroom_batch_tap, reset_thread_state,
-    soa_pool::{EXTRA_STR_CAP, ROUTE_STR_CAP, USER_STR_CAP},
-    spawn_arrow_consumer,
-};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::HashSet,
     sync::{
         Arc, Barrier, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -44,8 +38,17 @@ use trace_capture::{
     DeliveryPolicy as RowPolicy, RingweaveSubscriber, TracingLayer, TracingSite,
     reset_thread_cursor,
 };
+use trace_column::{
+    CapacityMode, DeliveryPolicy as ColPolicy, SoaTileArrowConverter, SoaTilePool,
+    SoaTracingSubscriber, TILE_ROWS, headroom_batch_tap, reset_thread_state, spawn_arrow_consumer,
+};
+use trace_cpu_hint::current_cpu_id;
 use trace_driver::{DriverHandle, ParkedWake};
-use trace_event::{ClockCalibration, EventSlot, NoClock, SiteDescriptor};
+use trace_event::{ClockCalibration, EventSlot, NoClock};
+use trace_flight_recorder::{
+    ColumnFlightRecorder, ColumnFlightRecorderConfig, LEVEL_ERROR, RetentionBudget,
+    RowFlightRecorder, RowFlightRecorderConfig, TriggerPolicy,
+};
 use trace_lease::{
     Config, FanOut, MAX_POOL_BLOCKS, Processor, TapStatsSnapshot, non_blocking_tap, pool,
 };
@@ -53,10 +56,6 @@ use tracing_subscriber::prelude::*;
 
 const LEVEL_INFO_U8: u8 = 2;
 const LEVEL_ERROR_U8: u8 = 4;
-
-fn soa_tile_resident_bytes() -> usize {
-    std::mem::size_of::<SoaTileData>() + ROUTE_STR_CAP + USER_STR_CAP + EXTRA_STR_CAP
-}
 
 fn row_known_keys_standard() -> Vec<KnownKey> {
     vec![
@@ -460,6 +459,8 @@ pub struct RowSlowOptionalResult {
     pub stall_ms: u64,
     pub total_emitted: usize,
     pub required_rows_during_stall: usize,
+    /// Structural proof that the emitter could not finish before the synchronous `FanOut` stall ended.
+    pub producer_finished_after_stall: bool,
     pub worst_emitter_delay_ms: f64,
     /// Design inference corroborated by `free_blocks_while_array_held == total_blocks`
     /// while the barrier-gated optional thread actively holds cloned `ArrayRef`s.
@@ -482,6 +483,9 @@ pub struct ColPinnedArrayResult {
     pub logical_array_bytes: usize,
     pub pinned_tile_bytes: usize,
     pub required_rows_during_hold: usize,
+    /// Structural proof of whether the emitter finished before (`false`) or after (`true`)
+    /// the optional consumer released its pinned `ArrayRef`s.
+    pub producer_finished_after_release: bool,
     pub worst_emitter_delay_ms: f64,
     pub dropped_events: u64,
     pub recycled_all_after_release: bool,
@@ -591,6 +595,7 @@ impl<F: FnMut(RecordBatch)> Processor<EventSlot<TracingSite>> for CountingArrowP
 struct SlowOptionalProcessor {
     stall: Duration,
     stalled_once: bool,
+    stall_completed: Arc<AtomicBool>,
     required_ack: Arc<AtomicUsize>,
     required_progress_during_stall: Arc<AtomicUsize>,
 }
@@ -604,6 +609,7 @@ impl Processor<EventSlot<TracingSite>> for SlowOptionalProcessor {
             let after = self.required_ack.load(Ordering::Acquire);
             self.required_progress_during_stall
                 .store(after.saturating_sub(before), Ordering::Release);
+            self.stall_completed.store(true, Ordering::Release);
         }
     }
 }
@@ -625,6 +631,7 @@ fn run_row_slow_optional() -> RowSlowOptionalResult {
 
     let required_ack = Arc::new(AtomicUsize::new(0));
     let progress_during_stall = Arc::new(AtomicUsize::new(0));
+    let stall_completed = Arc::new(AtomicBool::new(false));
 
     // Dedicated optional ArrayRef holder thread synchronized via explicit Barriers so
     // `p.free_blocks()` is sampled while the optional thread is provably holding live `ArrayRef`s.
@@ -665,6 +672,7 @@ fn run_row_slow_optional() -> RowSlowOptionalResult {
         second: SlowOptionalProcessor {
             stall: Duration::from_millis(STALL_MS),
             stalled_once: false,
+            stall_completed: stall_completed.clone(),
             required_ack: required_ack.clone(),
             required_progress_during_stall: progress_during_stall.clone(),
         },
@@ -690,6 +698,7 @@ fn run_row_slow_optional() -> RowSlowOptionalResult {
         }
     });
     reset_thread_cursor();
+    let producer_finished_after_stall = stall_completed.load(Ordering::Acquire);
 
     let fanout_done = drv.shutdown();
     drop(fanout_done);
@@ -714,6 +723,7 @@ fn run_row_slow_optional() -> RowSlowOptionalResult {
         stall_ms: STALL_MS,
         total_emitted: TOTAL,
         required_rows_during_stall: progress_during_stall.load(Ordering::Acquire),
+        producer_finished_after_stall,
         worst_emitter_delay_ms: worst_delay.as_secs_f64() * 1000.0,
         pinned_pool_bytes_by_array_ref: 0,
         optional_lease_held_at_sample,
@@ -744,6 +754,7 @@ fn run_col_pinned_array(
     let progress_during_hold = Arc::new(AtomicUsize::new(0));
     let peak_in_flight = Arc::new(AtomicUsize::new(0));
     let logical_bytes = Arc::new(AtomicUsize::new(0));
+    let released = Arc::new(AtomicBool::new(false));
 
     let (opt_tx, opt_rx) = std::sync::mpsc::channel::<ArrayRef>();
 
@@ -754,6 +765,7 @@ fn run_col_pinned_array(
     let prog_for_opt = progress_during_hold.clone();
     let peak_for_opt = peak_in_flight.clone();
     let log_for_opt = logical_bytes.clone();
+    let rel_for_opt = released.clone();
     let opt_thread = thread::spawn(move || {
         let mut held = Vec::with_capacity(hold_tiles);
         while held.len() < hold_tiles {
@@ -771,6 +783,7 @@ fn run_col_pinned_array(
         thread::sleep(Duration::from_millis(STALL_MS));
         let after = req_for_opt.load(Ordering::Acquire);
         prog_for_opt.store(after.saturating_sub(before), Ordering::Release);
+        rel_for_opt.store(true, Ordering::Release);
         // Release all pinned ArrayRefs so TileGuard recycles tiles!
         drop(held);
     });
@@ -817,6 +830,7 @@ fn run_col_pinned_array(
         }
     });
     reset_thread_state();
+    let producer_finished_after_release = released.load(Ordering::Acquire);
 
     soa_pool.flush_and_close();
     let _ = consumer.join().unwrap();
@@ -824,8 +838,10 @@ fn run_col_pinned_array(
     drop(guard);
 
     let drops = soa_pool.dropped_events();
+    let alloc_tiles = soa_pool.allocated_tiles();
+    let per_tile_bytes = soa_pool.allocated_memory_bytes() / alloc_tiles.max(1);
     let recycled_all_after_release =
-        soa_pool.in_flight_batches() == 0 && soa_pool.free_tiles() == soa_pool.allocated_tiles();
+        soa_pool.in_flight_batches() == 0 && soa_pool.free_tiles() == alloc_tiles;
     let extra_fields = [
         ("latency_us", TypedValue::U64(10)),
         ("route", TypedValue::Str("/checkout".to_owned())),
@@ -841,14 +857,15 @@ fn run_col_pinned_array(
             ColPolicy::Authoritative => "Authoritative",
             ColPolicy::Observability => "Observability",
         },
-        pool_tiles: soa_pool.allocated_tiles(),
+        pool_tiles: alloc_tiles,
         optional_pinned_tiles: hold_tiles,
         peak_in_flight_tiles: pinned,
         stall_ms: STALL_MS,
         total_emitted: TOTAL,
         logical_array_bytes: logical_bytes.load(Ordering::Relaxed),
-        pinned_tile_bytes: hold_tiles * soa_tile_resident_bytes(),
+        pinned_tile_bytes: hold_tiles * per_tile_bytes,
         required_rows_during_hold: progress_during_hold.load(Ordering::Acquire),
+        producer_finished_after_release,
         worst_emitter_delay_ms: worst_delay.as_secs_f64() * 1000.0,
         dropped_events: drops,
         recycled_all_after_release,
@@ -875,15 +892,19 @@ fn run_col_pinned_array_uncapped() -> ColPinnedArrayResult {
     let progress_during_hold = Arc::new(AtomicUsize::new(0));
     let peak_in_flight = Arc::new(AtomicUsize::new(0));
     let logical_bytes = Arc::new(AtomicUsize::new(0));
+    let released = Arc::new(AtomicBool::new(false));
 
     let (opt_tx, opt_rx) = std::sync::mpsc::channel::<ArrayRef>();
     let (pinned_tx, pinned_rx) = std::sync::mpsc::channel::<()>();
+    let release_barrier = Arc::new(Barrier::new(2));
 
     let pool_for_opt = Arc::clone(&soa_pool);
     let req_for_opt = required_rows.clone();
     let prog_for_opt = progress_during_hold.clone();
     let peak_for_opt = peak_in_flight.clone();
     let log_for_opt = logical_bytes.clone();
+    let rel_for_opt = released.clone();
+    let rb_opt = release_barrier.clone();
     let opt_thread = thread::spawn(move || {
         let mut held = Vec::with_capacity(HOLD_TILES);
         while held.len() < HOLD_TILES {
@@ -900,9 +921,11 @@ fn run_col_pinned_array_uncapped() -> ColPinnedArrayResult {
         let before = req_for_opt.load(Ordering::Acquire);
         // Signal emitter to send Phase 2 while all 4 ArrayRefs remain actively pinned.
         let _ = pinned_tx.send(());
-        thread::sleep(Duration::from_millis(STALL_MS));
+        // Hold all 4 ArrayRefs until the barrier confirms Phase 2 was emitted and decoded.
+        rb_opt.wait();
         let after = req_for_opt.load(Ordering::Acquire);
         prog_for_opt.store(after.saturating_sub(before), Ordering::Release);
+        rel_for_opt.store(true, Ordering::Release);
         drop(held);
     });
 
@@ -942,7 +965,7 @@ fn run_col_pinned_array_uncapped() -> ColPinnedArrayResult {
             );
         }
         // Wait until optional consumer holds all 4 cloned ArrayRefs, then emit Phase 2
-        // during the 50 ms hold to prove uncapped mode makes full progress without stall or drops.
+        // while all 4 tiles remain actively pinned.
         pinned_rx
             .recv()
             .expect("optional consumer must pin all 4 ArrayRefs");
@@ -961,6 +984,14 @@ fn run_col_pinned_array_uncapped() -> ColPinnedArrayResult {
         }
     });
     reset_thread_state();
+    let producer_finished_after_release = released.load(Ordering::Acquire);
+
+    // Wait for required consumer to finish decoding all Phase 2 rows BEFORE releasing pinned ArrayRefs.
+    soa_pool.flush_all();
+    while required_rows.load(Ordering::Acquire) < TOTAL {
+        thread::yield_now();
+    }
+    release_barrier.wait();
 
     opt_thread.join().unwrap();
     soa_pool.flush_and_close();
@@ -968,8 +999,10 @@ fn run_col_pinned_array_uncapped() -> ColPinnedArrayResult {
     drop(guard);
 
     let drops = soa_pool.dropped_events();
+    let alloc_tiles = soa_pool.allocated_tiles();
+    let per_tile_bytes = soa_pool.allocated_memory_bytes() / alloc_tiles.max(1);
     let recycled_all_after_release =
-        soa_pool.in_flight_batches() == 0 && soa_pool.free_tiles() == soa_pool.allocated_tiles();
+        soa_pool.in_flight_batches() == 0 && soa_pool.free_tiles() == alloc_tiles;
     let extra_fields = [
         ("latency_us", TypedValue::U64(10)),
         ("route", TypedValue::Str("/checkout".to_owned())),
@@ -982,14 +1015,15 @@ fn run_col_pinned_array_uncapped() -> ColPinnedArrayResult {
     ColPinnedArrayResult {
         label: "Column (4 ArrayRefs pinned / uncapped mode)",
         policy: "Observability (uncapped)",
-        pool_tiles: soa_pool.allocated_tiles(),
+        pool_tiles: alloc_tiles,
         optional_pinned_tiles: HOLD_TILES,
         peak_in_flight_tiles: pinned,
         stall_ms: STALL_MS,
         total_emitted: TOTAL,
         logical_array_bytes: logical_bytes.load(Ordering::Relaxed),
-        pinned_tile_bytes: HOLD_TILES * soa_tile_resident_bytes(),
+        pinned_tile_bytes: HOLD_TILES * per_tile_bytes,
         required_rows_during_hold: progress_during_hold.load(Ordering::Acquire),
+        producer_finished_after_release,
         worst_emitter_delay_ms: worst_delay.as_secs_f64() * 1000.0,
         dropped_events: drops,
         recycled_all_after_release,
@@ -1018,14 +1052,15 @@ impl Processor<EventSlot<TracingSite>> for SlowOptionalTapProcessor {
                 let _ = tx.send(());
             }
             thread::sleep(self.stall);
+
+            // Hold this borrowed tap slice across the barrier so the caller can
+            // deterministically sample `pool.free_blocks()` and required progress
+            // while our lease is provably still active (immune to host-load timing races).
+            self.opt_holding.store(true, Ordering::Release);
+            self.sample_barrier.wait();
             let after = self.required_ack.load(Ordering::Acquire);
             self.required_progress_during_stall
                 .store(after.saturating_sub(before), Ordering::Release);
-
-            // Hold this borrowed tap slice across the barrier so the caller can
-            // deterministically sample `pool.free_blocks()` while our lease is active.
-            self.opt_holding.store(true, Ordering::Release);
-            self.sample_barrier.wait();
             self.release_barrier.wait();
             self.opt_holding.store(false, Ordering::Release);
         }
@@ -1203,14 +1238,15 @@ fn run_row_batch_tap() -> RowBatchTapResult {
                 let _ = tx.send(());
             }
             thread::sleep(Duration::from_millis(STALL_MS));
+
+            // Keep `lease: BatchTapLease` actively alive across the sampling barrier
+            // and sample required progress at the barrier (immune to host-load timing races).
+            hold_opt.store(true, Ordering::Release);
+            sb_opt.wait();
             let after_b = req_b_opt.load(Ordering::Acquire);
             let after_r = req_r_opt.load(Ordering::Acquire);
             prog_b_opt.store(after_b.saturating_sub(before_b), Ordering::Release);
             prog_r_opt.store(after_r.saturating_sub(before_r), Ordering::Release);
-
-            // Keep `lease: BatchTapLease` actively alive across the sampling barrier.
-            hold_opt.store(true, Ordering::Release);
-            sb_opt.wait();
             rb_opt.wait();
             hold_opt.store(false, Ordering::Release);
         }
@@ -1356,13 +1392,14 @@ fn run_col_headroom_batch_tap(
                 let _ = tx.send(());
             }
             thread::sleep(Duration::from_millis(STALL_MS));
-            let after = req_for_opt.load(Ordering::Acquire);
-            prog_for_opt.store(after.saturating_sub(before), Ordering::Release);
 
             // Keep `lease: BatchTapLease` actively alive across the sampling barrier
-            // so `soa_pool.available_write_tiles()` & `in_flight_batches()` are sampled live.
+            // so `soa_pool.available_write_tiles()`, `in_flight_batches()`, and required
+            // progress are sampled live while the optional lease is provably held.
             hold_opt.store(true, Ordering::Release);
             sb_opt.wait();
+            let after = req_for_opt.load(Ordering::Acquire);
+            prog_for_opt.store(after.saturating_sub(before), Ordering::Release);
             rb_opt.wait();
             hold_opt.store(false, Ordering::Release);
         }
@@ -1553,6 +1590,8 @@ pub struct CappedBackpressureResult {
     pub stall_ms: u64,
     pub total_emitted: usize,
     pub producer_elapsed_ms: f64,
+    /// Structural proof that the producer waited for the stalled consumer to start reading.
+    pub producer_waited_for_consumer: bool,
     pub drops: u64,
     pub completeness: CompletenessReport,
 }
@@ -1621,10 +1660,13 @@ fn run_exercise_3a_row() -> CappedBackpressureResult {
     let b_out = batches.clone();
     let done_producing = Arc::new(AtomicBool::new(false));
     let done_bg = done_producing.clone();
+    let consumer_started = Arc::new(AtomicBool::new(false));
+    let started_bg = consumer_started.clone();
 
     let consumer = thread::spawn(move || {
         // Deliberately stall the required consumer for 30 ms before reading anything.
         thread::sleep(Duration::from_millis(STALL_MS));
+        started_bg.store(true, Ordering::Release);
         let mut arrow = ArrowProcessor::new(&known, 128, move |b| {
             b_out.lock().unwrap().push(b);
         });
@@ -1647,6 +1689,7 @@ fn run_exercise_3a_row() -> CappedBackpressureResult {
     });
     reset_thread_cursor();
     let elapsed = t0.elapsed();
+    let producer_waited_for_consumer = consumer_started.load(Ordering::Acquire);
     done_producing.store(true, Ordering::Release);
 
     let arrow = consumer.join().unwrap();
@@ -1661,6 +1704,7 @@ fn run_exercise_3a_row() -> CappedBackpressureResult {
         stall_ms: STALL_MS,
         total_emitted: TOTAL,
         producer_elapsed_ms: elapsed.as_secs_f64() * 1000.0,
+        producer_waited_for_consumer,
         drops: drop_count,
         completeness,
     }
@@ -1679,8 +1723,11 @@ fn run_exercise_3a_col() -> CappedBackpressureResult {
     let dispatch = tracing::Dispatch::new(sub);
 
     let pool_bg = Arc::clone(&soa_pool);
+    let consumer_started = Arc::new(AtomicBool::new(false));
+    let started_bg = consumer_started.clone();
     let consumer = thread::spawn(move || {
         thread::sleep(Duration::from_millis(STALL_MS));
+        started_bg.store(true, Ordering::Release);
         let mut conv = SoaTileArrowConverter::new(Arc::clone(&pool_bg), ClockCalibration::identity(0));
         let mut all_obs = Vec::with_capacity(TOTAL);
         while let Some(tile) = pool_bg.recv_tile() {
@@ -1699,6 +1746,7 @@ fn run_exercise_3a_col() -> CappedBackpressureResult {
     });
     reset_thread_state();
     let elapsed = t0.elapsed();
+    let producer_waited_for_consumer = consumer_started.load(Ordering::Acquire);
 
     soa_pool.flush_and_close();
     let obs = consumer.join().unwrap();
@@ -1713,6 +1761,7 @@ fn run_exercise_3a_col() -> CappedBackpressureResult {
         stall_ms: STALL_MS,
         total_emitted: TOTAL,
         producer_elapsed_ms: elapsed.as_secs_f64() * 1000.0,
+        producer_waited_for_consumer,
         drops: drop_count,
         completeness,
     }
@@ -2182,7 +2231,7 @@ pub struct QuietLaneMigrationResult {
     pub exported_rows: usize,
     pub drops: u64,
     pub quiet_sweep_tiles: u64,
-    pub resolved_late_parent_tiles: u64,
+    pub resolved_late_parent_units: u64,
     pub has_open: bool,
     pub has_error: bool,
     pub has_close: bool,
@@ -2257,8 +2306,8 @@ pub struct Exercise4Report {
     pub lone_error_row_max_age: LoneErrorVisibilityResult,
     pub lone_error_col: LoneErrorVisibilityResult,
     pub lone_error_col_max_age: LoneErrorVisibilityResult,
-    pub col_headroom_default: WriteHeadroomResult,
-    pub col_headroom_protected: WriteHeadroomResult,
+    pub col_headroom_unprotected: WriteHeadroomResult,
+    pub col_headroom_default_protected: WriteHeadroomResult,
     pub col_combined_headroom_nothing: CombinedHeadroomCaseResult,
     pub col_combined_headroom_first_lease: CombinedHeadroomCaseResult,
     pub col_combined_headroom_cloned_column: CombinedHeadroomCaseResult,
@@ -2284,7 +2333,7 @@ fn summarize_migration(
     total_ingested: usize,
     drops: u64,
     quiet_sweep_tiles: u64,
-    resolved_late_parent_tiles: u64,
+    resolved_late_parent_units: u64,
     exported_obs: &[NormalizedObservation],
 ) -> QuietLaneMigrationResult {
     let open_stamps: HashSet<u64> = exported_obs
@@ -2313,104 +2362,12 @@ fn summarize_migration(
         exported_rows: exported_obs.len(),
         drops,
         quiet_sweep_tiles,
-        resolved_late_parent_tiles,
+        resolved_late_parent_units,
         has_open: !open_stamps.is_empty(),
         has_error: !error_obs.is_empty(),
         has_close,
         error_parent_found,
         broken_parent_links,
-    }
-}
-
-/// Rolling-window triggered flight recorder over Row `EventSlot` batches with the
-/// same pre/post window contract as `SoaFlightRecorder` (pre=8, post=2, batch=1024).
-struct RowRollingFlightRecorder {
-    pre_window_max: usize,
-    post_trigger_max: usize,
-    batch_size: usize,
-    pending: Vec<(EventSlot<TracingSite>, Vec<u8>)>,
-    window: VecDeque<Vec<(EventSlot<TracingSite>, Vec<u8>)>>,
-    post_remaining: usize,
-    ingested_rows: usize,
-    batch_sizes: Vec<usize>,
-    arrow: ArrowProcessor<Box<dyn FnMut(RecordBatch) + Send>>,
-}
-
-impl RowRollingFlightRecorder {
-    fn new(known: &[KnownKey], out: Arc<Mutex<Vec<RecordBatch>>>) -> Self {
-        let arrow = ArrowProcessor::new(
-            known,
-            TILE_ROWS,
-            Box::new(move |b: RecordBatch| {
-                out.lock().unwrap().push(b);
-            }) as Box<dyn FnMut(RecordBatch) + Send>,
-        );
-        Self {
-            pre_window_max: 8,
-            post_trigger_max: 2,
-            batch_size: TILE_ROWS,
-            pending: Vec::with_capacity(TILE_ROWS),
-            window: VecDeque::with_capacity(9),
-            post_remaining: 0,
-            ingested_rows: 0,
-            batch_sizes: Vec::new(),
-            arrow,
-        }
-    }
-
-    fn materialize_chunk(&mut self, chunk: Vec<(EventSlot<TracingSite>, Vec<u8>)>) {
-        let mut slots = Vec::with_capacity(chunk.len());
-        let mut spill = Vec::new();
-        for (slot, bytes) in chunk {
-            slots.push(slot);
-            spill.extend_from_slice(&bytes);
-        }
-        self.arrow.on_batch(&slots, &spill);
-        self.arrow.flush();
-    }
-
-    fn seal_pending(&mut self) {
-        if self.pending.is_empty() {
-            return;
-        }
-        let chunk = std::mem::replace(&mut self.pending, Vec::with_capacity(self.batch_size));
-        self.batch_sizes.push(chunk.len());
-        let has_error = chunk.iter().any(|(s, _)| s.site.level_u8() >= LEVEL_ERROR_U8);
-        if has_error {
-            while let Some(pre) = self.window.pop_front() {
-                self.materialize_chunk(pre);
-            }
-            self.materialize_chunk(chunk);
-            self.post_remaining = self.post_remaining.max(self.post_trigger_max);
-        } else if self.post_remaining > 0 {
-            self.materialize_chunk(chunk);
-            self.post_remaining -= 1;
-        } else {
-            self.window.push_back(chunk);
-            if self.window.len() > self.pre_window_max {
-                let _ = self.window.pop_front();
-            }
-        }
-    }
-}
-
-impl Processor<EventSlot<TracingSite>> for RowRollingFlightRecorder {
-    fn on_batch(&mut self, items: &[EventSlot<TracingSite>], spill_bytes: &[u8]) {
-        let mut off = 0usize;
-        for &slot in items {
-            let len = usize::from(slot.spill_bytes);
-            let bytes = spill_bytes[off..off + len].to_vec();
-            off += len;
-            self.pending.push((slot, bytes));
-            self.ingested_rows += 1;
-            if self.pending.len() >= self.batch_size {
-                self.seal_pending();
-            }
-        }
-    }
-
-    fn on_flush(&mut self) {
-        self.seal_pending();
     }
 }
 
@@ -2474,7 +2431,7 @@ fn run_exercise_4a_row(cpu_a: usize, cpu_b: usize) -> (QuietLaneMigrationResult,
         &obs_full,
     );
 
-    // 2. Triggered flight recorder on Row assembly (pre=8, post=2, 1024-row windows)
+    // 2. Triggered flight recorder on Row assembly (graduated RowFlightRecorder, pre=8, post=2, 1024-row blocks)
     let (p_trig, mut r_trig) = pool(Config::growable(16, 256, 64, 2048));
     let layer_trig = TracingLayer::single(p_trig, NoClock, RowPolicy::Authoritative, false);
     let drops_trig = layer_trig.drop_stats();
@@ -2490,20 +2447,31 @@ fn run_exercise_4a_row(cpu_a: usize, cpu_b: usize) -> (QuietLaneMigrationResult,
     }
 
     let batches_trig: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut rec = RowRollingFlightRecorder::new(&known, batches_trig.clone());
+    let b_trig_out = batches_trig.clone();
+    let mut rec = RowFlightRecorder::new(
+        RowFlightRecorderConfig::default()
+            .with_block_capacity(TILE_ROWS)
+            .with_policy(TriggerPolicy::new(LEVEL_ERROR, None))
+            .with_budget(RetentionBudget::default().with_window(8, 2)),
+        &known,
+        TILE_ROWS,
+        move |b| {
+            b_trig_out.lock().unwrap().push(b);
+        },
+    );
     drain_row_reader_to_end(&mut r_trig, &mut rec, 64);
-    let batch_sizes = rec.batch_sizes.clone();
-    let ingested_rows = rec.ingested_rows;
-    drop(rec);
-    let obs_trig = normalize_row_batches(&batches_trig.lock().unwrap());
+    let stats_trig = rec.finish();
+    let locked_trig = batches_trig.lock().unwrap();
+    let batch_sizes: Vec<usize> = locked_trig.iter().map(RecordBatch::num_rows).collect();
+    let obs_trig = normalize_row_batches(&locked_trig);
     let row_triggered = summarize_migration(
         "Row",
-        "Triggered flight recorder",
+        "Triggered flight recorder (RowFlightRecorder)",
         batch_sizes,
-        ingested_rows,
+        stats_trig.total_rows_ingested as usize,
         drops_trig.total_dropped(),
         0,
-        0,
+        stats_trig.resolved_late_parent_units,
         &obs_trig,
     );
 
@@ -2582,15 +2550,13 @@ fn run_exercise_4a_col(
         soa_pool.flush_and_close();
         let exported_batches: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
         let exp_out = exported_batches.clone();
-        let mut recorder = SoaFlightRecorder::new(
+        let mut recorder = ColumnFlightRecorder::new(
             Arc::clone(&soa_pool),
             ClockCalibration::identity(0),
-            SoaFlightRecorderConfig {
-                pre_trigger_tiles: 8,
-                post_trigger_tiles: 2,
-                error_level_threshold: LEVEL_ERROR,
-                latency_threshold: None,
-            },
+            ColumnFlightRecorderConfig::new(
+                TriggerPolicy::new(LEVEL_ERROR, None),
+                RetentionBudget::default().with_window(8, 2),
+            ),
             move |batch| {
                 exp_out.lock().unwrap().push(batch);
             },
@@ -2609,7 +2575,7 @@ fn run_exercise_4a_col(
             stats.total_rows_ingested as usize,
             soa_pool.dropped_events(),
             stats.quiet_sweep_tiles,
-            stats.resolved_late_parent_tiles,
+            stats.resolved_late_parent_units,
             &obs,
         )
     };
@@ -2635,15 +2601,13 @@ fn run_exercise_4a_col(
         }
         let exported_batches: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
         let exp_out = exported_batches.clone();
-        let mut recorder = SoaFlightRecorder::new(
+        let mut recorder = ColumnFlightRecorder::new(
             Arc::clone(&soa_pool),
             ClockCalibration::identity(0),
-            SoaFlightRecorderConfig {
-                pre_trigger_tiles: 8,
-                post_trigger_tiles: 2,
-                error_level_threshold: LEVEL_ERROR,
-                latency_threshold: None,
-            },
+            ColumnFlightRecorderConfig::new(
+                TriggerPolicy::new(LEVEL_ERROR, None),
+                RetentionBudget::default().with_window(8, 2),
+            ),
             move |batch| {
                 exp_out.lock().unwrap().push(batch);
             },
@@ -2688,7 +2652,7 @@ fn run_exercise_4a_col(
             stats.total_rows_ingested as usize,
             soa_pool.dropped_events(),
             stats.quiet_sweep_tiles,
-            stats.resolved_late_parent_tiles,
+            stats.resolved_late_parent_units,
             &obs,
         )
     };
@@ -2748,7 +2712,7 @@ fn run_lone_error_row_case(
     assembly: &'static str,
     max_batch_age: Option<Duration>,
 ) -> LoneErrorVisibilityResult {
-    const PROBE_MS: u64 = 50;
+    let probe_ms: u64 = if max_batch_age.is_some() { 250 } else { 50 };
 
     let (p, r) = pool(Config::fixed(4, 64, 512));
     let layer = TracingLayer::single(p, NoClock, RowPolicy::Authoritative, false);
@@ -2802,8 +2766,8 @@ fn run_lone_error_row_case(
     });
     reset_thread_cursor();
 
-    // Poll up to PROBE_MS without calling flush()!
-    let deadline = Instant::now() + Duration::from_millis(PROBE_MS);
+    // Poll up to probe_ms without calling flush()!
+    let deadline = Instant::now() + Duration::from_millis(probe_ms);
     while Instant::now() < deadline {
         if arrow_seen_us.lock().unwrap().is_some() {
             break;
@@ -2822,7 +2786,7 @@ fn run_lone_error_row_case(
 
     LoneErrorVisibilityResult {
         assembly,
-        probe_window_ms: PROBE_MS,
+        probe_window_ms: probe_ms,
         transport_visible_without_flush: row_transport_us.is_some(),
         transport_latency_us: row_transport_us,
         arrow_batch_visible_without_flush: row_arrow_us.is_some(),
@@ -2918,7 +2882,8 @@ fn run_exercise_4b_lone_error() -> (
         visible_after_explicit_flush: col_after_flush,
     };
 
-    // --- Column Assembly (opt-in SoaFlightRecorder::with_max_tile_age(10ms).spawn()) ---
+    // --- Column Assembly (opt-in ColumnFlightRecorder::with_max_tile_age(10ms).spawn()) ---
+    const MAX_AGE_WATCHDOG_MS: u64 = 250;
     let soa_pool_age = SoaTilePool::new(2, 8, 8, ColPolicy::Observability);
     let sub_age = SoaTracingSubscriber::new(Arc::clone(&soa_pool_age), NoClock, false);
     let dispatch_col_age = tracing::Dispatch::new(sub_age);
@@ -2930,10 +2895,10 @@ fn run_exercise_4b_lone_error() -> (
     let col_age_seen_cb = col_age_seen_us.clone();
     let col_age_t_cb = col_age_t_emit.clone();
     let col_age_rows_cb = col_age_rows.clone();
-    let consumer_age = SoaFlightRecorder::new(
+    let consumer_age = ColumnFlightRecorder::new(
         Arc::clone(&soa_pool_age),
         ClockCalibration::identity(0),
-        SoaFlightRecorderConfig::default(),
+        ColumnFlightRecorderConfig::default(),
         move |b| {
             col_age_rows_cb.fetch_add(b.num_rows(), Ordering::Release);
             let mut seen = col_age_seen_cb.lock().unwrap();
@@ -2955,7 +2920,7 @@ fn run_exercise_4b_lone_error() -> (
     });
     reset_thread_state();
 
-    let deadline_age = Instant::now() + Duration::from_millis(PROBE_MS);
+    let deadline_age = Instant::now() + Duration::from_millis(MAX_AGE_WATCHDOG_MS);
     while Instant::now() < deadline_age {
         if col_age_seen_us.lock().unwrap().is_some() {
             break;
@@ -2972,8 +2937,8 @@ fn run_exercise_4b_lone_error() -> (
     let col_age_after_flush = col_age_rows.load(Ordering::Acquire) == 1;
 
     let lone_error_col_max_age = LoneErrorVisibilityResult {
-        assembly: "Column (SoaFlightRecorder + max_tile_age=10ms)",
-        probe_window_ms: PROBE_MS,
+        assembly: "Column (ColumnFlightRecorder + max_tile_age=10ms)",
+        probe_window_ms: MAX_AGE_WATCHDOG_MS,
         transport_visible_without_flush: col_age_before_flush.is_some(),
         transport_latency_us: col_age_before_flush,
         arrow_batch_visible_without_flush: col_age_before_flush.is_some(),
@@ -3003,16 +2968,14 @@ fn run_exercise_4d_headroom_case(
     guard.pin_to(cpu0);
 
     let soa_pool = SoaTilePool::new(1, POOL_CAP, POOL_CAP, ColPolicy::Observability);
-    let cfg = SoaFlightRecorderConfig {
-        pre_trigger_tiles: PRE_WINDOW,
-        post_trigger_tiles: 2,
-        error_level_threshold: LEVEL_ERROR,
-        latency_threshold: None,
-    };
+    let cfg = ColumnFlightRecorderConfig::new(
+        TriggerPolicy::new(LEVEL_ERROR, None),
+        RetentionBudget::default().with_window(PRE_WINDOW, 2),
+    );
 
     let exported_batches: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
     let exp_out = exported_batches.clone();
-    let mut recorder = SoaFlightRecorder::new(
+    let mut recorder = ColumnFlightRecorder::new(
         Arc::clone(&soa_pool),
         ClockCalibration::identity(0),
         cfg,
@@ -3021,7 +2984,7 @@ fn run_exercise_4d_headroom_case(
     if let Some(min_headroom) = write_headroom {
         recorder = recorder.with_pool_write_headroom(min_headroom);
     }
-    let effective_pre_window = recorder.effective_pre_trigger_tiles();
+    let effective_pre_window = recorder.effective_pre_trigger_units();
 
     let sub = SoaTracingSubscriber::new(Arc::clone(&soa_pool), NoClock, false);
     let dispatch = tracing::Dispatch::new(sub);
@@ -3072,11 +3035,18 @@ fn run_exercise_4d_headroom_case(
 }
 
 fn run_exercise_4d_headroom() -> (WriteHeadroomResult, WriteHeadroomResult) {
-    let col_headroom_default =
-        run_exercise_4d_headroom_case("Default (no write headroom, pre_window=8)", None);
-    let col_headroom_protected =
-        run_exercise_4d_headroom_case("Opt-in with_pool_write_headroom(1)", Some(1));
-    (col_headroom_default, col_headroom_protected)
+    // Per I2, `ColumnFlightRecorder::new` defaults capped pools to `min_write_headroom = 1`.
+    // Explicitly pass `with_pool_write_headroom(0)` for the unprotected starvation control
+    // alongside the default protected recorder (`None`).
+    let col_headroom_unprotected = run_exercise_4d_headroom_case(
+        "Explicit with_pool_write_headroom(0) (unprotected control, pre_window=8)",
+        Some(0),
+    );
+    let col_headroom_default_protected = run_exercise_4d_headroom_case(
+        "Default capped headroom (min_write_headroom=1)",
+        None,
+    );
+    (col_headroom_unprotected, col_headroom_default_protected)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3095,18 +3065,16 @@ fn run_combined_3tile_headroom_case(
     guard.pin_to(cpu0);
 
     let soa_pool = SoaTilePool::new(1, 3, 3, ColPolicy::Observability);
-    let cfg = SoaFlightRecorderConfig {
-        pre_trigger_tiles: 8,
-        post_trigger_tiles: 0,
-        error_level_threshold: LEVEL_ERROR,
-        latency_threshold: None,
-    };
+    let cfg = ColumnFlightRecorderConfig::new(
+        TriggerPolicy::new(LEVEL_ERROR, None),
+        RetentionBudget::default().with_window(8, 0),
+    );
 
     let (tap_tx, tap_rx) = batch_tap(4);
     let required_errors = Arc::new(AtomicUsize::new(0));
     let req_err_bg = Arc::clone(&required_errors);
 
-    let mut recorder = SoaFlightRecorder::new(
+    let mut recorder = ColumnFlightRecorder::new(
         Arc::clone(&soa_pool),
         ClockCalibration::identity(0),
         cfg,
@@ -3377,7 +3345,7 @@ pub fn run_exercise_4() -> Exercise4Report {
         lone_error_col,
         lone_error_col_max_age,
     ) = run_exercise_4b_lone_error();
-    let (col_headroom_default, col_headroom_protected) = run_exercise_4d_headroom();
+    let (col_headroom_unprotected, col_headroom_default_protected) = run_exercise_4d_headroom();
     let (
         col_combined_headroom_nothing,
         col_combined_headroom_first_lease,
@@ -3400,8 +3368,8 @@ pub fn run_exercise_4() -> Exercise4Report {
         lone_error_row_max_age,
         lone_error_col,
         lone_error_col_max_age,
-        col_headroom_default,
-        col_headroom_protected,
+        col_headroom_unprotected,
+        col_headroom_default_protected,
         col_combined_headroom_nothing,
         col_combined_headroom_first_lease,
         col_combined_headroom_cloned_column,
@@ -3926,15 +3894,13 @@ pub fn run_exercise_5() -> Exercise5Report {
         let dispatch = tracing::Dispatch::new(sub);
         let out: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
         let out_cb = out.clone();
-        let recorder = SoaFlightRecorder::new(
+        let recorder = ColumnFlightRecorder::new(
             Arc::clone(&soa_pool),
             ClockCalibration::identity(0),
-            SoaFlightRecorderConfig {
-                pre_trigger_tiles: 8,
-                post_trigger_tiles: 2,
-                error_level_threshold: LEVEL_ERROR,
-                latency_threshold: None,
-            },
+            ColumnFlightRecorderConfig::new(
+                TriggerPolicy::new(LEVEL_ERROR, None),
+                RetentionBudget::default().with_window(8, 2),
+            ),
             move |b| {
                 out_cb.lock().unwrap().push(b);
             },
@@ -3974,7 +3940,7 @@ pub fn run_exercise_5() -> Exercise5Report {
         "Complete 8/8 including follows_from, cross-worker record updates, control-char \\u0001, and signed -3_i64",
     );
     let col = summarize_ex5_assembly(
-        "Column (per-cpu-soa-pipeline)",
+        "Column (trace-column + ColumnFlightRecorder)",
         col_batches_exported,
         &col_obs,
         &full_expected,

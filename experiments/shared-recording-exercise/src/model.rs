@@ -1,5 +1,5 @@
 //! Common producer-free verification model normalizing Row (`trace-arrow`) and
-//! Column (`per-cpu-soa-pipeline`) Arrow `RecordBatch` outputs into a strictly
+//! Column (`trace-column`) Arrow `RecordBatch` outputs into a strictly
 //! typed [`NormalizedObservation`] stream without forcing a shared internal
 //! batch type or borrowing any producer-side dictionaries.
 
@@ -278,7 +278,7 @@ fn decode_tagged_extra_value(
 
 /// Fallible, producer-free normalizer for self-contained Arrow `RecordBatch`es
 /// produced by either the Row (`trace-arrow::ArrowProcessor`) or Column
-/// (`per-cpu-soa-pipeline`) assembly.
+/// (`trace-column`) assembly.
 ///
 /// Requires NO `SymbolDict`, `ArrowProcessor`, or `SoaTilePool`: decodes `extra`
 /// strictly from each batch's self-contained `Dictionary(UInt16, Utf8)` +
@@ -540,7 +540,7 @@ pub fn normalize_row_batches(batches: &[RecordBatch]) -> Vec<NormalizedObservati
     try_normalize_row_batches(batches).expect("valid self-contained row RecordBatches")
 }
 
-/// Fallible, producer-free normalizer for Column (`per-cpu-soa-pipeline`)
+/// Fallible, producer-free normalizer for Column (`trace-column`)
 /// Arrow `RecordBatch`es using the exact same `trace_arrow::decode_extra_row` +
 /// `ExtraValueTag` decoder as Row.
 pub fn try_normalize_column_batches(
@@ -550,7 +550,7 @@ pub fn try_normalize_column_batches(
 }
 
 /// Normalize Arrow `RecordBatch`es produced by the Column assembly
-/// (`per-cpu-soa-pipeline`) using ONLY the exported batches via the shared
+/// (`trace-column`) using ONLY the exported batches via the shared
 /// `trace_arrow::decode_extra_row` + `ExtraValueTag` path.
 pub fn normalize_column_batches(batches: &[RecordBatch]) -> Vec<NormalizedObservation> {
     try_normalize_column_batches(batches).expect("valid self-contained column RecordBatches")

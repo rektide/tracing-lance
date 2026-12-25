@@ -1,6 +1,8 @@
-//! Shared adversarial recording exercise comparing Row (`crates/*`)
-//! and Column (`experiments/per-cpu-soa-pipeline`) embedded assemblies under
-//! identical ordinary `tracing` workloads and strict completeness checks.
+//! Shared adversarial recording exercise comparing Row
+//! (`crates/{lease,event,capture,arrow,driver,flight-recorder}`) and Column
+//! (`crates/{column,flight-recorder,topology,cpu-hint}`) graduated workspace
+//! assemblies under identical ordinary `tracing` workloads and strict
+//! completeness checks.
 //!
 //! No common internal batch type is forced: each assembly emits its native
 //! Arrow `RecordBatch` representation, which [`model`] normalizes independently
@@ -12,8 +14,7 @@
 pub mod exercises;
 pub mod model;
 
-use per_cpu_soa_pipeline::pin_current_thread;
-use zonal_compio_lanes::sys::get_current_thread_affinity;
+use trace_topology::placement::{allowed_cpus, pin_current_thread};
 
 /// Parse a Linux CPU list (e.g. `"0-3,8-11"`, `"4"`) into sorted unique CPU IDs.
 pub fn parse_cpu_list(list: &str) -> Option<Vec<usize>> {
@@ -45,19 +46,9 @@ pub fn parse_cpu_list(list: &str) -> Option<Vec<usize>> {
     Some(cpus)
 }
 
-/// Read the calling thread's allowed CPUs from Linux `/proc/thread-self/status`
-/// (`Cpus_allowed_list:`), falling back to `get_current_thread_affinity`.
+/// Read the calling thread's allowed CPUs via [`trace_topology::placement::allowed_cpus`].
 pub fn current_thread_allowed_cpus() -> Vec<usize> {
-    #[cfg(target_os = "linux")]
-    if let Ok(status) = std::fs::read_to_string("/proc/thread-self/status")
-        && let Some(line) = status
-            .lines()
-            .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
-        && let Some(cpus) = parse_cpu_list(line)
-    {
-        return cpus;
-    }
-    get_current_thread_affinity(1024).unwrap_or_else(|_| vec![0])
+    allowed_cpus().unwrap_or_else(|_| vec![0])
 }
 
 /// RAII guard that restores the calling thread's CPU affinity mask on drop.
