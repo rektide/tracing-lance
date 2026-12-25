@@ -5,9 +5,11 @@ description: Explore future uses, run the Lance example, find current repair cas
 resource: /design/architecture/index.md
 status: draft
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-22 }
-updated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-24 }
+updated: { by: 'model:google/gemini-4-neon', at: 2026-12-25, note: 'Add post-graduation G8 matched-byte benchmark report and reflect closed defect register' }
 sources:
   - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Two waves, toolkit hardening, and the 3-step walk forward into synthesis, RingweaveSubscriber graduation, and durable WAL replay' }
+  - { resource: 'agy://dc58d440-1b97-4aa8-8d2c-432d4fd24e73', title: 'Link post-graduation G8 benchmark report and closed defect register in architecture reading map' }
+  - { resource: /design/architecture/bench-graduated0.gemini-4-neon.md, title: 'Post-graduation matched-byte mixed-schema benchmark results (G8) at 94936083' }
   - { resource: 'agy://ceca1498-5254-4280-a45c-24d2097fd1d9', title: 'Added toolkit-synthesis0.gemini-4-neon.md to the architecture reading map' }
   - { resource: /design/architecture/toolkit-synthesis0.gemini-4-neon.md, title: 'Flagship-plus-peer toolkit synthesis, seven-layer swappable decision stack, trade-off matrix, and graduation criteria' }
   - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Connect the shared exercise and graduation reviews to the repair register, new boundary probes and forward design' }
@@ -35,7 +37,8 @@ sources:
 2. **[Where Lance starts](../sinks/lance-tour0.gpt63a.md)** — [run the example](../sinks/lance-tour0.gpt63a.md#try-it) to see how a recording can be ahead of its queryable table, what a receipt covers and who saves the cursor.
 3. **[Record once, ask a better question tomorrow](recording-horizons0.gpt63a.md)** — a request across two starts, an analysis added after capture, and [an authoritative stream](recording-horizons0.gpt63a.md#the-authoritative-companion) that can answer a timed-out caller.
 4. **[After graduation at `b784ed44`](after-graduation0.gpt63a.md)** — the original writer and cross-run join failures. See [subsequent fixes](defects.md#closed) for local retained WAL at `c7887e6a`.
-5. **[Repair register](defects.md#reproduce-and-close)** — [capture and incidents](defects.md#complete-recording-and-incident-selection), [writer progress](defects.md#writer-progress-and-ownership), [topology](defects.md#topology-and-cooperative-workers) and [commands for both workspaces](defects.md#verify-permanent-suites).
+5. **[Post-graduation matched-byte benchmarks (`G8`)](bench-graduated0.gemini-4-neon.md)** — mixed-schema Row vs. Column measurements at `~16 MiB` matched buffer caps across Layer vs. Subscriber, streaming vs. live `MemTable` (including sink `close()`), buffered vs. `fdatasync`, paced vs. unpaced `Observability`, and independent decode verification at `94936083`.
+6. **[Repair register (closed)](defects.md)** — [all 32 defects closed](defects.md#closed), [B1/B2 and G1–G8 checks closed](defects.md#additional-checks), and [commands for both workspaces](defects.md#verify-permanent-suites).
 
 ## Earlier decisions and evidence
 
@@ -66,9 +69,11 @@ is maintained in a separate workspace. Start with these working combinations:
 - [Row or Column → local retained Lance WAL](../../crates/lance/tests/row_and_column_qualification.rs), including real process death and a new writer epoch.
 - [Elastic Row workers](../../crates/topology/tests/topology_suite.rs) and the distinct [cooperative Arrow IPC path](../../crates/topology/tests/compio_suite.rs).
 
-The **standalone experiments** below are earlier evidence. In particular the
+The **standalone experiments** below are earlier evidence (all `9/9` manifests
+aligned to workspace pins at `9ff857d9`; the
 [shared scorecard](../../experiments/shared-recording-exercise/Cargo.toml)
-still selects the experimental Column and zonal crates.
+now exercises the graduated Column, flight-recorder, and topology crates at
+`2ca1845a`).
 
 | Assembly | Exercised together | Limit of the comparison |
 |---|---|---|

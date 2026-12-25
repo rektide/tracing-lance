@@ -3,11 +3,14 @@ type: DefectRegister
 title: "Collector graduation: open defects and verification gaps"
 description: "Post-graduation findings at b784ed44, closure tests, remaining qualification gaps and the history of the original nineteen repairs."
 resource: /design/architecture/defects.md
-status: open
+status: closed
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-24 }
-updated: { by: 'model:google/gemini-4-neon', at: 2026-12-25, note: 'Close all post-graduation defects (W6–W8 + drop-abort/hard_link, C5, I2–I4, Z5–Z6, F6–F9, G5) with permanent tests' }
+updated: { by: 'model:google/gemini-4-neon', at: 2026-12-25, note: 'Close remaining housekeeping/benchmark items B1, B2 and G8 with fresh post-graduation matched-byte benchmarks' }
 sources:
-  - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Coordinate W1–W8, C1–C5, Z1–Z6, F1–F9, I1–I4, G1–G7 repairs and graduate crates/{column,lance,flight-recorder,topology}' }
+  - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Coordinate W1–W8, C1–C5, Z1–Z6, F1–F9, I1–I4, B1–B2, G1–G8 repairs and graduate crates/{column,lance,flight-recorder,topology}' }
+  - { resource: 'agy://dc58d440-1b97-4aa8-8d2c-432d4fd24e73', title: 'Execute G8 post-graduation matched-byte mixed-schema benchmarks and close B1, B2 and G8 in defects register' }
+  - { resource: /crates/lance/examples/bench_graduated.rs, title: 'Post-graduation matched-byte mixed-schema G8 benchmark harness' }
+  - { resource: /design/architecture/bench-graduated0.gemini-4-neon.md, title: 'Observed G8 matched-byte mixed-schema benchmark results across Parts A, B and C with independent decode verification' }
   - { resource: /crates/lance/tests/replay_integrity.rs, title: 'Graduated trace-lance W1–W4, W6–W8, drop-abort, hard_link atomic meta, G1 and G2 replay integrity suite' }
   - { resource: /crates/arrow/tests/end_to_end.rs, title: 'Graduated trace-arrow F9 reversed mixed/text occurrence order and F6 metadata tests' }
   - { resource: /crates/capture/src/lib.rs, title: 'Graduated trace-capture G5 oversized Row spill refusal and omission accounting test' }
@@ -34,9 +37,7 @@ sources:
 
 # Collector graduation: open defects and verification gaps
 
-**All 32 reproduced defects — the [original nineteen](#closed) plus all 13 post-graduation findings (W6–W8, C5, I2–I4, Z5–Z6, F6–F9) and both follow-up Lance drop-abort / atomic-metadata findings (`9181d285`) — are now closed** with permanent regression tests (`114/114` root workspace `--all-features` + `19/19` isolated `crates/lance` = **`133/133` tests passing, `0` ignored, `0` warnings**).
-
-Only the three housekeeping/benchmark items (**`B1`, `B2`, `G8`**) remain open in [Additional checks](#additional-checks).
+**All 32 reproduced defects — the [original nineteen](#closed) plus all 13 post-graduation findings (W6–W8, C5, I2–I4, Z5–Z6, F6–F9) and both follow-up Lance drop-abort / atomic-metadata findings (`9181d285`) — and all 10 additional checks (`B1`, `B2`, `G1`–`G8`) are now closed** with permanent regression tests (`114/114` root workspace `--all-features` + `19/19` isolated `crates/lance` = **`133/133` tests passing, `0` ignored, `0` warnings**) and fresh post-graduation matched-byte benchmarks ([`bench-graduated0.gemini-4-neon.md`](bench-graduated0.gemini-4-neon.md)).
 
 ## Verify permanent suites
 
@@ -56,8 +57,8 @@ establish the listed properties; the new controls qualify their scope.
 
 | ID | Standing | Resolution / What remains |
 |---|---|---|
-| B1 | **Open** ([build failures](column-gates0.gpt63a.md#checks-and-performance)) | Align historical experiments `zero-registry-frontends`, `memory-geometry-allocators`, and `predecessor-free-and-flight-recorder` to Arrow `59.3.3` / `tracing 0.1.45` (or mark them archived/pinned to their baseline revision). |
-| B2 | **Open** | Exercise graduated Column, recorder and topology directly in the [scorecard](../../experiments/shared-recording-exercise/Cargo.toml). Refresh or freeze old WAL and zonal locks; remove the old Column timing race from correctness criteria. |
+| B1 | **Closed (`9ff857d9`)** | All `9/9` Wave 1/2 experiment manifests and offline lockfiles are aligned to workspace Arrow `59.3.3` / `tracing 0.1.45` pins and pass `cargo check --locked --offline --all-targets`. |
+| B2 | **Closed (`2ca1845a`)** | [`experiments/shared-recording-exercise`](../../experiments/shared-recording-exercise/Cargo.toml) now exercises graduated `crates/{column,flight-recorder,topology,cpu-hint}` directly with barrier-based correctness checks instead of the old Column timing race. |
 | G1 | **Closed (`3d8ca9ba`, `c7887e6a`, `9181d285`)** | [`crates/lance/tests/replay_integrity.rs`](../../crates/lance/tests/replay_integrity.rs) enforces single-writer directory ownership (`DirWriterLock` + `temp + sync_data + hard_link` atomic non-overwriting metadata, W8), pre-await tainting on dropped/cancelled `put` futures with reopen reconciliation (W6), and `Drop` aborting `ShardWriter` before releasing `DirWriterLock` (`9181d285`). |
 | G2 | **Closed for local retained WAL (`2f6b2561`, `3d8ca9ba`, `c7887e6a`)** | [`crates/lance/tests/replay_integrity.rs`](../../crates/lance/tests/replay_integrity.rs#L834-L1074) verifies prefix `cumulative_rows` including mid-entry cuts and epoch fences (W7) and checks independent expected receipts via `LanceWalReader::replay_covering`, failing closed with `MissingAcknowledgedSuffix` when an acknowledged suffix is hidden and recovering after restore. |
 | G3 | **Closed (`3d8ca9ba`, `ff0e113b`)** | [`crates/lance`](../../crates/lance/tests/row_and_column_qualification.rs) qualifies real mixed `trace-column` output (WAL-only zero-copy, live MemTable via `put_detached_batch`, and multi-process `SIGKILL` + Epoch 2 resume) alongside Row and run-scoped `(capture_run_id, stamp)` joins (F6). |
@@ -65,7 +66,7 @@ establish the listed properties; the new controls qualify their scope.
 | G5 | **Closed (`352b02be`, `4138faac`)** | [Column](../../crates/column/tests/column_suite.rs) preserves `follows_from` under `DropUnknowns`; [Row](../../crates/capture/src/lib.rs#L964) tracks `DropStats::spill_omitted_fields` and refuses oversized `> u16::MAX` spills with `Refusal::SpillTooLarge` instead of silently dropping fields (`oversized_row_spill_is_refused_and_counted_not_silently_dropped`). |
 | G6 | **Closed (`f5e24606`, `dd8c6886`)** | [Real Row and Column adapters](../../crates/flight-recorder/tests/flight_recorder_suite.rs) share bounded tracking and selection policy, with Column default capped headroom (`I2`), callback-panic auto-abort (`I3`), and idle manual-trigger wake without `max_tile_age` (`I4`). |
 | G7 | **Software scope closed (`e0e7a9b5`, `86027fa1`)** | [Topology](../../crates/topology/tests/compio_suite.rs) separates placement, propagates elastic worker failure, reads back decoded Arrow IPC, returns explicit `LocalEmitError` (`Z5`), and closes both local/remote paths while resolving pending/late flushes on stop and I/O failure (`Z6`). Physical multi-socket NUMA remains host-dependent. |
-| G8 | **Open** ([perf comparability](graduation0.gpt63a.md#1-column-extract-ownership-leave-policy-replaceable)) | Re-run fresh mixed-schema Row vs. Column benchmarks at matched retained-byte budgets through independent decode (separating streaming vs. retaining sinks, paced vs. unpaced, synced vs. buffered) now that all four crates are graduated. |
+| G8 | **Closed (`94936083`)** | [`crates/lance/examples/bench_graduated.rs`](../../crates/lance/examples/bench_graduated.rs) re-runs fresh mixed-schema (`5` promoted + `3` nonempty typed `extra`) Row vs. Column benchmarks on the graduated crates at matched `~16 MiB` retained-byte caps (`128` Row blocks = `16.00 MiB` vs. runtime-measured `84` populated Column tiles = `15.88 MiB`), separating Layer vs. Subscriber, streaming vs. retaining (`WAL-only` vs. `MemTable` with `put_detached_batches`), buffered vs. `SyncData` (`fdatasync`), and paced vs. unpaced `Observability`, including full sink `close()` timing and independent `try_decode_batches` verification (`8/8` Part B + `4/4` Part C PASS). Results: [`bench-graduated0.gemini-4-neon.md`](bench-graduated0.gemini-4-neon.md). |
 
 ## Closed
 
