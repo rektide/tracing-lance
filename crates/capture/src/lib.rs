@@ -118,6 +118,7 @@ pub struct DropStats {
     pub no_grant: AtomicU64,
     pub busy: AtomicU64,
     pub spill_too_large: AtomicU64,
+    pub spill_omitted_fields: AtomicU64,
     pub closed: AtomicU64,
 }
 
@@ -145,6 +146,10 @@ impl DropStats {
             + self.busy.load(Ordering::Relaxed)
             + self.spill_too_large.load(Ordering::Relaxed)
             + self.closed.load(Ordering::Relaxed)
+    }
+
+    pub fn total_omissions(&self) -> u64 {
+        self.spill_omitted_fields.load(Ordering::Relaxed)
     }
 }
 
@@ -424,17 +429,29 @@ impl<C: Clock, S: EmitSink> CaptureCore<C, S> {
                 count: 0,
                 _pad: [0; 7],
             };
-            let first_callsite = {
+            let (first_callsite, omitted_fields) = {
                 let mut visitor = SpillVisitor {
                     slot: &mut slot,
                     spill,
                     render_debug: self.render_debug,
                     capture_callsite,
                     first_callsite: None,
+                    omitted_fields: 0,
+                    spilled_names: [""; 8],
+                    spilled_name_count: 0,
+                    spilled_names_overflow: false,
                 };
                 record(&mut visitor);
-                visitor.first_callsite
+                (visitor.first_callsite, visitor.omitted_fields)
             };
+            if omitted_fields > 0 {
+                let drops = self.sink.drops();
+                drops
+                    .spill_omitted_fields
+                    .fetch_add(omitted_fields, Ordering::Relaxed);
+                drops.record(Refusal::SpillTooLarge);
+                return None;
+            }
             slot.spill_bytes = spill.len() as u16;
             if kind == Kind::Record && slot.count == 0 && slot.spill_fields == 0 {
                 return None;
@@ -609,6 +626,10 @@ pub(crate) struct SpillVisitor<'a> {
     render_debug: bool,
     capture_callsite: bool,
     first_callsite: Option<Identifier>,
+    omitted_fields: u64,
+    spilled_names: [&'static str; 8],
+    spilled_name_count: usize,
+    spilled_names_overflow: bool,
 }
 
 impl SpillVisitor<'_> {
@@ -620,30 +641,68 @@ impl SpillVisitor<'_> {
     }
 
     #[inline]
+    fn note_spilled_name(&mut self, name: &'static str) {
+        if self.spilled_names_overflow {
+            return;
+        }
+        if self.spilled_names[..self.spilled_name_count].contains(&name) {
+            return;
+        }
+        if self.spilled_name_count < self.spilled_names.len() {
+            self.spilled_names[self.spilled_name_count] = name;
+            self.spilled_name_count += 1;
+        } else {
+            self.spilled_names_overflow = true;
+        }
+    }
+
+    #[inline]
+    fn has_spilled_name(&self, name: &str) -> bool {
+        if self.spilled_names_overflow {
+            return true;
+        }
+        if self.spilled_name_count == 0 {
+            return false;
+        }
+        self.spilled_names[..self.spilled_name_count].contains(&name)
+    }
+
+    #[inline]
     fn put_scalar(&mut self, f: &Field, tag: ScalarTag, spill_tag: SpillTag, bits: u64) {
         self.note_field(f);
         let fidx = f.index();
         if fidx >= 255 {
+            self.omitted_fields += 1;
             return;
         }
-        match self.slot.count {
-            0 => {
-                self.slot.idx0 = fidx as u8;
-                self.slot.tag0 = tag;
-                self.slot.v0 = bits;
-                self.slot.count = 1;
-            }
-            1 => {
-                self.slot.idx1 = fidx as u8;
-                self.slot.tag1 = tag;
-                self.slot.v1 = bits;
-                self.slot.count = 2;
-            }
-            _ => {
-                if push_spill_field(self.spill, fidx as u8, spill_tag, &bits.to_le_bytes()) {
-                    self.slot.spill_fields = self.slot.spill_fields.saturating_add(1);
+        // Once any occurrence of this field name has spilled on this row (or
+        // the small spilled-name set overflowed), route subsequent occurrences
+        // into `self.spill` too so inline values always strictly precede spill
+        // values in exact per-field visitation order.
+        if !self.has_spilled_name(f.name()) {
+            match self.slot.count {
+                0 => {
+                    self.slot.idx0 = fidx as u8;
+                    self.slot.tag0 = tag;
+                    self.slot.v0 = bits;
+                    self.slot.count = 1;
+                    return;
                 }
+                1 => {
+                    self.slot.idx1 = fidx as u8;
+                    self.slot.tag1 = tag;
+                    self.slot.v1 = bits;
+                    self.slot.count = 2;
+                    return;
+                }
+                _ => {}
             }
+        }
+        if push_spill_field(self.spill, fidx as u8, spill_tag, &bits.to_le_bytes()) {
+            self.slot.spill_fields = self.slot.spill_fields.saturating_add(1);
+            self.note_spilled_name(f.name());
+        } else {
+            self.omitted_fields += 1;
         }
     }
 }
@@ -672,6 +731,9 @@ impl Visit for SpillVisitor<'_> {
             && push_spill_field(self.spill, f.index() as u8, SpillTag::Utf8, value.as_bytes())
         {
             self.slot.spill_fields = self.slot.spill_fields.saturating_add(1);
+            self.note_spilled_name(f.name());
+        } else {
+            self.omitted_fields += 1;
         }
     }
     #[inline]
@@ -681,11 +743,18 @@ impl Visit for SpillVisitor<'_> {
             && push_spill_field(self.spill, f.index() as u8, SpillTag::Bytes, value)
         {
             self.slot.spill_fields = self.slot.spill_fields.saturating_add(1);
+            self.note_spilled_name(f.name());
+        } else {
+            self.omitted_fields += 1;
         }
     }
     fn record_debug(&mut self, f: &Field, value: &dyn fmt::Debug) {
         self.note_field(f);
-        if !self.render_debug || f.index() >= 255 {
+        if !self.render_debug {
+            return;
+        }
+        if f.index() >= 255 {
+            self.omitted_fields += 1;
             return;
         }
         let start = self.spill.len();
@@ -702,10 +771,12 @@ impl Visit for SpillVisitor<'_> {
                 self.spill[start + 2] = le[0];
                 self.spill[start + 3] = le[1];
                 self.slot.spill_fields = self.slot.spill_fields.saturating_add(1);
+                self.note_spilled_name(f.name());
                 return;
             }
         }
         self.spill.truncate(start);
+        self.omitted_fields += 1;
     }
 }
 
@@ -887,5 +958,88 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(summarize(&sr), summarize(&lr));
+    }
+
+    #[test]
+    fn oversized_row_spill_is_refused_and_counted_not_silently_dropped() {
+        for use_subscriber in [true, false] {
+            let (p, mut reader) = pool(Config::fixed(4, 32, 128 * 1024));
+            let (dispatch, drops) = if use_subscriber {
+                let sub = RingweaveSubscriber::new(p, NoClock, DeliveryPolicy::Authoritative)
+                    .with_render_debug(true);
+                let drops = sub.drops().clone();
+                (tracing::Dispatch::new(sub), drops)
+            } else {
+                let layer = TracingLayer::single(p, NoClock, DeliveryPolicy::Authoritative, true);
+                let drops = layer.drop_stats();
+                (
+                    tracing::Dispatch::new(tracing_subscriber::registry().with(layer)),
+                    drops,
+                )
+            };
+
+            let big_65536 = "x".repeat(65_536);
+            let max_fit_65520 = "y".repeat(65_520);
+            let half_a = "a".repeat(33_000);
+            let half_b = "b".repeat(33_000);
+
+            reset_thread_cursor();
+            tracing::dispatcher::with_default(&dispatch, || {
+                // 1. Single field exceeding u16::MAX (65,536 bytes): must be refused, NOT silently truncated.
+                tracing::info!(status = 42_u64, payload = big_65536.as_str());
+                assert_eq!(drops.spill_too_large.load(Ordering::Relaxed), 1);
+                assert_eq!(drops.spill_omitted_fields.load(Ordering::Relaxed), 1);
+                assert_eq!(drops.total_omissions(), 1);
+                assert_eq!(drops.total_dropped(), 1);
+
+                // 2. Max-fitting payload (65,520 bytes + 4-byte spill header <= 65,535): succeeds with 0 new drops.
+                tracing::info!(status = 43_u64, payload = max_fit_65520.as_str());
+                assert_eq!(drops.spill_too_large.load(Ordering::Relaxed), 1);
+                assert_eq!(drops.spill_omitted_fields.load(Ordering::Relaxed), 1);
+                assert_eq!(drops.total_dropped(), 1);
+
+                // 3. Aggregate spill exceeding u16::MAX across two fields (33,000 + 33,000): also refused & counted.
+                tracing::info!(a = half_a.as_str(), b = half_b.as_str());
+                assert_eq!(drops.spill_too_large.load(Ordering::Relaxed), 2);
+                assert_eq!(drops.spill_omitted_fields.load(Ordering::Relaxed), 2);
+                assert_eq!(drops.total_omissions(), 2);
+                assert_eq!(drops.total_dropped(), 2);
+            });
+            reset_thread_cursor();
+
+            struct CollectWithSpill(Vec<(EventSlot<TracingSite>, Vec<u8>)>);
+            impl Processor<EventSlot<TracingSite>> for CollectWithSpill {
+                fn on_batch(&mut self, items: &[EventSlot<TracingSite>], spill_bytes: &[u8]) {
+                    let mut off = 0usize;
+                    for slot in items {
+                        let sb = usize::from(slot.spill_bytes);
+                        self.0.push((*slot, spill_bytes[off..off + sb].to_vec()));
+                        off += sb;
+                    }
+                }
+            }
+
+            let mut collector = CollectWithSpill(Vec::new());
+            while !reader.try_seal() {
+                reader.sweep_active(32, true, &mut collector);
+            }
+            while reader.sweep_active(32, true, &mut collector) > 0 {}
+
+            // Only the 65,520-byte valid event was admitted; neither incomplete oversized row leaked through.
+            assert_eq!(
+                collector.0.len(),
+                1,
+                "use_subscriber={use_subscriber}: only the complete fitting row may be admitted"
+            );
+            let (slot, spill) = &collector.0[0];
+            assert_eq!(slot.count, 1);
+            assert_eq!(slot.v0, 43);
+            let mut decoded_payload = None;
+            trace_event::decode_spill_fields(spill, |_idx, tag, bytes| {
+                assert_eq!(tag, SpillTag::Utf8);
+                decoded_payload = Some(std::str::from_utf8(bytes).unwrap().to_owned());
+            });
+            assert_eq!(decoded_payload.as_deref(), Some(max_fit_65520.as_str()));
+        }
     }
 }

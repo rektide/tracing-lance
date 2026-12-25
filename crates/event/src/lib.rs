@@ -179,20 +179,46 @@ pub fn decode_spill_fields<'a>(
 
 static NEXT_THREAD_IDX: AtomicU32 = AtomicU32::new(1);
 
+const ORDINAL_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+#[cold]
+fn alloc_thread_prefix() -> u64 {
+    loop {
+        let raw = NEXT_THREAD_IDX.fetch_add(1, Ordering::Relaxed) & 0xFFFF;
+        if raw != 0 {
+            return u64::from(raw) << 48;
+        }
+    }
+}
+
 thread_local! {
-    static THREAD_PREFIX: u64 = u64::from(NEXT_THREAD_IDX.fetch_add(1, Ordering::Relaxed) & 0xFFFF) << 48;
+    static THREAD_PREFIX: Cell<u64> = Cell::new(alloc_thread_prefix());
     static ORDINAL: Cell<u64> = const { Cell::new(0) };
 }
 
 #[inline]
 pub fn next_stamp() -> u64 {
-    let tid = THREAD_PREFIX.with(|t| *t);
-    let ord = ORDINAL.with(|c| {
-        let next = c.get().wrapping_add(1) & 0x0000_FFFF_FFFF_FFFF;
-        c.set(next);
-        next.max(1)
-    });
-    tid | ord
+    ORDINAL.with(|c| {
+        let cur = c.get();
+        let (tid, ord) = if cur < ORDINAL_MASK {
+            let next = cur + 1;
+            c.set(next);
+            (THREAD_PREFIX.with(Cell::get), next)
+        } else {
+            let fresh_tid = alloc_thread_prefix();
+            THREAD_PREFIX.with(|t| t.set(fresh_tid));
+            c.set(1);
+            (fresh_tid, 1)
+        };
+        tid | ord
+    })
+}
+
+/// Test-only helper to jump the current thread's 48-bit stamp ordinal to a
+/// deterministic boundary (e.g. `0`, `(1 << 36) - 1`, `1 << 36`, or `0xFFFF_FFFF_FFFF`).
+#[doc(hidden)]
+pub fn set_thread_ordinal_for_test(ordinal: u64) {
+    ORDINAL.with(|c| c.set(ordinal & ORDINAL_MASK));
 }
 
 #[inline]
@@ -226,5 +252,42 @@ pub fn direct_event_2(
         tag1,
         count: 2,
         _pad: [0; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_stamp_rotates_thread_prefix_at_48_bit_ordinal_boundary() {
+        let handle = std::thread::spawn(|| {
+            set_thread_ordinal_for_test(0);
+            let s1 = next_stamp();
+            let tid1 = stamp_thread_idx(s1);
+            assert_eq!(s1 & ORDINAL_MASK, 1);
+            assert_ne!(tid1, 0);
+
+            set_thread_ordinal_for_test((1u64 << 36) - 1);
+            let s_hi = next_stamp();
+            assert_eq!(stamp_thread_idx(s_hi), tid1);
+            assert_eq!(s_hi & ORDINAL_MASK, 1u64 << 36);
+
+            set_thread_ordinal_for_test(ORDINAL_MASK - 1);
+            let s_max = next_stamp();
+            assert_eq!(stamp_thread_idx(s_max), tid1);
+            assert_eq!(s_max & ORDINAL_MASK, ORDINAL_MASK);
+
+            let s_rot = next_stamp();
+            let tid2 = stamp_thread_idx(s_rot);
+            assert_ne!(tid2, 0);
+            assert_ne!(
+                tid2, tid1,
+                "reaching 48-bit ordinal ceiling must rotate to a fresh thread prefix"
+            );
+            assert_eq!(s_rot & ORDINAL_MASK, 1);
+            assert_ne!(s_rot, s1);
+        });
+        handle.join().expect("thread panicked");
     }
 }

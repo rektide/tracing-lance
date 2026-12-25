@@ -136,23 +136,185 @@ const META_ID_CACHE_CAP: usize = 8;
 const MAX_INLINE_META_ID: usize = 4094;
 const META_ID_SHIFT: u32 = 36;
 const META_ID_MASK: u64 = 0xFFF;
+const OVERFLOW_META_TAG: u64 = 0xFFF;
 const LOW36_MASK: u64 = (1u64 << META_ID_SHIFT) - 1;
 const THREAD_PREFIX_MASK: u64 = 0xFFFF_u64 << 48;
 const STAMP_MASK: u64 = THREAD_PREFIX_MASK | LOW36_MASK;
+const ORDINAL_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+#[inline(always)]
+fn is_overflow_id(raw_id: u64) -> bool {
+    ((raw_id >> META_ID_SHIFT) & META_ID_MASK) == OVERFLOW_META_TAG
+}
 
 #[inline(always)]
 fn unpack_stamp(packed_id: u64) -> u64 {
     packed_id & STAMP_MASK
 }
 
+#[derive(Clone, Copy)]
+struct StackEntry {
+    raw_id: u64,
+    full_stamp: u64,
+    meta: &'static Metadata<'static>,
+}
+
+const EMPTY_STACK_ENTRY: StackEntry = StackEntry {
+    raw_id: 0,
+    full_stamp: 0,
+    meta: &LIFECYCLE_META,
+};
+
 struct SpanStack {
-    inline: [(u64, &'static Metadata<'static>); INLINE_STACK_CAP],
+    inline: [StackEntry; INLINE_STACK_CAP],
     len: usize,
-    overflow: Vec<(u64, &'static Metadata<'static>)>,
-    recent: [(u64, &'static Metadata<'static>); RECENT_CACHE_CAP],
+    overflow: Vec<StackEntry>,
+    recent: [StackEntry; RECENT_CACHE_CAP],
     recent_cursor: usize,
-    last_id: u64,
-    last_meta: &'static Metadata<'static>,
+    last: StackEntry,
+}
+
+impl SpanStack {
+    fn new() -> Self {
+        Self {
+            inline: [EMPTY_STACK_ENTRY; INLINE_STACK_CAP],
+            len: 0,
+            overflow: Vec::new(),
+            recent: [EMPTY_STACK_ENTRY; RECENT_CACHE_CAP],
+            recent_cursor: 0,
+            last: EMPTY_STACK_ENTRY,
+        }
+    }
+
+    #[inline]
+    fn current(&self) -> Option<(u64, &'static Metadata<'static>)> {
+        if let Some(&top) = self.overflow.last() {
+            Some((top.raw_id, top.meta))
+        } else if self.len > 0 {
+            let top = self.inline[self.len - 1];
+            Some((top.raw_id, top.meta))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn current_stamp(&self) -> u64 {
+        if let Some(&top) = self.overflow.last() {
+            top.full_stamp
+        } else if self.len > 0 {
+            self.inline[self.len - 1].full_stamp
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn remember(&mut self, raw_id: u64, full_stamp: u64, meta: &'static Metadata<'static>) {
+        let entry = StackEntry {
+            raw_id,
+            full_stamp,
+            meta,
+        };
+        self.last = entry;
+        let idx = self.recent_cursor;
+        self.recent[idx] = entry;
+        self.recent_cursor = (idx + 1) & (RECENT_CACHE_CAP - 1);
+    }
+
+    #[inline]
+    fn lookup_span(&self, raw_id: u64) -> Option<(u64, &'static Metadata<'static>)> {
+        if self.last.raw_id == raw_id {
+            return Some((self.last.full_stamp, self.last.meta));
+        }
+        if self.len > 0 && self.inline[self.len - 1].raw_id == raw_id {
+            let e = self.inline[self.len - 1];
+            return Some((e.full_stamp, e.meta));
+        }
+        for &e in &self.recent {
+            if e.raw_id == raw_id {
+                return Some((e.full_stamp, e.meta));
+            }
+        }
+        for &e in self.inline[..self.len].iter().rev() {
+            if e.raw_id == raw_id {
+                return Some((e.full_stamp, e.meta));
+            }
+        }
+        for &e in self.overflow.iter().rev() {
+            if e.raw_id == raw_id {
+                return Some((e.full_stamp, e.meta));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn push(&mut self, raw_id: u64, full_stamp: u64, meta: &'static Metadata<'static>) {
+        let entry = StackEntry {
+            raw_id,
+            full_stamp,
+            meta,
+        };
+        self.last = entry;
+        if self.len < INLINE_STACK_CAP && self.overflow.is_empty() {
+            self.inline[self.len] = entry;
+            self.len += 1;
+        } else {
+            self.overflow.push(entry);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self, raw_id: u64) -> Option<(u64, &'static Metadata<'static>)> {
+        if self.overflow.is_empty() {
+            if self.len > 0 && self.inline[self.len - 1].raw_id == raw_id {
+                self.len -= 1;
+                let e = self.inline[self.len];
+                self.last = e;
+                return Some((e.full_stamp, e.meta));
+            }
+        } else if let Some(&top) = self.overflow.last()
+            && top.raw_id == raw_id
+        {
+            self.overflow.pop();
+            self.last = top;
+            return Some((top.full_stamp, top.meta));
+        }
+        self.pop_out_of_order(raw_id)
+    }
+
+    #[cold]
+    fn pop_out_of_order(&mut self, raw_id: u64) -> Option<(u64, &'static Metadata<'static>)> {
+        if let Some(pos) = self.overflow.iter().rposition(|e| e.raw_id == raw_id) {
+            let e = self.overflow.remove(pos);
+            self.last = e;
+            return Some((e.full_stamp, e.meta));
+        }
+        if let Some(pos) = self.inline[..self.len]
+            .iter()
+            .rposition(|e| e.raw_id == raw_id)
+        {
+            let e = self.inline[pos];
+            for i in pos..self.len - 1 {
+                self.inline[i] = self.inline[i + 1];
+            }
+            self.len -= 1;
+            if !self.overflow.is_empty() {
+                let promoted = self.overflow.remove(0);
+                self.inline[self.len] = promoted;
+                self.len += 1;
+            }
+            self.last = e;
+            return Some((e.full_stamp, e.meta));
+        }
+        None
+    }
+}
+
+struct SubscriberStacks {
+    /// Per-subscriber entered-span stacks on this thread (typically 1–2 entries).
+    entries: Vec<(u64, SpanStack)>,
     meta_ids: [(u64, usize, u16); META_ID_CACHE_CAP],
     meta_id_cursor: usize,
     last_meta_sub: u64,
@@ -160,22 +322,45 @@ struct SpanStack {
     last_meta_id: u16,
 }
 
-impl SpanStack {
+impl SubscriberStacks {
     fn new() -> Self {
         Self {
-            inline: [(0, &LIFECYCLE_META); INLINE_STACK_CAP],
-            len: 0,
-            overflow: Vec::new(),
-            recent: [(0, &LIFECYCLE_META); RECENT_CACHE_CAP],
-            recent_cursor: 0,
-            last_id: 0,
-            last_meta: &LIFECYCLE_META,
+            entries: Vec::new(),
             meta_ids: [(0, 0, 0); META_ID_CACHE_CAP],
             meta_id_cursor: 0,
             last_meta_sub: 0,
             last_meta_ptr: 0,
             last_meta_id: 0,
         }
+    }
+
+    #[inline]
+    fn get(&self, sub_id: u64) -> Option<&SpanStack> {
+        for (id, stack) in &self.entries {
+            if *id == sub_id {
+                return Some(stack);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn get_mut_existing(&mut self, sub_id: u64) -> Option<&mut SpanStack> {
+        for (id, stack) in &mut self.entries {
+            if *id == sub_id {
+                return Some(stack);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn get_or_insert(&mut self, sub_id: u64) -> &mut SpanStack {
+        if let Some(pos) = self.entries.iter().position(|(id, _)| *id == sub_id) {
+            return &mut self.entries[pos].1;
+        }
+        self.entries.push((sub_id, SpanStack::new()));
+        &mut self.entries.last_mut().unwrap().1
     }
 
     #[inline]
@@ -205,132 +390,49 @@ impl SpanStack {
     }
 
     #[inline]
-    fn current(&self) -> Option<(u64, &'static Metadata<'static>)> {
-        if let Some(&top) = self.overflow.last() {
-            Some(top)
-        } else if self.len > 0 {
-            Some(self.inline[self.len - 1])
-        } else {
-            None
-        }
+    fn current(&self, sub_id: u64) -> Option<(u64, &'static Metadata<'static>)> {
+        self.get(sub_id).and_then(SpanStack::current)
     }
 
     #[inline]
-    fn current_id(&self) -> u64 {
-        let packed = if !self.overflow.is_empty() {
-            self.overflow[self.overflow.len() - 1].0
-        } else if self.len > 0 {
-            self.inline[self.len - 1].0
-        } else {
-            0
-        };
-        unpack_stamp(packed)
+    fn current_stamp(&self, sub_id: u64) -> u64 {
+        self.get(sub_id).map_or(0, SpanStack::current_stamp)
     }
 
     #[inline]
-    fn remember(&mut self, id: u64, meta: &'static Metadata<'static>) {
-        self.last_id = id;
-        self.last_meta = meta;
-        let idx = self.recent_cursor;
-        self.recent[idx] = (id, meta);
-        self.recent_cursor = (idx + 1) & (RECENT_CACHE_CAP - 1);
+    fn lookup_span(&self, sub_id: u64, raw_id: u64) -> Option<(u64, &'static Metadata<'static>)> {
+        self.get(sub_id).and_then(|s| s.lookup_span(raw_id))
     }
 
     #[inline]
-    fn lookup_meta(&self, id: u64) -> Option<&'static Metadata<'static>> {
-        if self.last_id == id {
-            return Some(self.last_meta);
-        }
-        if self.len > 0 && self.inline[self.len - 1].0 == id {
-            return Some(self.inline[self.len - 1].1);
-        }
-        for &(entry_id, meta) in &self.recent {
-            if entry_id == id {
-                return Some(meta);
-            }
-        }
-        for &(entry_id, meta) in self.inline[..self.len].iter().rev() {
-            if entry_id == id {
-                return Some(meta);
-            }
-        }
-        for &(entry_id, meta) in self.overflow.iter().rev() {
-            if entry_id == id {
-                return Some(meta);
-            }
-        }
-        None
+    fn remember(
+        &mut self,
+        sub_id: u64,
+        raw_id: u64,
+        full_stamp: u64,
+        meta: &'static Metadata<'static>,
+    ) {
+        self.get_or_insert(sub_id).remember(raw_id, full_stamp, meta);
     }
 
     #[inline]
-    fn push(&mut self, id: u64, meta: &'static Metadata<'static>) {
-        self.last_id = id;
-        self.last_meta = meta;
-        if self.len < INLINE_STACK_CAP && self.overflow.is_empty() {
-            self.inline[self.len] = (id, meta);
-            self.len += 1;
-        } else {
-            self.overflow.push((id, meta));
-        }
+    fn push(
+        &mut self,
+        sub_id: u64,
+        raw_id: u64,
+        full_stamp: u64,
+        meta: &'static Metadata<'static>,
+    ) {
+        self.get_or_insert(sub_id).push(raw_id, full_stamp, meta);
     }
 
     #[inline]
-    fn pop(&mut self, id: u64) -> Option<&'static Metadata<'static>> {
-        if self.overflow.is_empty() {
-            if self.len > 0 && self.inline[self.len - 1].0 == id {
-                self.len -= 1;
-                let meta = self.inline[self.len].1;
-                self.last_id = id;
-                self.last_meta = meta;
-                return Some(meta);
-            }
-        } else if let Some(&(top_id, top_meta)) = self.overflow.last()
-            && top_id == id
-        {
-            self.overflow.pop();
-            self.last_id = id;
-            self.last_meta = top_meta;
-            return Some(top_meta);
-        }
-        self.pop_out_of_order(id)
-    }
-
-    #[cold]
-    fn pop_out_of_order(&mut self, id: u64) -> Option<&'static Metadata<'static>> {
-        if let Some(pos) = self.overflow.iter().rposition(|&(eid, _)| eid == id) {
-            let (_, meta) = self.overflow.remove(pos);
-            self.last_id = id;
-            self.last_meta = meta;
-            return Some(meta);
-        }
-        if let Some(pos) = self.inline[..self.len]
-            .iter()
-            .rposition(|&(eid, _)| eid == id)
-        {
-            let (_, meta) = self.inline[pos];
-            for i in pos..self.len - 1 {
-                self.inline[i] = self.inline[i + 1];
-            }
-            self.len -= 1;
-            if !self.overflow.is_empty() {
-                let promoted = self.overflow.remove(0);
-                self.inline[self.len] = promoted;
-                self.len += 1;
-            }
-            self.last_id = id;
-            self.last_meta = meta;
-            return Some(meta);
-        }
-        None
+    fn pop(&mut self, sub_id: u64, raw_id: u64) -> Option<(u64, &'static Metadata<'static>)> {
+        self.get_mut_existing(sub_id).and_then(|s| s.pop(raw_id))
     }
 
     fn clear(&mut self) {
-        self.len = 0;
-        self.overflow.clear();
-        self.recent = [(0, &LIFECYCLE_META); RECENT_CACHE_CAP];
-        self.recent_cursor = 0;
-        self.last_id = 0;
-        self.last_meta = &LIFECYCLE_META;
+        self.entries.clear();
         self.meta_ids = [(0, 0, 0); META_ID_CACHE_CAP];
         self.meta_id_cursor = 0;
         self.last_meta_sub = 0;
@@ -342,7 +444,7 @@ impl SpanStack {
 thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static TLS_PLANS: RefCell<TlsPlanCache> = RefCell::new(TlsPlanCache::new());
-    static SPAN_STACK: RefCell<SpanStack> = RefCell::new(SpanStack::new());
+    static SPAN_STACKS: RefCell<SubscriberStacks> = RefCell::new(SubscriberStacks::new());
     static WEAVE_CURRENT_PARENT: Cell<u64> = const { Cell::new(0) };
     static THREAD_DIRECT: RefCell<Option<Arc<SoaDirectSink>>> = const { RefCell::new(None) };
 }
@@ -350,7 +452,7 @@ thread_local! {
 /// Reset current thread's cached span stack and plan cache (handy in tests).
 pub fn reset_thread_state() {
     TLS_PLANS.with_borrow_mut(TlsPlanCache::clear);
-    SPAN_STACK.with_borrow_mut(SpanStack::clear);
+    SPAN_STACKS.with_borrow_mut(SubscriberStacks::clear);
     WEAVE_CURRENT_PARENT.with(|c| c.set(0));
 }
 
@@ -986,6 +1088,12 @@ struct CloneEntry {
     meta: &'static Metadata<'static>,
 }
 
+#[derive(Clone, Copy)]
+struct OverflowSpan {
+    full_stamp: u64,
+    meta: &'static Metadata<'static>,
+}
+
 /// Zero-`Registry` [`tracing::Subscriber`] writing directly into a per-CPU
 /// [`SoaTilePool`].
 ///
@@ -1008,8 +1116,9 @@ pub struct SoaTracingSubscriber<
     clone_table: Mutex<HashMap<u64, CloneEntry>>,
     span_metas: Arc<boxcar::Vec<&'static Metadata<'static>>>,
     span_meta_ids: RwLock<HashMap<usize, u16>>,
-    overflow_metas_active: AtomicUsize,
-    span_meta_overflow: Mutex<HashMap<u64, &'static Metadata<'static>>>,
+    next_overflow_handle: AtomicU64,
+    overflow_spans_active: AtomicUsize,
+    overflow_spans: RwLock<HashMap<u64, OverflowSpan>>,
     callsites: RwLock<HashMap<Identifier, &'static Metadata<'static>>>,
     _policies: PhantomData<(E, I, B)>,
 }
@@ -1038,8 +1147,9 @@ impl<C: Clock, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> SoaTracingSubscribe
             clone_table: Mutex::new(HashMap::new()),
             span_metas: Arc::new(boxcar::Vec::new()),
             span_meta_ids: RwLock::new(HashMap::new()),
-            overflow_metas_active: AtomicUsize::new(0),
-            span_meta_overflow: Mutex::new(HashMap::new()),
+            next_overflow_handle: AtomicU64::new(1),
+            overflow_spans_active: AtomicUsize::new(0),
+            overflow_spans: RwLock::new(HashMap::new()),
             callsites: RwLock::new(HashMap::new()),
             _policies: PhantomData,
         }
@@ -1057,8 +1167,9 @@ impl<C: Clock, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> SoaTracingSubscribe
             clone_table: self.clone_table,
             span_metas: self.span_metas,
             span_meta_ids: self.span_meta_ids,
-            overflow_metas_active: self.overflow_metas_active,
-            span_meta_overflow: self.span_meta_overflow,
+            next_overflow_handle: self.next_overflow_handle,
+            overflow_spans_active: self.overflow_spans_active,
+            overflow_spans: self.overflow_spans,
             callsites: self.callsites,
             _policies: PhantomData,
         }
@@ -1076,8 +1187,9 @@ impl<C: Clock, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> SoaTracingSubscribe
             clone_table: self.clone_table,
             span_metas: self.span_metas,
             span_meta_ids: self.span_meta_ids,
-            overflow_metas_active: self.overflow_metas_active,
-            span_meta_overflow: self.span_meta_overflow,
+            next_overflow_handle: self.next_overflow_handle,
+            overflow_spans_active: self.overflow_spans_active,
+            overflow_spans: self.overflow_spans,
             callsites: self.callsites,
             _policies: PhantomData,
         }
@@ -1095,8 +1207,9 @@ impl<C: Clock, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> SoaTracingSubscribe
             clone_table: self.clone_table,
             span_metas: self.span_metas,
             span_meta_ids: self.span_meta_ids,
-            overflow_metas_active: self.overflow_metas_active,
-            span_meta_overflow: self.span_meta_overflow,
+            next_overflow_handle: self.next_overflow_handle,
+            overflow_spans_active: self.overflow_spans_active,
+            overflow_spans: self.overflow_spans,
             callsites: self.callsites,
             _policies: PhantomData,
         }
@@ -1109,6 +1222,12 @@ impl<C: Clock, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> SoaTracingSubscribe
 
     pub fn pool(&self) -> &Arc<SoaTilePool> {
         &self.pool
+    }
+
+    /// Number of currently live span IDs tracked in the cold overflow table.
+    #[inline]
+    pub fn active_overflow_spans(&self) -> usize {
+        self.overflow_spans_active.load(Ordering::Acquire)
     }
 
     #[cold]
@@ -1140,95 +1259,126 @@ impl<C: Clock, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> SoaTracingSubscribe
     #[inline]
     fn span_meta_id(&self, meta: &'static Metadata<'static>) -> u16 {
         let meta_ptr = std::ptr::from_ref(meta) as usize;
-        if let Some(id) = SPAN_STACK.with_borrow_mut(|s| s.lookup_meta_id(self.sub_id, meta_ptr)) {
+        if let Some(id) = SPAN_STACKS.with_borrow_mut(|s| s.lookup_meta_id(self.sub_id, meta_ptr)) {
             return id;
         }
         let id = self.register_span_meta(meta);
-        SPAN_STACK.with_borrow_mut(|s| s.remember_meta_id(self.sub_id, meta_ptr, id));
+        SPAN_STACKS.with_borrow_mut(|s| s.remember_meta_id(self.sub_id, meta_ptr, id));
         id
     }
 
     #[cold]
-    fn insert_overflow_meta(&self, span_key: u64, meta: &'static Metadata<'static>) {
+    fn insert_overflow_span(&self, full_stamp: u64, meta: &'static Metadata<'static>) -> u64 {
+        let handle = self.next_overflow_handle.fetch_add(1, Ordering::Relaxed);
+        let overflow_id = ((handle >> META_ID_SHIFT) << 48)
+            | (OVERFLOW_META_TAG << META_ID_SHIFT)
+            | (handle & LOW36_MASK);
         let mut map = self
-            .span_meta_overflow
-            .lock()
+            .overflow_spans
+            .write()
             .unwrap_or_else(|e| e.into_inner());
-        if map.insert(span_key, meta).is_none() {
-            self.overflow_metas_active.fetch_add(1, Ordering::Release);
+        if map
+            .insert(overflow_id, OverflowSpan { full_stamp, meta })
+            .is_none()
+        {
+            self.overflow_spans_active.fetch_add(1, Ordering::Release);
         }
+        overflow_id
     }
 
     #[cold]
-    fn lookup_overflow_meta(&self, span_key: u64) -> Option<&'static Metadata<'static>> {
-        if self.overflow_metas_active.load(Ordering::Acquire) == 0 {
+    fn lookup_overflow_span(&self, raw_id: u64) -> Option<OverflowSpan> {
+        if self.overflow_spans_active.load(Ordering::Acquire) == 0 {
             return None;
         }
         let map = self
-            .span_meta_overflow
-            .lock()
+            .overflow_spans
+            .read()
             .unwrap_or_else(|e| e.into_inner());
-        map.get(&span_key).copied()
+        map.get(&raw_id).copied()
     }
 
     #[cold]
-    fn remove_overflow_meta(&self, span_key: u64) -> Option<&'static Metadata<'static>> {
-        if self.overflow_metas_active.load(Ordering::Acquire) == 0 {
+    fn remove_overflow_span(&self, raw_id: u64) -> Option<OverflowSpan> {
+        if self.overflow_spans_active.load(Ordering::Acquire) == 0 {
             return None;
         }
         let mut map = self
-            .span_meta_overflow
-            .lock()
+            .overflow_spans
+            .write()
             .unwrap_or_else(|e| e.into_inner());
-        let removed = map.remove(&span_key);
+        let removed = map.remove(&raw_id);
         if removed.is_some() {
-            self.overflow_metas_active.fetch_sub(1, Ordering::Release);
+            self.overflow_spans_active.fetch_sub(1, Ordering::Release);
         }
         removed
     }
 
     #[inline]
-    fn resolve_packed_meta(&self, span_key: u64) -> Option<&'static Metadata<'static>> {
-        let meta_id = ((span_key >> META_ID_SHIFT) & META_ID_MASK) as usize;
-        if meta_id > 0 {
-            self.span_metas.get(meta_id - 1).copied()
-        } else {
-            self.lookup_overflow_meta(span_key)
+    fn resolve_stamp(&self, raw_id: u64) -> u64 {
+        if !is_overflow_id(raw_id) {
+            return unpack_stamp(raw_id);
         }
+        if let Some((full_stamp, _)) =
+            SPAN_STACKS.with_borrow(|s| s.lookup_span(self.sub_id, raw_id))
+        {
+            return full_stamp;
+        }
+        self.lookup_overflow_span(raw_id)
+            .map_or_else(|| unpack_stamp(raw_id), |e| e.full_stamp)
     }
 
     #[cold]
-    fn lookup_clone_meta(&self, span_key: u64) -> Option<&'static Metadata<'static>> {
+    fn lookup_clone_meta(&self, raw_id: u64) -> Option<&'static Metadata<'static>> {
         let map = self.clone_table.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&span_key).map(|e| e.meta)
+        map.get(&raw_id).map(|e| e.meta)
     }
 
     #[inline]
-    fn resolve_meta(&self, span_key: u64) -> &'static Metadata<'static> {
-        if let Some(meta) = SPAN_STACK.with_borrow(|s| s.lookup_meta(span_key)) {
-            return meta;
+    fn resolve_span(&self, raw_id: u64) -> (u64, &'static Metadata<'static>) {
+        if let Some((full_stamp, meta)) =
+            SPAN_STACKS.with_borrow(|s| s.lookup_span(self.sub_id, raw_id))
+        {
+            return (full_stamp, meta);
         }
-        if let Some(meta) = self.resolve_packed_meta(span_key) {
-            return meta;
+        if is_overflow_id(raw_id) {
+            if let Some(entry) = self.lookup_overflow_span(raw_id) {
+                return (entry.full_stamp, entry.meta);
+            }
+            let fallback_stamp = unpack_stamp(raw_id);
+            if self.active_clones.load(Ordering::Acquire) != 0
+                && let Some(meta) = self.lookup_clone_meta(raw_id)
+            {
+                return (fallback_stamp, meta);
+            }
+            return (fallback_stamp, &LIFECYCLE_META);
+        }
+        let full_stamp = unpack_stamp(raw_id);
+        let meta_id = ((raw_id >> META_ID_SHIFT) & META_ID_MASK) as usize;
+        if meta_id > 0
+            && meta_id <= MAX_INLINE_META_ID
+            && let Some(&meta) = self.span_metas.get(meta_id - 1)
+        {
+            return (full_stamp, meta);
         }
         if self.active_clones.load(Ordering::Acquire) != 0
-            && let Some(meta) = self.lookup_clone_meta(span_key)
+            && let Some(meta) = self.lookup_clone_meta(raw_id)
         {
-            return meta;
+            return (full_stamp, meta);
         }
-        &LIFECYCLE_META
+        (full_stamp, &LIFECYCLE_META)
     }
 
     #[cold]
-    fn try_close_cloned(&self, span_key: u64) -> (bool, Option<&'static Metadata<'static>>) {
+    fn try_close_cloned(&self, raw_id: u64) -> (bool, Option<&'static Metadata<'static>>) {
         let mut map = self.clone_table.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get_mut(&span_key) {
+        if let Some(entry) = map.get_mut(&raw_id) {
             entry.refs -= 1;
             if entry.refs > 0 {
                 return (false, None);
             }
             let meta = entry.meta;
-            map.remove(&span_key);
+            map.remove(&raw_id);
             self.active_clones.fetch_sub(1, Ordering::Release);
             return (true, Some(meta));
         }
@@ -1264,44 +1414,38 @@ impl<C: Clock + 'static, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> Subscribe
     fn new_span(&self, attrs: &Attributes<'_>) -> Id {
         let meta = attrs.metadata();
         let meta_id = self.span_meta_id(meta);
-        let raw = next_stamp();
-        let low36 = raw & LOW36_MASK;
-        let low36 = if low36 == 0 {
-            (next_stamp() & LOW36_MASK).max(1)
+        let full_stamp = next_stamp();
+        let ord = full_stamp & ORDINAL_MASK;
+        let raw_id = if meta_id != 0 && ord <= LOW36_MASK {
+            (full_stamp & THREAD_PREFIX_MASK)
+                | ((u64::from(meta_id) & META_ID_MASK) << META_ID_SHIFT)
+                | ord
         } else {
-            low36
+            self.insert_overflow_span(full_stamp, meta)
         };
-        let stamp = (raw & THREAD_PREFIX_MASK) | low36;
-        let packed_id = stamp | ((u64::from(meta_id) & META_ID_MASK) << META_ID_SHIFT);
-        if meta_id == 0 {
-            self.insert_overflow_meta(packed_id, meta);
-        }
         let Some(_guard) = ReentrancyGuard::enter() else {
-            return Id::from_u64(packed_id);
+            return Id::from_u64(raw_id);
         };
-        let parent = SPAN_STACK.with_borrow_mut(|s| {
-            let p = if attrs.is_root() {
-                0
-            } else if let Some(explicit) = attrs.parent() {
-                unpack_stamp(explicit.into_u64())
-            } else {
-                s.current_id()
-            };
-            s.remember(packed_id, meta);
-            p
-        });
+        let parent = if attrs.is_root() {
+            0
+        } else if let Some(explicit) = attrs.parent() {
+            self.resolve_stamp(explicit.into_u64())
+        } else {
+            SPAN_STACKS.with_borrow(|s| s.current_stamp(self.sub_id))
+        };
+        SPAN_STACKS.with_borrow_mut(|s| s.remember(self.sub_id, raw_id, full_stamp, meta));
         emit_tracing_fields::<E, I, B>(
             &self.pool,
             &self.clock,
             meta,
             Kind::Open,
-            stamp,
+            full_stamp,
             parent,
             self.render_debug,
             false,
             |v| attrs.record(v),
         );
-        Id::from_u64(packed_id)
+        Id::from_u64(raw_id)
     }
 
     #[inline]
@@ -1309,9 +1453,8 @@ impl<C: Clock + 'static, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> Subscribe
         let Some(_guard) = ReentrancyGuard::enter() else {
             return;
         };
-        let packed_id = span.into_u64();
-        let span_stamp = unpack_stamp(packed_id);
-        let meta = self.resolve_meta(packed_id);
+        let raw_id = span.into_u64();
+        let (span_stamp, meta) = self.resolve_span(raw_id);
         let stamp = next_stamp();
         emit_tracing_fields::<E, I, B>(
             &self.pool,
@@ -1334,8 +1477,8 @@ impl<C: Clock + 'static, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> Subscribe
         emit_follows_from_row(
             &self.pool,
             &self.clock,
-            unpack_stamp(span.into_u64()),
-            unpack_stamp(follows.into_u64()),
+            self.resolve_stamp(span.into_u64()),
+            self.resolve_stamp(follows.into_u64()),
         );
     }
 
@@ -1348,9 +1491,9 @@ impl<C: Clock + 'static, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> Subscribe
         let parent = if event.is_root() {
             0
         } else if let Some(explicit) = event.parent() {
-            unpack_stamp(explicit.into_u64())
+            self.resolve_stamp(explicit.into_u64())
         } else {
-            SPAN_STACK.with_borrow(SpanStack::current_id)
+            SPAN_STACKS.with_borrow(|s| s.current_stamp(self.sub_id))
         };
         emit_tracing_fields::<E, I, B>(
             &self.pool,
@@ -1367,9 +1510,9 @@ impl<C: Clock + 'static, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> Subscribe
 
     #[inline]
     fn enter(&self, span: &Id) {
-        let packed_id = span.into_u64();
-        let meta = self.resolve_meta(packed_id);
-        SPAN_STACK.with_borrow_mut(|s| s.push(packed_id, meta));
+        let raw_id = span.into_u64();
+        let (full_stamp, meta) = self.resolve_span(raw_id);
+        SPAN_STACKS.with_borrow_mut(|s| s.push(self.sub_id, raw_id, full_stamp, meta));
         let Some(_guard) = ReentrancyGuard::enter() else {
             return;
         };
@@ -1379,16 +1522,16 @@ impl<C: Clock + 'static, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> Subscribe
             meta,
             Kind::Enter,
             next_stamp(),
-            unpack_stamp(packed_id),
+            full_stamp,
         );
     }
 
     #[inline]
     fn exit(&self, span: &Id) {
-        let packed_id = span.into_u64();
-        let meta = SPAN_STACK
-            .with_borrow_mut(|s| s.pop(packed_id))
-            .unwrap_or_else(|| self.resolve_meta(packed_id));
+        let raw_id = span.into_u64();
+        let (full_stamp, meta) = SPAN_STACKS
+            .with_borrow_mut(|s| s.pop(self.sub_id, raw_id))
+            .unwrap_or_else(|| self.resolve_span(raw_id));
         let Some(_guard) = ReentrancyGuard::enter() else {
             return;
         };
@@ -1398,16 +1541,16 @@ impl<C: Clock + 'static, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> Subscribe
             meta,
             Kind::Exit,
             next_stamp(),
-            unpack_stamp(packed_id),
+            full_stamp,
         );
     }
 
     #[cold]
     fn clone_span(&self, id: &Id) -> Id {
-        let packed_id = id.into_u64();
-        let meta = self.resolve_meta(packed_id);
+        let raw_id = id.into_u64();
+        let (_, meta) = self.resolve_span(raw_id);
         let mut map = self.clone_table.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(packed_id)
+        map.entry(raw_id)
             .and_modify(|e| {
                 e.refs = e.refs.saturating_add(1);
                 if std::ptr::eq(e.meta, &LIFECYCLE_META) && !std::ptr::eq(meta, &LIFECYCLE_META) {
@@ -1423,9 +1566,9 @@ impl<C: Clock + 'static, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> Subscribe
 
     #[inline]
     fn try_close(&self, id: Id) -> bool {
-        let packed_id = id.into_u64();
+        let raw_id = id.into_u64();
         let cloned_meta = if self.active_clones.load(Ordering::Acquire) != 0 {
-            let (should_close, meta) = self.try_close_cloned(packed_id);
+            let (should_close, meta) = self.try_close_cloned(raw_id);
             if !should_close {
                 return false;
             }
@@ -1434,15 +1577,19 @@ impl<C: Clock + 'static, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> Subscribe
             None
         };
 
-        let overflow_meta = if ((packed_id >> META_ID_SHIFT) & META_ID_MASK) == 0 {
-            self.remove_overflow_meta(packed_id)
+        let overflow_entry = if is_overflow_id(raw_id) {
+            self.remove_overflow_span(raw_id)
         } else {
             None
         };
 
-        let meta = cloned_meta
-            .or(overflow_meta)
-            .unwrap_or_else(|| self.resolve_meta(packed_id));
+        let (full_stamp, meta) = match overflow_entry {
+            Some(entry) => (entry.full_stamp, cloned_meta.unwrap_or(entry.meta)),
+            None => {
+                let (stamp, resolved_meta) = self.resolve_span(raw_id);
+                (stamp, cloned_meta.unwrap_or(resolved_meta))
+            }
+        };
 
         if let Some(_guard) = ReentrancyGuard::enter() {
             emit_tracing_empty(
@@ -1451,7 +1598,7 @@ impl<C: Clock + 'static, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> Subscribe
                 meta,
                 Kind::Close,
                 next_stamp(),
-                unpack_stamp(packed_id),
+                full_stamp,
             );
         }
         true
@@ -1459,8 +1606,8 @@ impl<C: Clock + 'static, E: ExtraPolicy, I: IntPolicy, B: BytesPolicy> Subscribe
 
     #[inline]
     fn current_span(&self) -> Current {
-        SPAN_STACK.with_borrow(|s| match s.current() {
-            Some((id, meta)) => Current::new(Id::from_u64(id), meta),
+        SPAN_STACKS.with_borrow(|s| match s.current(self.sub_id) {
+            Some((raw_id, meta)) => Current::new(Id::from_u64(raw_id), meta),
             None => Current::none(),
         })
     }

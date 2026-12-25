@@ -1071,3 +1071,128 @@ fn ringweave_subscriber_matches_tracing_layer_in_self_contained_arrow() {
     assert_eq!(sub_obs[7].logical_related, Some(2));
     assert!(sub_obs[7].extras.is_empty());
 }
+
+#[test]
+fn row_preserves_exact_order_for_reversed_mixed_and_text_occurrences() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Val {
+        U64(u64),
+        I64(i64),
+        Str(String),
+    }
+
+    fn decode_status_sequence(batch: &RecordBatch, row: usize) -> Vec<Val> {
+        let mut seq = Vec::new();
+        let statuses = batch
+            .column_by_name("status")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        if !statuses.is_null(row) {
+            seq.push(Val::U64(statuses.value(row)));
+        }
+        let extra = batch.column_by_name("extra").unwrap();
+        for (k, v, tag) in decode_extra_row(extra, row) {
+            if k == "status" {
+                match tag {
+                    ExtraValueTag::U64 => seq.push(Val::U64(v.parse().unwrap())),
+                    ExtraValueTag::I64 => seq.push(Val::I64(v.parse().unwrap())),
+                    ExtraValueTag::Utf8 => seq.push(Val::Str(v.to_owned())),
+                    other => panic!("unexpected ExtraValueTag {other:?}"),
+                }
+            }
+        }
+        seq
+    }
+
+    let known = [KnownKey::u64("status")];
+    for use_subscriber in [true, false] {
+        let (p, r) = pool(Config::growable(4, 16, 64, 4096));
+        let (dispatch, drops) = if use_subscriber {
+            let sub = RingweaveSubscriber::new(
+                p.clone(),
+                InstantClock::new(),
+                DeliveryPolicy::Authoritative,
+            );
+            let drops = sub.drops().clone();
+            (tracing::Dispatch::new(sub), drops)
+        } else {
+            let layer = TracingLayer::single(
+                p.clone(),
+                InstantClock::new(),
+                DeliveryPolicy::Authoritative,
+                false,
+            );
+            let drops = layer.drop_stats();
+            (
+                tracing::Dispatch::new(tracing_subscriber::registry().with(layer)),
+                drops,
+            )
+        };
+
+        let out: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
+        let out_cb = out.clone();
+        let arrow = ArrowProcessor::new(&known, 64, move |b| {
+            out_cb.lock().unwrap().push(b);
+        })
+        .with_capture_run_id("run-f9-order-check");
+        assert_eq!(
+            arrow
+                .schema()
+                .metadata()
+                .get(trace_arrow::CAPTURE_RUN_METADATA_KEY)
+                .map(String::as_str),
+            Some("run-f9-order-check")
+        );
+        let drv = DriverHandle::spawn(r, arrow, ParkedWake::default(), 64);
+
+        reset_thread_cursor();
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::info!(status = -3_i64, status = 1_u64);
+            tracing::info!(status = 1_u64, status = -3_i64);
+            tracing::info!(status = "start", status = 2_u64);
+            tracing::info!(status = 2_u64, status = "start");
+        });
+        reset_thread_cursor();
+
+        let _ = drv.flush();
+        let _ = drv.shutdown();
+        assert_eq!(drops.total_dropped(), 0);
+        drop(dispatch);
+
+        let batches = out.lock().unwrap();
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        assert_eq!(
+            batch
+                .schema()
+                .metadata()
+                .get(trace_arrow::CAPTURE_RUN_METADATA_KEY)
+                .map(String::as_str),
+            Some("run-f9-order-check")
+        );
+        assert_eq!(batch.num_rows(), 4);
+
+        assert_eq!(
+            decode_status_sequence(batch, 0),
+            vec![Val::I64(-3), Val::U64(1)],
+            "use_subscriber={use_subscriber}: [-3_i64, 1_u64]"
+        );
+        assert_eq!(
+            decode_status_sequence(batch, 1),
+            vec![Val::U64(1), Val::I64(-3)],
+            "use_subscriber={use_subscriber}: [1_u64, -3_i64]"
+        );
+        assert_eq!(
+            decode_status_sequence(batch, 2),
+            vec![Val::Str("start".to_owned()), Val::U64(2)],
+            "use_subscriber={use_subscriber}: [\"start\", 2_u64]"
+        );
+        assert_eq!(
+            decode_status_sequence(batch, 3),
+            vec![Val::U64(2), Val::Str("start".to_owned())],
+            "use_subscriber={use_subscriber}: [2_u64, \"start\"]"
+        );
+    }
+}

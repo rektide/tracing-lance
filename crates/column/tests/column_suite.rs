@@ -2487,3 +2487,282 @@ fn application_column_origin_thread_allowed_while_envelope_names_rejected() {
     });
     assert!(dup.is_err(), "duplicate promoted columns must be rejected");
 }
+
+#[test]
+fn per_subscriber_entered_span_stack_isolation_a_b_a() {
+    reset_thread_state();
+    let pool_a = SoaTilePool::new(1, 8, 8, DeliveryPolicy::Authoritative);
+    let pool_b = SoaTilePool::new(1, 8, 8, DeliveryPolicy::Authoritative);
+    let dispatch_a =
+        dispatcher::Dispatch::new(SoaTracingSubscriber::new(Arc::clone(&pool_a), NoClock, true));
+    let dispatch_b =
+        dispatcher::Dispatch::new(SoaTracingSubscriber::new(Arc::clone(&pool_b), NoClock, true));
+
+    dispatcher::with_default(&dispatch_a, || {
+        let span_a = tracing::info_span!(parent: None, "span_a", owner = 1_u64);
+        let _enter_a = span_a.enter();
+        assert_eq!(
+            tracing::Span::current().metadata().map(|m| m.name()),
+            Some("span_a")
+        );
+        tracing::info!(phase = 1_u64);
+
+        dispatcher::with_default(&dispatch_b, || {
+            assert!(
+                tracing::Span::current().is_none(),
+                "SoaTracingSubscriber B must NOT observe A's current_span"
+            );
+            tracing::info!(phase = 2_u64);
+
+            let span_b = tracing::info_span!("span_b", owner = 2_u64);
+            let _enter_b = span_b.enter();
+            assert_eq!(
+                tracing::Span::current().metadata().map(|m| m.name()),
+                Some("span_b")
+            );
+            tracing::info!(phase = 3_u64);
+            drop(_enter_b);
+            assert!(tracing::Span::current().is_none());
+            drop(span_b);
+        });
+
+        assert_eq!(
+            tracing::Span::current().metadata().map(|m| m.name()),
+            Some("span_a")
+        );
+        tracing::info!(phase = 4_u64);
+        drop(_enter_a);
+        assert!(tracing::Span::current().is_none());
+        drop(span_a);
+    });
+    drop(dispatch_a);
+    drop(dispatch_b);
+
+    let rows_a = decode_batches(&drain_pool_batches(&pool_a));
+    let rows_b = decode_batches(&drain_pool_batches(&pool_b));
+
+    let open_a = rows_a
+        .iter()
+        .find(|r| r.kind == Kind::Open as u8 && r.callsite.ends_with("::span_a"))
+        .expect("span_a Open");
+    let events_a: Vec<_> = rows_a.iter().filter(|r| r.kind == Kind::Event as u8).collect();
+    assert_eq!(events_a.len(), 2);
+    assert_eq!(events_a[0].related, open_a.stamp);
+    assert_eq!(events_a[1].related, open_a.stamp);
+
+    let open_b = rows_b
+        .iter()
+        .find(|r| r.kind == Kind::Open as u8 && r.callsite.ends_with("::span_b"))
+        .expect("span_b Open");
+    assert_eq!(
+        open_b.related, 0,
+        "Subscriber B's implicit-parent span must NOT borrow Subscriber A's span"
+    );
+    let events_b: Vec<_> = rows_b.iter().filter(|r| r.kind == Kind::Event as u8).collect();
+    assert_eq!(events_b.len(), 2);
+    assert_eq!(
+        events_b[0].related, 0,
+        "Subscriber B's implicit-parent event must export related == 0"
+    );
+    assert_eq!(events_b[1].related, open_b.stamp);
+}
+
+#[test]
+fn ordinal_crossing_1_shl_36_preserves_distinct_stamps_and_live_spans() {
+    let handle = thread::spawn(|| {
+        const ORDINAL_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+        reset_thread_state();
+        let pool = SoaTilePool::new(1, 8, 8, DeliveryPolicy::Authoritative);
+        let sub = Arc::new(SoaTracingSubscriber::new(Arc::clone(&pool), NoClock, true));
+        let dispatch = dispatcher::Dispatch::from(Arc::clone(&sub));
+
+        dispatcher::with_default(&dispatch, || {
+            // Span A at ordinal 0 -> ord == 1 (fast path), kept LIVE across 1 << 36.
+            trace_event::set_thread_ordinal_for_test(0);
+            let span_a = tracing::info_span!(
+                parent: None,
+                "request",
+                tag = "a",
+                note = tracing::field::Empty
+            );
+
+            // Span B at ordinal (1 << 36) - 2 -> ord == (1 << 36) - 1 (last fast-path ordinal), kept LIVE.
+            trace_event::set_thread_ordinal_for_test((1u64 << 36) - 2);
+            let span_b = tracing::info_span!(
+                parent: None,
+                "request",
+                tag = "b",
+                note = tracing::field::Empty
+            );
+            assert_eq!(sub.active_overflow_spans(), 0);
+
+            // Span C crosses 1 << 36 -> overflow path.
+            let span_c = tracing::info_span!(
+                parent: None,
+                "request",
+                tag = "c",
+                note = tracing::field::Empty
+            );
+            assert_eq!(sub.active_overflow_spans(), 1);
+
+            span_a.record("note", "upd_a");
+            span_b.record("note", "upd_b");
+            span_c.record("note", "upd_c");
+
+            span_c.follows_from(&span_a);
+            span_b.follows_from(&span_c);
+
+            {
+                let _ga = span_a.enter();
+                let _gc = span_c.enter();
+                assert_eq!(
+                    tracing::Span::current().metadata().map(|m| m.name()),
+                    Some("request")
+                );
+                tracing::error!(err_for = "c_implicit");
+            }
+
+            tracing::error!(parent: &span_a, err_for = "a");
+            tracing::error!(parent: &span_b, err_for = "b");
+            tracing::error!(parent: &span_c, err_for = "c");
+
+            drop(span_a);
+            drop(span_b);
+            drop(span_c);
+            assert_eq!(
+                sub.active_overflow_spans(),
+                0,
+                "overflow span entry must be cleaned up on try_close"
+            );
+        });
+        drop(dispatch);
+
+        let rows = decode_batches(&drain_pool_batches(&pool));
+        let extra_val = |row: &DecodedRow, key: &str| -> Option<String> {
+            row.extra.as_ref()?.iter().find_map(|(k, v, _)| {
+                (k == key).then(|| v.clone())
+            })
+        };
+
+        let opens: Vec<_> = rows
+            .iter()
+            .filter(|r| r.kind == Kind::Open as u8 && r.callsite.ends_with("::request"))
+            .collect();
+        assert_eq!(opens.len(), 3);
+        let open_a = opens
+            .iter()
+            .find(|r| extra_val(r, "tag").as_deref() == Some("a"))
+            .unwrap();
+        let open_b = opens
+            .iter()
+            .find(|r| extra_val(r, "tag").as_deref() == Some("b"))
+            .unwrap();
+        let open_c = opens
+            .iter()
+            .find(|r| extra_val(r, "tag").as_deref() == Some("c"))
+            .unwrap();
+
+        assert_ne!(open_a.stamp, open_b.stamp);
+        assert_ne!(open_a.stamp, open_c.stamp);
+        assert_ne!(open_b.stamp, open_c.stamp);
+        assert_eq!(open_a.stamp & ORDINAL_MASK, 1);
+        assert_eq!(open_b.stamp & ORDINAL_MASK, (1u64 << 36) - 1);
+        assert_eq!(open_c.stamp & ORDINAL_MASK, 1u64 << 36);
+
+        for (label, expected_stamp) in [
+            ("a", open_a.stamp),
+            ("b", open_b.stamp),
+            ("c", open_c.stamp),
+            ("c_implicit", open_c.stamp),
+        ] {
+            let ev = rows
+                .iter()
+                .find(|r| {
+                    r.kind == Kind::Event as u8
+                        && extra_val(r, "err_for").as_deref() == Some(label)
+                })
+                .unwrap_or_else(|| panic!("missing error event `{label}`"));
+            assert_eq!(ev.related, expected_stamp);
+        }
+
+        for (upd, expected_stamp) in [
+            ("upd_a", open_a.stamp),
+            ("upd_b", open_b.stamp),
+            ("upd_c", open_c.stamp),
+        ] {
+            let rec = rows
+                .iter()
+                .find(|r| {
+                    r.kind == Kind::Record as u8
+                        && extra_val(r, "note").as_deref() == Some(upd)
+                })
+                .unwrap_or_else(|| panic!("missing record `{upd}`"));
+            assert_eq!(rec.related, expected_stamp);
+        }
+
+        let follows: Vec<(u64, u64)> = rows
+            .iter()
+            .filter(|r| r.kind == Kind::Record as u8 && r.callsite.ends_with("::follows_from"))
+            .map(|r| {
+                let target: u64 = extra_val(r, "follows_from").unwrap().parse().unwrap();
+                (r.related, target)
+            })
+            .collect();
+        assert_eq!(
+            follows,
+            vec![(open_c.stamp, open_a.stamp), (open_b.stamp, open_c.stamp)]
+        );
+
+        for expected_stamp in [open_a.stamp, open_b.stamp, open_c.stamp] {
+            let closes: Vec<_> = rows
+                .iter()
+                .filter(|r| r.kind == Kind::Close as u8 && r.related == expected_stamp)
+                .collect();
+            assert_eq!(closes.len(), 1);
+            assert!(closes[0].callsite.ends_with("::request"));
+        }
+    });
+    handle.join().expect("F8 SoaTracingSubscriber thread panicked");
+}
+
+#[test]
+fn soa_converter_stamps_capture_run_metadata_and_detach_preserves_it() {
+    reset_thread_state();
+    let pool = SoaTilePool::new(1, 4, 4, DeliveryPolicy::Authoritative);
+    let dispatch =
+        dispatcher::Dispatch::new(SoaTracingSubscriber::new(Arc::clone(&pool), NoClock, false));
+    dispatcher::with_default(&dispatch, || {
+        tracing::info!(status = 200_u64);
+    });
+    drop(dispatch);
+    pool.flush_and_close();
+
+    let mut conv = SoaTileArrowConverter::new(Arc::clone(&pool), ClockCalibration::identity(0))
+        .with_capture_run_id("col-run-42");
+    assert_eq!(
+        conv.schema()
+            .metadata()
+            .get(trace_column::CAPTURE_RUN_METADATA_KEY)
+            .map(String::as_str),
+        Some("col-run-42")
+    );
+    let tile = pool.recv_tile().expect("sealed tile");
+    let batch = conv.convert(tile);
+    assert_eq!(
+        batch
+            .schema()
+            .metadata()
+            .get(trace_column::CAPTURE_RUN_METADATA_KEY)
+            .map(String::as_str),
+        Some("col-run-42")
+    );
+    let detached = detach_record_batch(&batch);
+    assert_eq!(
+        detached
+            .schema()
+            .metadata()
+            .get(trace_column::CAPTURE_RUN_METADATA_KEY)
+            .map(String::as_str),
+        Some("col-run-42")
+    );
+}

@@ -116,6 +116,21 @@ impl SoaTileArrowConverter {
         &self.schema
     }
 
+    /// Stamp a logical capture run identifier onto emitted `RecordBatch` schema
+    /// metadata under [`trace_arrow::CAPTURE_RUN_METADATA_KEY`] (zero extra per-row bytes).
+    pub fn with_capture_run_id(mut self, id: impl Into<String>) -> Self {
+        let mut metadata = self.schema.metadata().clone();
+        metadata.insert(
+            trace_arrow::CAPTURE_RUN_METADATA_KEY.to_owned(),
+            id.into(),
+        );
+        self.schema = Arc::new(Schema::new_with_metadata(
+            self.schema.fields().clone(),
+            metadata,
+        ));
+        self
+    }
+
     pub fn total_rows(&self) -> usize {
         self.total_rows
     }

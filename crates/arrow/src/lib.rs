@@ -36,6 +36,11 @@ use trace_event::{
 };
 use trace_lease::Processor;
 
+/// Arrow `Schema` metadata key carrying the logical capture run identifier
+/// scoping 64-bit `stamp` / `related` join keys across restarts and writer
+/// epochs without adding per-row bytes.
+pub const CAPTURE_RUN_METADATA_KEY: &str = "ringweave:capture_run_id";
+
 #[derive(Default)]
 struct PtrHasher(u64);
 impl Hasher for PtrHasher {
@@ -492,6 +497,18 @@ impl<F: FnMut(RecordBatch)> ArrowProcessor<F> {
         self
     }
 
+    /// Stamp a logical capture run identifier onto emitted `RecordBatch` schema
+    /// metadata under [`CAPTURE_RUN_METADATA_KEY`] (zero extra per-row bytes).
+    pub fn with_capture_run_id(mut self, id: impl Into<String>) -> Self {
+        let mut metadata = self.schema.metadata().clone();
+        metadata.insert(CAPTURE_RUN_METADATA_KEY.to_owned(), id.into());
+        self.schema = Arc::new(Schema::new_with_metadata(
+            self.schema.fields().clone(),
+            metadata,
+        ));
+        self
+    }
+
     pub fn schema(&self) -> &SchemaRef {
         &self.schema
     }
@@ -616,11 +633,12 @@ impl<F: FnMut(RecordBatch)> ArrowProcessor<F> {
         tag: ScalarTag,
         bits: u64,
         written_mask: &mut u64,
+        spilled_known_mask: &mut u64,
         row_has_extra: &mut bool,
     ) {
         match (route, tag) {
             (FieldRoute::Known { col_idx, ty: KnownType::U64 }, ScalarTag::U64)
-                if *written_mask & (1_u64 << col_idx) == 0 =>
+                if (*written_mask | *spilled_known_mask) & (1_u64 << col_idx) == 0 =>
             {
                 if let KnownBuilder::U64(b) = &mut self.known_builders[usize::from(col_idx)] {
                     b.append_value(bits);
@@ -628,7 +646,7 @@ impl<F: FnMut(RecordBatch)> ArrowProcessor<F> {
                 *written_mask |= 1_u64 << col_idx;
             }
             (FieldRoute::Known { col_idx, ty: KnownType::I64 }, ScalarTag::I64)
-                if *written_mask & (1_u64 << col_idx) == 0 =>
+                if (*written_mask | *spilled_known_mask) & (1_u64 << col_idx) == 0 =>
             {
                 if let KnownBuilder::I64(b) = &mut self.known_builders[usize::from(col_idx)] {
                     b.append_value(bits as i64);
@@ -636,7 +654,7 @@ impl<F: FnMut(RecordBatch)> ArrowProcessor<F> {
                 *written_mask |= 1_u64 << col_idx;
             }
             (FieldRoute::Known { col_idx, ty: KnownType::F64 }, ScalarTag::F64)
-                if *written_mask & (1_u64 << col_idx) == 0 =>
+                if (*written_mask | *spilled_known_mask) & (1_u64 << col_idx) == 0 =>
             {
                 if let KnownBuilder::F64(b) = &mut self.known_builders[usize::from(col_idx)] {
                     b.append_value(f64::from_bits(bits));
@@ -644,7 +662,7 @@ impl<F: FnMut(RecordBatch)> ArrowProcessor<F> {
                 *written_mask |= 1_u64 << col_idx;
             }
             (FieldRoute::Known { col_idx, ty: KnownType::Bool }, ScalarTag::Bool)
-                if *written_mask & (1_u64 << col_idx) == 0 =>
+                if (*written_mask | *spilled_known_mask) & (1_u64 << col_idx) == 0 =>
             {
                 if let KnownBuilder::Bool(b) = &mut self.known_builders[usize::from(col_idx)] {
                     b.append_value(bits != 0);
@@ -658,6 +676,7 @@ impl<F: FnMut(RecordBatch)> ArrowProcessor<F> {
                 if tag == ScalarTag::Empty {
                     return;
                 }
+                *spilled_known_mask |= 1_u64 << col_idx;
                 let name = self.known_keys[usize::from(col_idx)].name;
                 let key_sym = self.extra_keys.intern(name);
                 self.append_scalar_extra(key_sym, tag, bits, row_has_extra);
@@ -728,17 +747,32 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
             self.level.append_value(level);
 
             let mut written_mask = 0_u64;
+            let mut spilled_known_mask = 0_u64;
             let mut row_has_extra = false;
 
             if ev.count >= 1
                 && let Some(&route) = self.plans[plan_idx].routes.get(usize::from(ev.idx0))
             {
-                self.route_scalar(route, ev.tag0, ev.v0, &mut written_mask, &mut row_has_extra);
+                self.route_scalar(
+                    route,
+                    ev.tag0,
+                    ev.v0,
+                    &mut written_mask,
+                    &mut spilled_known_mask,
+                    &mut row_has_extra,
+                );
             }
             if ev.count >= 2
                 && let Some(&route) = self.plans[plan_idx].routes.get(usize::from(ev.idx1))
             {
-                self.route_scalar(route, ev.tag1, ev.v1, &mut written_mask, &mut row_has_extra);
+                self.route_scalar(
+                    route,
+                    ev.tag1,
+                    ev.v1,
+                    &mut written_mask,
+                    &mut spilled_known_mask,
+                    &mut row_has_extra,
+                );
             }
 
             let sb_len = usize::from(ev.spill_bytes);
@@ -756,7 +790,7 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                                 ty: KnownType::DictStr,
                             },
                             SpillTag::Utf8,
-                        ) if written_mask & (1_u64 << col_idx) == 0
+                        ) if (written_mask | spilled_known_mask) & (1_u64 << col_idx) == 0
                             && std::str::from_utf8(val_bytes).is_ok() =>
                         {
                             if let Ok(s) = std::str::from_utf8(val_bytes) {
@@ -774,7 +808,9 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                                 ty: KnownType::U64,
                             },
                             SpillTag::U64,
-                        ) if written_mask & (1_u64 << col_idx) == 0 && val_bytes.len() == 8 => {
+                        ) if (written_mask | spilled_known_mask) & (1_u64 << col_idx) == 0
+                            && val_bytes.len() == 8 =>
+                        {
                             if let KnownBuilder::U64(b) =
                                 &mut self.known_builders[usize::from(col_idx)]
                             {
@@ -788,7 +824,9 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                                 ty: KnownType::I64,
                             },
                             SpillTag::I64,
-                        ) if written_mask & (1_u64 << col_idx) == 0 && val_bytes.len() == 8 => {
+                        ) if (written_mask | spilled_known_mask) & (1_u64 << col_idx) == 0
+                            && val_bytes.len() == 8 =>
+                        {
                             if let KnownBuilder::I64(b) =
                                 &mut self.known_builders[usize::from(col_idx)]
                             {
@@ -802,7 +840,9 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                                 ty: KnownType::F64,
                             },
                             SpillTag::F64,
-                        ) if written_mask & (1_u64 << col_idx) == 0 && val_bytes.len() == 8 => {
+                        ) if (written_mask | spilled_known_mask) & (1_u64 << col_idx) == 0
+                            && val_bytes.len() == 8 =>
+                        {
                             if let KnownBuilder::F64(b) =
                                 &mut self.known_builders[usize::from(col_idx)]
                             {
@@ -816,7 +856,9 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                                 ty: KnownType::Bool,
                             },
                             SpillTag::Bool,
-                        ) if written_mask & (1_u64 << col_idx) == 0 && val_bytes.len() == 8 => {
+                        ) if (written_mask | spilled_known_mask) & (1_u64 << col_idx) == 0
+                            && val_bytes.len() == 8 =>
+                        {
                             if let KnownBuilder::Bool(b) =
                                 &mut self.known_builders[usize::from(col_idx)]
                             {
@@ -830,6 +872,7 @@ impl<S: SiteDescriptor, F: FnMut(RecordBatch)> Processor<EventSlot<S>> for Arrow
                             let key_sym = match route {
                                 FieldRoute::Extra { key_sym } => key_sym,
                                 FieldRoute::Known { col_idx, .. } => {
+                                    spilled_known_mask |= 1_u64 << col_idx;
                                     let name = self.known_keys[usize::from(col_idx)].name;
                                     self.extra_keys.intern(name)
                                 }

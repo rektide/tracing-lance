@@ -54,5 +54,5 @@ pub use pool::{
 };
 pub use trace_arrow::{
     BatchTap, BatchTapHandle, BatchTapLease, BatchTapReceiver, BatchTapSender, BatchTapStats,
-    BatchTapStatsSnapshot, ExtraValueTag, batch_tap, decode_extra_row,
+    BatchTapStatsSnapshot, CAPTURE_RUN_METADATA_KEY, ExtraValueTag, batch_tap, decode_extra_row,
 };
