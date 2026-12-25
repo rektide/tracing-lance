@@ -25,14 +25,14 @@ use std::{
     fmt,
     ops::Deref,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{
             self, Receiver, RecvError, RecvTimeoutError, SyncSender, TryRecvError, TrySendError,
         },
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// Point-in-time snapshot of [`BatchTapStats`] counters.
@@ -106,11 +106,51 @@ impl BatchTapStats {
     }
 }
 
+#[cfg(test)]
+struct SendPauseGate {
+    state: Mutex<(bool, bool)>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl SendPauseGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((false, false)),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn enter_and_wait(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = true;
+        self.cv.notify_all();
+        while !guard.1 {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn wait_until_entered(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.0 {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn release(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = true;
+        self.cv.notify_all();
+    }
+}
+
 struct BatchTapShared {
     stats: Arc<BatchTapStats>,
     in_flight: Arc<AtomicUsize>,
     receiver_dropped: AtomicBool,
     sender_closed: AtomicBool,
+    #[cfg(test)]
+    pause_before_send: Mutex<Option<Arc<SendPauseGate>>>,
 }
 
 /// RAII lease over a received `Arc<RecordBatch>`.
@@ -178,20 +218,18 @@ impl Drop for BatchTapLease {
 /// currently leased by the receiver). Passing `0` is clamped to `1`.
 pub fn batch_tap(capacity: usize) -> (BatchTapSender, BatchTapReceiver) {
     let capacity = capacity.max(1);
-    // Reserve one extra channel slot exclusively for the single non-blocking
-    // `None` EOF sentinel sent by `BatchTapSender::close()`. Bounded batch
-    // capacity is strictly enforced by `in_flight < capacity` before sending
-    // any `Some(BatchTapLease)`, so the EOF sentinel never hits `Full`.
-    let (tx, rx) = mpsc::sync_channel(capacity + 1);
+    let (tx, rx) = mpsc::sync_channel(capacity);
     let shared = Arc::new(BatchTapShared {
         stats: Arc::new(BatchTapStats::default()),
         in_flight: Arc::new(AtomicUsize::new(0)),
         receiver_dropped: AtomicBool::new(false),
         sender_closed: AtomicBool::new(false),
+        #[cfg(test)]
+        pause_before_send: Mutex::new(None),
     });
 
     let sender = BatchTapSender {
-        tx,
+        tx: Arc::new(Mutex::new(Some(tx))),
         capacity,
         shared: Arc::clone(&shared),
     };
@@ -206,9 +244,16 @@ pub fn batch_tap(capacity: usize) -> (BatchTapSender, BatchTapReceiver) {
 /// Non-blocking, cloneable sender half of a bounded [`batch_tap`] channel.
 #[derive(Clone)]
 pub struct BatchTapSender {
-    tx: SyncSender<Option<BatchTapLease>>,
+    tx: Arc<Mutex<Option<SyncSender<BatchTapLease>>>>,
     capacity: usize,
     shared: Arc<BatchTapShared>,
+}
+
+enum SendOutcome {
+    Forwarded,
+    Full(BatchTapLease),
+    Disconnected(BatchTapLease),
+    Closed(BatchTapLease),
 }
 
 impl fmt::Debug for BatchTapSender {
@@ -225,15 +270,16 @@ impl BatchTapSender {
     /// Explicitly close this tap without blocking.
     ///
     /// Marks the sender side closed so future `try_tap` / `try_tap_if` calls
-    /// return `false` cleanly, and sends a non-blocking EOF wake sentinel so
-    /// any paired [`BatchTapReceiver`] (or [`BatchTapHandle::join`]) drains
-    /// already-queued batches and then exits cleanly even while cloned
+    /// return `false` cleanly, and drops the sole underlying `mpsc::SyncSender`
+    /// under the sender lock so any paired [`BatchTapReceiver`] (or
+    /// [`BatchTapHandle::join`]) drains already-queued batches and then
+    /// observes linearizable `Disconnected` EOF even while cloned
     /// [`BatchTapSender`] handles (or a returned processor owning one) remain
     /// alive.
     pub fn close(&self) {
-        if !self.shared.sender_closed.swap(true, Ordering::AcqRel) {
-            let _ = self.tx.try_send(None);
-        }
+        self.shared.sender_closed.store(true, Ordering::Release);
+        let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        drop(guard.take());
     }
 
     /// Returns `true` if this tap has been closed via [`Self::close`] or the
@@ -242,6 +288,28 @@ impl BatchTapSender {
     pub fn is_closed(&self) -> bool {
         self.shared.sender_closed.load(Ordering::Acquire)
             || self.shared.receiver_dropped.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn install_send_pause(&self, gate: Arc<SendPauseGate>) {
+        *self
+            .shared
+            .pause_before_send
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(gate);
+    }
+
+    #[cfg(test)]
+    fn maybe_pause_before_send(&self) {
+        let gate = self
+            .shared
+            .pause_before_send
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            gate.enter_and_wait();
+        }
     }
 
     #[inline]
@@ -261,20 +329,40 @@ impl BatchTapSender {
             batch: Some(batch),
             in_flight: Arc::clone(&self.shared.in_flight),
         };
-        match self.tx.try_send(Some(lease)) {
-            Ok(()) => {
+        #[cfg(test)]
+        self.maybe_pause_before_send();
+
+        let outcome = {
+            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(tx) => match tx.try_send(lease) {
+                    Ok(()) => SendOutcome::Forwarded,
+                    Err(TrySendError::Full(lease)) => SendOutcome::Full(lease),
+                    Err(TrySendError::Disconnected(lease)) => SendOutcome::Disconnected(lease),
+                },
+                None => SendOutcome::Closed(lease),
+            }
+        };
+
+        match outcome {
+            SendOutcome::Forwarded => {
                 self.shared.stats.record_high_water(new_in_flight as u64);
                 self.shared.stats.record_forwarded(rows);
                 true
             }
-            Err(TrySendError::Full(lease)) => {
+            SendOutcome::Full(lease) => {
                 drop(lease);
                 self.shared.stats.record_full_drop(rows);
                 false
             }
-            Err(TrySendError::Disconnected(lease)) => {
+            SendOutcome::Disconnected(lease) => {
                 drop(lease);
                 self.shared.receiver_dropped.store(true, Ordering::Release);
+                self.shared.stats.record_disconnected_drop(rows);
+                false
+            }
+            SendOutcome::Closed(lease) => {
+                drop(lease);
                 self.shared.stats.record_disconnected_drop(rows);
                 false
             }
@@ -530,7 +618,7 @@ pub fn wrap_batch_tap<Req: FnMut(RecordBatch)>(
 /// threads via [`Self::try_recv`], [`Self::recv`], [`Self::recv_timeout`], or
 /// [`Self::drain_into`], or moved into a background thread via [`Self::spawn`].
 pub struct BatchTapReceiver {
-    rx: Receiver<Option<BatchTapLease>>,
+    rx: Receiver<BatchTapLease>,
     capacity: usize,
     shared: Arc<BatchTapShared>,
 }
@@ -547,56 +635,19 @@ impl fmt::Debug for BatchTapReceiver {
 impl BatchTapReceiver {
     /// Attempt to receive the next [`BatchTapLease`] without blocking.
     ///
-    /// Drains any already-queued batches (including any concurrent send that
-    /// landed behind the `None` wake sentinel) before returning
+    /// Drains any already-queued batches before returning
     /// [`TryRecvError::Disconnected`] after [`BatchTapSender::close`] or all
-    /// senders dropping.
+    /// senders dropping. Once `Disconnected` is returned, EOF is final.
     #[inline]
     pub fn try_recv(&self) -> Result<BatchTapLease, TryRecvError> {
-        loop {
-            match self.rx.try_recv() {
-                Ok(Some(lease)) => return Ok(lease),
-                Ok(None) => continue,
-                Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
-                Err(TryRecvError::Empty) => {
-                    if self.shared.sender_closed.load(Ordering::Acquire) {
-                        // Re-poll once after observing `sender_closed` so a batch
-                        // queued before `close()` cannot be missed across the
-                        // Empty -> sender_closed window.
-                        loop {
-                            match self.rx.try_recv() {
-                                Ok(Some(lease)) => return Ok(lease),
-                                Ok(None) => continue,
-                                Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
-                                    return Err(TryRecvError::Disconnected);
-                                }
-                            }
-                        }
-                    }
-                    return Err(TryRecvError::Empty);
-                }
-            }
-        }
+        self.rx.try_recv()
     }
 
     /// Block until the next [`BatchTapLease`] arrives, [`BatchTapSender::close`]
     /// is called (after queued batches drain), or all senders drop.
     #[inline]
     pub fn recv(&self) -> Result<BatchTapLease, RecvError> {
-        loop {
-            match self.try_recv() {
-                Ok(lease) => return Ok(lease),
-                Err(TryRecvError::Disconnected) => return Err(RecvError),
-                Err(TryRecvError::Empty) => {}
-            }
-            match self.rx.recv() {
-                Ok(Some(lease)) => return Ok(lease),
-                // `None` is a pure wake sentinel; re-enter `try_recv` so any
-                // `Some(lease)` queued behind it is drained before EOF.
-                Ok(None) => continue,
-                Err(RecvError) => return Err(RecvError),
-            }
-        }
+        self.rx.recv()
     }
 
     /// Block until the next [`BatchTapLease`] arrives, `timeout` elapses,
@@ -604,40 +655,7 @@ impl BatchTapReceiver {
     /// all senders drop.
     #[inline]
     pub fn recv_timeout(&self, timeout: Duration) -> Result<BatchTapLease, RecvTimeoutError> {
-        match self.try_recv() {
-            Ok(lease) => return Ok(lease),
-            Err(TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
-            Err(TryRecvError::Empty) => {}
-        }
-        if timeout.is_zero() {
-            return Err(RecvTimeoutError::Timeout);
-        }
-        let deadline = Instant::now() + timeout;
-        loop {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return match self.try_recv() {
-                    Ok(lease) => Ok(lease),
-                    Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
-                    Err(TryRecvError::Empty) => Err(RecvTimeoutError::Timeout),
-                };
-            };
-            match self.rx.recv_timeout(remaining) {
-                Ok(Some(lease)) => return Ok(lease),
-                Ok(None) => match self.try_recv() {
-                    Ok(lease) => return Ok(lease),
-                    Err(TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
-                    Err(TryRecvError::Empty) => continue,
-                },
-                Err(RecvTimeoutError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
-                Err(RecvTimeoutError::Timeout) => {
-                    return match self.try_recv() {
-                        Ok(lease) => Ok(lease),
-                        Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
-                        Err(TryRecvError::Empty) => Err(RecvTimeoutError::Timeout),
-                    };
-                }
-            }
-        }
+        self.rx.recv_timeout(timeout)
     }
 
     /// Cooperatively drain up to `max_batches` queued batches without blocking,
@@ -754,6 +772,7 @@ mod tests {
     use arrow_array::UInt64Array;
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
     use trace_event::{DirectSite, InstantClock, Kind, ScalarTag, direct_event_2};
     use trace_lease::Processor;
 
@@ -1209,61 +1228,178 @@ mod tests {
     }
 
     #[test]
-    fn drain_past_wake_sentinel_delivers_concurrent_batch_behind_none() {
-        // 1. try_recv drains a concurrent batch queued behind the `None` wake sentinel.
+    fn close_after_reservation_never_delivers_batch_after_eof() {
+        // 1. `try_tap`: pause after slot reservation, close, observe EOF, then resume.
         {
             let (tx, rx) = batch_tap(2);
+            let tx2 = tx.clone();
+            let gate = Arc::new(SendPauseGate::new());
+            tx.install_send_pause(Arc::clone(&gate));
+
             let batch = Arc::new(make_batch(10, 5));
-            tx.close(); // Enqueues `None` wake sentinel and sets `sender_closed = true`.
+            let batch_for_sender = Arc::clone(&batch);
+            let sender_thread = thread::spawn(move || tx.try_tap(&batch_for_sender));
 
-            // Simulate a concurrent sender that cleared `is_closed()` before `close()`
-            // and completed `send_reserved` right after `None` entered the channel.
-            let new_in_flight = tx.try_reserve_slot().expect("slot available");
-            assert!(tx.send_reserved(Arc::clone(&batch), new_in_flight, 5));
-            assert_eq!(tx.in_flight(), 1);
-            assert_eq!(Arc::strong_count(&batch), 2);
+            gate.wait_until_entered();
+            assert_eq!(tx2.in_flight(), 1, "slot must be reserved while paused");
 
-            let lease = rx
-                .try_recv()
-                .expect("try_recv must drain Some(lease) sitting behind None sentinel");
-            assert_eq!(lease.num_rows(), 5);
-            drop(lease);
+            tx2.close();
             assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
-            assert_eq!(tx.in_flight(), 0);
-            assert_eq!(Arc::strong_count(&batch), 1);
-        }
-
-        // 2. recv and recv_timeout likewise drain behind `None` before returning Disconnected.
-        {
-            let (tx, rx) = batch_tap(2);
-            let b1 = Arc::new(make_batch(20, 3));
-            let b2 = Arc::new(make_batch(30, 7));
-            tx.close();
-
-            let s1 = tx.try_reserve_slot().expect("slot 1");
-            assert!(tx.send_reserved(Arc::clone(&b1), s1, 3));
-            let s2 = tx.try_reserve_slot().expect("slot 2");
-            assert!(tx.send_reserved(Arc::clone(&b2), s2, 7));
-            assert_eq!(tx.in_flight(), 2);
-
-            let l1 = rx.recv().expect("recv must deliver first batch behind None");
-            assert_eq!(l1.num_rows(), 3);
-            drop(l1);
-
-            let l2 = rx
-                .recv_timeout(Duration::from_millis(50))
-                .expect("recv_timeout must deliver second batch behind None");
-            assert_eq!(l2.num_rows(), 7);
-            drop(l2);
-
             assert!(matches!(rx.recv(), Err(RecvError)));
             assert!(matches!(
-                rx.recv_timeout(Duration::from_millis(50)),
+                rx.recv_timeout(Duration::from_millis(10)),
                 Err(RecvTimeoutError::Disconnected)
             ));
-            assert_eq!(tx.in_flight(), 0);
-            assert_eq!(Arc::strong_count(&b1), 1);
-            assert_eq!(Arc::strong_count(&b2), 1);
+
+            gate.release();
+            let sent = sender_thread.join().expect("try_tap sender thread panicked");
+            assert!(!sent, "paused try_tap resuming after EOF must return false");
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+            assert_eq!(tx2.in_flight(), 0);
+            assert_eq!(Arc::strong_count(&batch), 1);
+
+            let snap = tx2.stats().snapshot();
+            assert_eq!(snap.forwarded_batches, 0);
+            assert_eq!(snap.forwarded_rows, 0);
+            assert_eq!(snap.dropped_batches, 1);
+            assert_eq!(snap.dropped_rows, 5);
+            assert_eq!(snap.disconnected_drops, 1);
+            assert_eq!(snap.headroom_drops, 0);
+            assert_eq!(snap.queue_high_water, 0);
         }
+
+        // 2. `try_tap_if`: pause after slot reservation, close, observe EOF, then resume.
+        {
+            let (tx, rx) = batch_tap(2);
+            let tx2 = tx.clone();
+            let gate = Arc::new(SendPauseGate::new());
+            tx.install_send_pause(Arc::clone(&gate));
+
+            let batch = Arc::new(make_batch(20, 7));
+            let batch_for_sender = Arc::clone(&batch);
+            let sender_thread = thread::spawn(move || tx.try_tap_if(&batch_for_sender, || true));
+
+            gate.wait_until_entered();
+            assert_eq!(tx2.in_flight(), 1, "slot must be reserved while paused");
+
+            tx2.close();
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+
+            gate.release();
+            let sent = sender_thread
+                .join()
+                .expect("try_tap_if sender thread panicked");
+            assert!(
+                !sent,
+                "paused try_tap_if resuming after EOF must return false"
+            );
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+            assert!(matches!(rx.recv(), Err(RecvError)));
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_millis(10)),
+                Err(RecvTimeoutError::Disconnected)
+            ));
+            assert_eq!(tx2.in_flight(), 0);
+            assert_eq!(Arc::strong_count(&batch), 1);
+
+            let snap = tx2.stats().snapshot();
+            assert_eq!(snap.forwarded_batches, 0);
+            assert_eq!(snap.forwarded_rows, 0);
+            assert_eq!(snap.dropped_batches, 1);
+            assert_eq!(snap.dropped_rows, 7);
+            assert_eq!(snap.disconnected_drops, 1);
+            assert_eq!(snap.headroom_drops, 0);
+            assert_eq!(snap.queue_high_water, 0);
+        }
+
+        // 3. `wrap_batch_tap`: pause after slot reservation, close, observe EOF, then resume.
+        {
+            let (tx, rx) = batch_tap(2);
+            let tx2 = tx.clone();
+            let gate = Arc::new(SendPauseGate::new());
+            tx.install_send_pause(Arc::clone(&gate));
+
+            let batch = make_batch(30, 6);
+            let col_pin = Arc::clone(batch.column(0));
+            assert_eq!(Arc::strong_count(&col_pin), 2);
+
+            let req_rows = Arc::new(AtomicUsize::new(0));
+            let req_rows_bg = Arc::clone(&req_rows);
+            let mut wrapped = wrap_batch_tap(
+                move |b: RecordBatch| {
+                    req_rows_bg.fetch_add(b.num_rows(), Ordering::Relaxed);
+                },
+                tx,
+            );
+            let sender_thread = thread::spawn(move || {
+                wrapped(batch);
+            });
+
+            gate.wait_until_entered();
+            assert_eq!(tx2.in_flight(), 1, "slot must be reserved while paused");
+            assert_eq!(
+                req_rows.load(Ordering::Relaxed),
+                6,
+                "required sink must already have completed before tap send"
+            );
+
+            tx2.close();
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+
+            gate.release();
+            sender_thread
+                .join()
+                .expect("wrap_batch_tap sender thread panicked");
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+            assert_eq!(tx2.in_flight(), 0);
+            assert_eq!(
+                Arc::strong_count(&col_pin),
+                1,
+                "wrapped batch column buffers must release cleanly after refused send"
+            );
+
+            let snap = tx2.stats().snapshot();
+            assert_eq!(snap.forwarded_batches, 0);
+            assert_eq!(snap.forwarded_rows, 0);
+            assert_eq!(snap.dropped_batches, 1);
+            assert_eq!(snap.dropped_rows, 6);
+            assert_eq!(snap.disconnected_drops, 1);
+            assert_eq!(snap.headroom_drops, 0);
+            assert_eq!(snap.queue_high_water, 0);
+        }
+    }
+
+    #[test]
+    fn queued_batches_before_close_drain_before_eof() {
+        let (tx, rx) = batch_tap(2);
+        let b1 = Arc::new(make_batch(20, 3));
+        let b2 = Arc::new(make_batch(30, 7));
+
+        assert!(tx.try_tap(&b1));
+        assert!(tx.try_tap(&b2));
+        assert_eq!(tx.in_flight(), 2);
+
+        tx.close();
+        assert!(!tx.try_tap(&b1));
+
+        let l1 = rx.recv().expect("recv must deliver first queued batch");
+        assert_eq!(l1.num_rows(), 3);
+        drop(l1);
+
+        let l2 = rx
+            .recv_timeout(Duration::from_millis(50))
+            .expect("recv_timeout must deliver second queued batch");
+        assert_eq!(l2.num_rows(), 7);
+        drop(l2);
+
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+        assert!(matches!(rx.recv(), Err(RecvError)));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        assert_eq!(tx.in_flight(), 0);
+        assert_eq!(Arc::strong_count(&b1), 1);
+        assert_eq!(Arc::strong_count(&b2), 1);
     }
 }
