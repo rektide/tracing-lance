@@ -15,9 +15,9 @@ trace-clock-rdtsc = { path = "../../crates/clock-rdtsc" }
 trace-driver = { path = "../../crates/driver" }
 trace-event = { path = "../../crates/event" }
 trace-lease = { path = "../../crates/lease" }
-tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
-tracing-core = { version = "=0.1.36", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry"] }
+tracing = { version = "=0.1.45", default-features = false, features = ["std"] }
+tracing-core = { version = "=0.1.37", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["registry"] }
 
 [dev-dependencies]
 mimalloc = "=0.1.52"

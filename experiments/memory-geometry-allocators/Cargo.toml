@@ -7,9 +7,9 @@ edition = "2024"
 publish = false
 
 [dependencies]
-arrow-array = "=58.4.2"
-arrow-buffer = "=58.4.2"
-arrow-schema = "=58.4.2"
+arrow-array = "=59.3.3"
+arrow-buffer = "=59.3.3"
+arrow-schema = "=59.3.3"
 bumpalo = { version = "=3.20.4", features = ["collections", "allocator_api"] }
 
 trace-arrow = { path = "../../crates/arrow" }

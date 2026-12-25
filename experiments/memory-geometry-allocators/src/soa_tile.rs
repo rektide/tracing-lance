@@ -678,8 +678,13 @@ impl Drop for SoaTileCursor {
 /// `ArrowProcessor`, with zero-copy `Utf8` `StringArray` for string columns).
 pub fn soa_tile_schema() -> (SchemaRef, DataType) {
     let extra_fields = Fields::from(vec![
-        Field::new("key_sym", DataType::UInt16, false),
+        Field::new(
+            "key_sym",
+            DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8)),
+            false,
+        ),
         Field::new("val", DataType::Utf8, false),
+        Field::new("tag", DataType::UInt8, false),
     ]);
     let extra_item = Field::new("item", DataType::Struct(extra_fields), true);
     let extra_type = DataType::List(Arc::new(extra_item));

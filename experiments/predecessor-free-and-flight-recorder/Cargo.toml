@@ -7,9 +7,9 @@ publish = false
 [workspace]
 
 [dependencies]
-arrow-array = "=58.4.2"
+arrow-array = "=59.3.3"
 boxcar = "=0.2.14"
-libc = "=0.2.191"
+libc = "=0.2.192"
 rtrb = "=0.4.1"
 try-lock = "=0.2.5"
 

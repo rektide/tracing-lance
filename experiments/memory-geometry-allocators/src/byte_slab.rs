@@ -467,8 +467,13 @@ impl Drop for ByteSlabCursor {
 /// Build the exact same Arrow `Schema` as [`trace_arrow::ArrowProcessor`] with [`KNOWN_KEYS`].
 pub fn arrow_processor_schema() -> (SchemaRef, DataType) {
     let extra_fields = Fields::from(vec![
-        Field::new("key_sym", DataType::UInt16, false),
+        Field::new(
+            "key_sym",
+            DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8)),
+            false,
+        ),
         Field::new("val", DataType::Utf8, false),
+        Field::new("tag", DataType::UInt8, false),
     ]);
     let extra_item = Field::new("item", DataType::Struct(extra_fields), true);
     let extra_type = DataType::List(Arc::new(extra_item));
