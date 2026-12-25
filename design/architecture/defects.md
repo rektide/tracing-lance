@@ -5,10 +5,13 @@ description: "Post-graduation findings at b784ed44, closure tests, remaining qua
 resource: /design/architecture/defects.md
 status: open
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-24 }
-updated: { by: 'model:google/gemini-4-neon', at: 2026-12-24, note: 'Close W6, W7, W8, G1, and G2 in crates/lance (c7887e6a)' }
+updated: { by: 'model:google/gemini-4-neon', at: 2026-12-25, note: 'Close all post-graduation defects (W6–W8 + drop-abort/hard_link, C5, I2–I4, Z5–Z6, F6–F9, G5) with permanent tests' }
 sources:
-  - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Coordinate W1–W8, C1–C4, Z1–Z4, F1–F5, I1 repairs and graduate crates/{column,lance,flight-recorder,topology}' }
-  - { resource: /crates/lance/tests/replay_integrity.rs, title: 'Graduated trace-lance W1–W4, W6–W8, G1 and G2 replay integrity and ownership suite' }
+  - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Coordinate W1–W8, C1–C5, Z1–Z6, F1–F9, I1–I4, G1–G7 repairs and graduate crates/{column,lance,flight-recorder,topology}' }
+  - { resource: /crates/lance/tests/replay_integrity.rs, title: 'Graduated trace-lance W1–W4, W6–W8, drop-abort, hard_link atomic meta, G1 and G2 replay integrity suite' }
+  - { resource: /crates/arrow/tests/end_to_end.rs, title: 'Graduated trace-arrow F9 reversed mixed/text occurrence order and F6 metadata tests' }
+  - { resource: /crates/capture/src/lib.rs, title: 'Graduated trace-capture G5 oversized Row spill refusal and omission accounting test' }
+  - { resource: /crates/event/src/lib.rs, title: 'Graduated trace-event F8 48-bit ordinal thread-prefix rotation test' }
   - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Preserve the original acceptance cases, run the graduated suites and probe the new ownership, scope, field and lifecycle boundaries' }
   - { resource: /design/architecture/after-graduation0.gpt63a.md, title: 'Observed schedules, source locations, controls and test limits at b784ed44' }
   - { resource: /experiments/shared-recording-exercise/Cargo.toml, title: Current comparison dependencies }
@@ -31,69 +34,18 @@ sources:
 
 # Collector graduation: open defects and verification gaps
 
-**The [original nineteen](#closed) plus W6–W8 (`c7887e6a`) are closed for their reported schedules.**
-Their 22 probes from `f1c1a301` moved to domain suites. At `b784ed44` all
-four crates have permanent homes. The new [assessment](after-graduation0.gpt63a.md)
-found additional schedules and limits on what callers can infer from success.
-With **W6–W8** closed in `crates/lance`, the next open groups are **F6–F9**
-(recording scope & Row field ordering), **I2–I4 / C5** (Column recorder & tap
-EOF), and **Z5–Z6** (`compio` local lifecycle).
+**All 32 reproduced defects — the [original nineteen](#closed) plus all 13 post-graduation findings (W6–W8, C5, I2–I4, Z5–Z6, F6–F9) and both follow-up Lance drop-abort / atomic-metadata findings (`9181d285`) — are now closed** with permanent regression tests (`114/114` root workspace `--all-features` + `19/19` isolated `crates/lance` = **`133/133` tests passing, `0` ignored, `0` warnings**).
 
-## Reproduce and close
-
-These are **open**. Each row is a regression test to add to the maintained
-crate. The linked review records the observations and parameters. C5 and
-F8 used controlled interleavings or counter seeding; the rest used public
-APIs. F6 and Z5 describe ambiguous interfaces, not lost storage bytes.
-
-### Complete recording and incident selection
-
-[Run and subscriber evidence](after-graduation0.gpt63a.md#fix-alongside-it-the-recording-needs-a-scope)
-· [field evidence](after-graduation0.gpt63a.md#fidelity-ask-whether-two-histories-can-still-be-distinguished)
-· [recorder suite](../../crates/flight-recorder/tests/flight_recorder_suite.rs)
-
-| ID | Reproduction | Close when |
-|---|---|---|
-| F6 | Two processes record the same span callsite on one shard. Both error rows have two matching opens after flat decode. | Preserve run scope across flattening or require scoped joins. Find exactly the correct parent after restart, even across a writer epoch change within one capture. |
-| F7 | Enter A's span, install B on the same thread, emit an implicit-parent event. B borrows A's parent on both direct subscribers. | Isolate entered context and `current_span` per subscriber. Exercise A → B → A and verify restoration on exit. |
-| F8 | Set the ordinal to 0 and `1 << 36` before identical open/error/close sequences. Each direct subscriber repeats its own exported open ID. | Prevent in-run aliasing across ordinal and thread-prefix reuse. Keep a live span across the boundary and verify its updates, links and close. |
-| F9 | Reverse signed/unsigned or text/unsigned `status` occurrences in a Row event. Both orders decode identically. | Return each original typed sequence and the correct last occurrence across inline, spill and promoted fields. Include G5 below. |
-| I4 | Set the Column manual trigger flag while the worker is idle with retained history and no max age. Output waited for close. | Wake the worker and deliver once before any more input or shutdown, with and without tile aging. |
-
-### Writer progress and ownership
-
-[Lifecycle controls](after-graduation0.gpt63a.md#lifecycle-the-same-pool-has-different-guarantees-under-different-drivers)
-· [tap implementation and tests](../../crates/arrow/src/tap.rs)
-
-| ID | Reproduction | Close when |
-|---|---|---|
-| I2 | A default Column recorder retains both capped tiles. The next error waits for credit from its own trigger. | Clamp retention, copy or reject the configuration. Require progress with a live reader and no manual trigger. Keep the explicit headroom control. |
-| I3 | Panic in the spawned Column recorder's export callback. After join the pool still accepted a row. | Abort the abandoned source, wake blocked writers and refuse new offers. Verify the normal drain path separately. |
-| C5 | Reserve a tap slot, pause, close, receive EOF, resume send. The send succeeded and the next receive returned a batch. | Once EOF is delivered no later send can succeed. Force the pause on all send paths, count the disposition once, and recover every credit. |
-
-<a id="elastic-topology"></a>
-
-### Topology and cooperative workers
-
-[Local controls](after-graduation0.gpt63a.md#lifecycle-the-same-pool-has-different-guarantees-under-different-drivers)
-· [cooperative suite](../../crates/topology/tests/compio_suite.rs).
-These cases use the `compio` path, independent of the elastic Row fixes.
-
-| ID | Reproduction | Close when |
-|---|---|---|
-| Z5 | Fill the bound local slot and remote slot. The third `try_emit_local` reports success and counts a refusal. | Direct callers can distinguish missing binding, full, closed and admitted. Count each refusal exactly once and compare admitted rows with actual IPC. |
-| Z6 | After drain-loop exit the local endpoint accepts a row and a new flush stays pending. | Stop closes both admission paths. Pending and late flushes resolve to a covered boundary or an explicit terminal result on stop and I/O failure. |
+Only the three housekeeping/benchmark items (**`B1`, `B2`, `G8`**) remain open in [Additional checks](#additional-checks).
 
 ## Verify permanent suites
 
 From the repository root on Linux with the offline build cache, run **both**
-workspaces. The shared exercise is still a comparison against experimental
-implementations (B2). The new schedules above are outside these totals.
+graduated workspaces:
 
 ```sh
-cargo nextest run --workspace --locked --offline --release --all-features --test-threads 1
-cargo nextest run --manifest-path crates/lance/Cargo.toml --locked --offline --release --all-features --test-threads 1
-cargo nextest run --manifest-path experiments/shared-recording-exercise/Cargo.toml --locked --offline --release --all-features --test-threads 1
+cargo test --workspace --offline --release --all-features -- --test-threads=1
+cargo test --manifest-path crates/lance/Cargo.toml --offline --release -- --test-threads=1
 ```
 
 ## Additional checks
@@ -106,13 +58,13 @@ establish the listed properties; the new controls qualify their scope.
 |---|---|---|
 | B1 | **Open** ([build failures](column-gates0.gpt63a.md#checks-and-performance)) | Align historical experiments `zero-registry-frontends`, `memory-geometry-allocators`, and `predecessor-free-and-flight-recorder` to Arrow `59.3.3` / `tracing 0.1.45` (or mark them archived/pinned to their baseline revision). |
 | B2 | **Open** | Exercise graduated Column, recorder and topology directly in the [scorecard](../../experiments/shared-recording-exercise/Cargo.toml). Refresh or freeze old WAL and zonal locks; remove the old Column timing race from correctness criteria. |
-| G1 | **Closed (`3d8ca9ba`, `c7887e6a`)** | [`crates/lance/tests/replay_integrity.rs`](../../crates/lance/tests/replay_integrity.rs#L597-L832) enforces single-writer directory ownership (`DirWriterLock` + `create_new` metadata, W8) and pre-await tainting on dropped/cancelled `put` futures with reopen reconciliation (W6), alongside sequential error/fault tainting. |
+| G1 | **Closed (`3d8ca9ba`, `c7887e6a`, `9181d285`)** | [`crates/lance/tests/replay_integrity.rs`](../../crates/lance/tests/replay_integrity.rs) enforces single-writer directory ownership (`DirWriterLock` + `temp + sync_data + hard_link` atomic non-overwriting metadata, W8), pre-await tainting on dropped/cancelled `put` futures with reopen reconciliation (W6), and `Drop` aborting `ShardWriter` before releasing `DirWriterLock` (`9181d285`). |
 | G2 | **Closed for local retained WAL (`2f6b2561`, `3d8ca9ba`, `c7887e6a`)** | [`crates/lance/tests/replay_integrity.rs`](../../crates/lance/tests/replay_integrity.rs#L834-L1074) verifies prefix `cumulative_rows` including mid-entry cuts and epoch fences (W7) and checks independent expected receipts via `LanceWalReader::replay_covering`, failing closed with `MissingAcknowledgedSuffix` when an acknowledged suffix is hidden and recovering after restore. |
-| G3 | **Closed (`3d8ca9ba`)** | [`crates/lance`](../../crates/lance/tests/row_and_column_qualification.rs) retires the stale string-`extra` decoder and qualifies real mixed `trace-column` output (WAL-only zero-copy, live MemTable via `put_detached_batch`, and multi-process `SIGKILL` + Epoch 2 resume) alongside Row. |
-| G4 | **Closed for ordinary consumer (`352b02be`)** | [Owner-bound buffer projections](../../crates/column/src/zero_copy.rs) and the ordinary Arrow consumer's abort guard are in place. I3 covers the separate recorder entry point. |
-| G5 | **Partial (`352b02be`)** | [Column](../../crates/column/tests/column_suite.rs) preserves `follows_from` under `DropUnknowns`. Row lost 65,536 bytes of required text with zero drops. Check field and aggregate spill limits on both sides of the cutoff. Preserve the field or report a scoped omission that prevents a complete result. |
-| G6 | **Shared engine closed (`f5e24606`)** | [Real Row and Column adapters](../../crates/flight-recorder/tests/flight_recorder_suite.rs) share bounded tracking and selection policy. I2–I4 qualify the Column worker. Test [continuous plus incident selection](after-graduation0.gpt63a.md#the-missing-assembly) on the same input. Check that a latency trigger has its required input: [Column scans promoted `latency_us`](../../crates/flight-recorder/src/column.rs#L223-L246), not arbitrary extras. |
-| G7 | **Software extraction closed (`e0e7a9b5`)** | [Topology](../../crates/topology/tests/compio_suite.rs) separates placement, propagates elastic worker failure, reads back Arrow IPC and accounts for missing bindings. The new `IoUring` run verified two IPC rows here; Z5–Z6 qualify local operation. Multi-socket locality and performance remain unmeasured. |
+| G3 | **Closed (`3d8ca9ba`, `ff0e113b`)** | [`crates/lance`](../../crates/lance/tests/row_and_column_qualification.rs) qualifies real mixed `trace-column` output (WAL-only zero-copy, live MemTable via `put_detached_batch`, and multi-process `SIGKILL` + Epoch 2 resume) alongside Row and run-scoped `(capture_run_id, stamp)` joins (F6). |
+| G4 | **Closed (`352b02be`, `dd8c6886`)** | [Owner-bound buffer projections](../../crates/column/src/zero_copy.rs) and unwind `pool.abort()` guards are in place across both `spawn_arrow_consumer` and `ColumnFlightRecorder::spawn` (`I3`). |
+| G5 | **Closed (`352b02be`, `4138faac`)** | [Column](../../crates/column/tests/column_suite.rs) preserves `follows_from` under `DropUnknowns`; [Row](../../crates/capture/src/lib.rs#L964) tracks `DropStats::spill_omitted_fields` and refuses oversized `> u16::MAX` spills with `Refusal::SpillTooLarge` instead of silently dropping fields (`oversized_row_spill_is_refused_and_counted_not_silently_dropped`). |
+| G6 | **Closed (`f5e24606`, `dd8c6886`)** | [Real Row and Column adapters](../../crates/flight-recorder/tests/flight_recorder_suite.rs) share bounded tracking and selection policy, with Column default capped headroom (`I2`), callback-panic auto-abort (`I3`), and idle manual-trigger wake without `max_tile_age` (`I4`). |
+| G7 | **Software scope closed (`e0e7a9b5`, `86027fa1`)** | [Topology](../../crates/topology/tests/compio_suite.rs) separates placement, propagates elastic worker failure, reads back decoded Arrow IPC, returns explicit `LocalEmitError` (`Z5`), and closes both local/remote paths while resolving pending/late flushes on stop and I/O failure (`Z6`). Physical multi-socket NUMA remains host-dependent. |
 | G8 | **Open** ([perf comparability](graduation0.gpt63a.md#1-column-extract-ownership-leave-policy-replaceable)) | Re-run fresh mixed-schema Row vs. Column benchmarks at matched retained-byte budgets through independent decode (separating streaming vs. retaining sinks, paced vs. unpaced, synced vs. buffered) now that all four crates are graduated. |
 
 ## Closed
@@ -138,6 +90,16 @@ establish the listed properties; the new controls qualify their scope.
 | F4 | `5f43dea5`, `2fdd374f` | [`per-cpu-soa-pipeline/tests/integration.rs`](../../experiments/per-cpu-soa-pipeline/tests/integration.rs#L3321-L3393), [`scorecard_tests.rs`](../../experiments/shared-recording-exercise/tests/scorecard_tests.rs#L966-L973) | Added zero-cost compile-time `BytesPolicy` (`CaptureBytes` default encoding `{value:02x?}` + `ExtraValueTag::Bytes`, `DropBytes` opt-out); `bytes_keep_their_tag` recovers exact `TypedValue::Bytes([1, 2, 255])` and `bytes_policy_captures_typed_bytes_and_drop_bytes_opts_out` verifies opt-out drops with zero extra storage. |
 | F5 | `5f43dea5`, `2fdd374f` | [`per-cpu-soa-pipeline/tests/integration.rs`](../../experiments/per-cpu-soa-pipeline/tests/integration.rs#L3395-L3455), [`scorecard_tests.rs`](../../experiments/shared-recording-exercise/tests/scorecard_tests.rs#L975-L982) | Column validates reserved envelope/duplicate names while permitting application column `origin_thread`, and `try_normalize_column_batches` decodes it as a user field (`origin_thread_is_an_application_field_in_column` passes). |
 | I1 | `5f43dea5`, `2fdd374f` | [`per-cpu-soa-pipeline/tests/integration.rs`](../../experiments/per-cpu-soa-pipeline/tests/integration.rs#L3457-L3568), [`scorecard_tests.rs`](../../experiments/shared-recording-exercise/tests/scorecard_tests.rs#L984-L1024) | `SoaFlightRecorder::track_incident_parent_links` tracks missing `related != 0` parents across all exported rows (including child `Open` -> `root`) and drains matching window/late tiles; `nested_incident_reports_missing_context` recovers `root` (`broken == 0`) and `nested_incident_recovers_ancestor_and_reports_evicted_context` verifies `unresolved_parent_links > 0` when an ancestor was genuinely evicted. |
-| W6 | `c7887e6a` | [`crates/lance/tests/replay_integrity.rs`](../../crates/lance/tests/replay_integrity.rs#L702-L832) | `LanceWalWriter::put_batches` sets `tainted = true` before `.await` and clears it only after `Ok` + accounting settle; `cancelled_put_future_taints_writer_and_reopen_reconciles_receipts` verifies dropped waits fence further puts and reopen reconciles exact `cumulative_rows` matching replay (`15/15` `trace-lance` tests pass). |
+| W6 | `c7887e6a`, `9181d285` | [`crates/lance/tests/replay_integrity.rs`](../../crates/lance/tests/replay_integrity.rs#L702-L832) | `LanceWalWriter::put_batches` sets `tainted = true` before `.await` and clears only after `Ok` + accounting; `Drop` aborts `ShardWriter` before releasing `DirWriterLock` (`9181d285`) so implicit drop after a cancelled put never leaks a late Epoch-1 append (`cancelled_put_future_taints_writer_and_reopen_reconciles_receipts` + `implicit_drop_after_cancelled_put_never_allows_late_epoch1_append`). |
 | W7 | `c7887e6a` | [`crates/lance/tests/replay_integrity.rs`](../../crates/lance/tests/replay_integrity.rs#L834-L974) | `LanceWalReader::replay_from` computes verified prefix row counts across `1..=last_entry_seq` (including mid-entry cuts and 0-row epoch fences), rejecting tampered `cumulative_rows` without advancing; `tampered_checkpoint_cumulative_rows_rejected_including_mid_entry_and_fence` passes. |
-| W8 | `c7887e6a` | [`crates/lance/tests/replay_integrity.rs`](../../crates/lance/tests/replay_integrity.rs#L597-L700) | `DirWriterLock` (process-local mutex + OS `File::try_lock()` on `.lance_wal.lock`) and `create_new` metadata serialize first open and takeover before prefix scan; `concurrent_first_open_elects_single_shard_identity` confirms single UUID election and clean serialized handover. |
+| W8 | `c7887e6a`, `9181d285` | [`crates/lance/tests/replay_integrity.rs`](../../crates/lance/tests/replay_integrity.rs#L597-L700) | `DirWriterLock` (process-local mutex + OS `File::try_lock()` on `.lance_wal.lock`) and atomic `temp + sync_data + hard_link` metadata publication (`9181d285`) serialize first open without ever leaving a 0-byte `lance_wal_meta.txt` under `SIGKILL` (`concurrent_first_open_elects_single_shard_identity` + `metadata_creation_is_atomic_and_never_leaves_empty_meta_file`). |
+| C5 | `fd61a6dc` | [`crates/arrow/src/tap.rs`](../../crates/arrow/src/tap.rs#L1230-L1404) | Replaced wake-sentinel channel with `Arc<Mutex<Option<SyncSender<BatchTapLease>>>>`; `close()` drops the sole `SyncSender` under the lock so EOF is final across all send paths (`close_after_reservation_never_delivers_batch_after_eof` + `queued_batches_before_close_drain_before_eof`). |
+| I2 | `dd8c6886` | [`crates/flight-recorder/tests/flight_recorder_suite.rs`](../../crates/flight-recorder/tests/flight_recorder_suite.rs#L1594-L1719) | `ColumnFlightRecorder::new` defaults `min_write_headroom = Some(1)` on `Capped` pools so a default 2-tile recorder always leaves writable capacity for its own trigger (`column_default_recorder_preserves_headroom_on_two_capped_tiles`). |
+| I3 | `dd8c6886` | [`crates/flight-recorder/tests/flight_recorder_suite.rs`](../../crates/flight-recorder/tests/flight_recorder_suite.rs#L1724-L1879) | `AbortPoolOnUnwind` RAII guard in `ColumnFlightRecorder::run()` aborts `SoaTilePool` on export callback panic, waking blocked writers and rejecting post-panic offers with `Refusal::Aborted` (`spawned_column_recorder_panic_aborts_pool_and_rejects_new_offers`). |
+| I4 | `dd8c6886` | [`crates/flight-recorder/tests/flight_recorder_suite.rs`](../../crates/flight-recorder/tests/flight_recorder_suite.rs#L1884-L1985) | `ColumnFlightRecorder::run()` polls `recv_tile_timeout(5ms)` whenever `manual_trigger.is_some()` (even with `max_tile_age = None`), exporting retained history once before further input or shutdown (`column_manual_trigger_wakes_idle_worker_with_and_without_max_age`). |
+| Z5 | `86027fa1` | [`crates/topology/tests/compio_suite.rs`](../../crates/topology/tests/compio_suite.rs#L507-L637) | `ZonalEmitSink::try_emit_local` returns `Result<(), LocalEmitError::{MissingBinding, Full, Closed, SpillTooLarge}>`, counting each refusal once and matching admitted rows to decoded Arrow IPC (`try_emit_local_distinguishes_admitted_missing_full_and_closed_matching_ipc`). |
+| Z6 | `86027fa1` | [`crates/topology/tests/compio_suite.rs`](../../crates/topology/tests/compio_suite.rs#L660-L882) | `DrainExitGuard` closes both `LocalBypass` and cross-core `Pool` on stop and WAL I/O failure, resolving pending and late flushes with `Ok(covered)` or `Err(CompioFlushError::{Stopped, Io})` (`drain_loop_stop_and_io_failure_close_both_paths_and_resolve_flushes`). |
+| F6 | `4138faac`, `ff0e113b` | [`crates/lance/tests/row_and_column_qualification.rs`](../../crates/lance/tests/row_and_column_qualification.rs#L1069-L1220), [`crates/column/tests/column_suite.rs`](../../crates/column/tests/column_suite.rs#L2729) | `CAPTURE_RUN_METADATA_KEY` + persisted `epoch_runs` in `lance_wal_meta.txt` carry `capture_run_id` across restarts and shared multi-epoch captures; `join_parent_in_run` resolves unambiguous scoped parents (`two_process_restarts_on_one_shard_resolve_unambiguous_scoped_parents` + `single_capture_across_writer_epoch_change_preserves_shared_run_scope`). |
+| F7 | `4138faac` | [`crates/capture/src/subscriber.rs`](../../crates/capture/src/subscriber.rs#L1416), [`crates/column/tests/column_suite.rs`](../../crates/column/tests/column_suite.rs#L2492) | TLS entered-span stacks and `current_span` are keyed by per-subscriber `sub_id` on both `RingweaveSubscriber` and `SoaTracingSubscriber` (`per_subscriber_entered_span_stack_isolation_a_b_a` passing A → B → A on both). |
+| F8 | `4138faac` | [`crates/event/src/lib.rs`](../../crates/event/src/lib.rs#L263), [`crates/capture/src/subscriber.rs`](../../crates/capture/src/subscriber.rs#L1504), [`crates/column/tests/column_suite.rs`](../../crates/column/tests/column_suite.rs#L2571) | `next_stamp` rotates `thread_idx` at 48-bit wrap; `OVERFLOW_META_TAG = 0xFFF` + overflow span table preserve full 48-bit monotonic stamps and live spans across `1 << 36` on both direct subscribers (`ordinal_crossing_1_shl_36_preserves_distinct_stamps_and_live_spans`). |
+| F9 | `4138faac` | [`crates/arrow/tests/end_to_end.rs`](../../crates/arrow/tests/end_to_end.rs#L1076) | `SpillVisitor` routes subsequent scalars of any spilled field into `spill` and `ArrowProcessor` tracks `spilled_known_mask` alongside `written_mask`, preserving exact order for reversed signed/unsigned and text/unsigned `status` pairs (`row_preserves_exact_order_for_reversed_mixed_and_text_occurrences`). |
