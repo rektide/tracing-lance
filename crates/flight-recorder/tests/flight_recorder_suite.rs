@@ -19,8 +19,9 @@ use std::{
 use trace_arrow::{ArrowProcessor, BatchTapLease, KnownKey, batch_tap};
 use trace_capture::{DeliveryPolicy as RowDeliveryPolicy, RingweaveSubscriber};
 use trace_column::{
-    CapacityMode, DeliveryPolicy as ColumnDeliveryPolicy, SoaColumnSpec, SoaTileArrowConverter,
-    SoaTilePool, SoaTracingSubscriber, TILE_ROWS, headroom_batch_tap, reset_thread_state,
+    CapacityMode, DeliveryPolicy as ColumnDeliveryPolicy, Refusal, SoaColumnSpec,
+    SoaTileArrowConverter, SoaTilePool, SoaTracingSubscriber, TILE_ROWS, headroom_batch_tap,
+    reset_thread_state,
 };
 use trace_driver::{DriverHandle, ParkedWake};
 use trace_event::{
@@ -1585,4 +1586,400 @@ fn continuous_full_capture_works_independently_of_optional_flight_recorder() {
         let rec = handle.shutdown();
         assert_eq!(rec.stats().manual_triggers, 1);
     }
+}
+
+// ============================================================================
+// Test 10: Default Column recorder preserves write headroom on Capped(2) (I2)
+// ============================================================================
+#[test]
+fn column_default_recorder_preserves_headroom_on_two_capped_tiles() {
+    reset_thread_state();
+    let pool = SoaTilePool::with_columns(
+        &[SoaColumnSpec::u64("seq_id")],
+        1,
+        2,
+        CapacityMode::Capped(2),
+        ColumnDeliveryPolicy::Authoritative,
+    );
+    let (tx, rx) = mpsc::channel::<RecordBatch>();
+    let rec = ColumnFlightRecorder::new(
+        Arc::clone(&pool),
+        ClockCalibration::identity(0),
+        ColumnFlightRecorderConfig::default(),
+        move |b| {
+            let _ = tx.send(b);
+        },
+    );
+    assert_eq!(
+        rec.effective_pre_trigger_units(),
+        1,
+        "default Capped(2) recorder must reserve 1 writable tile of headroom"
+    );
+
+    let worker = rec.spawn();
+
+    // Emit 2 full healthy tiles and then a triggering ERROR under Authoritative
+    // delivery with no manual trigger and no explicit with_pool_write_headroom().
+    let pool_tx = Arc::clone(&pool);
+    let (emit_done_tx, emit_done_rx) = mpsc::channel::<()>();
+    let emitter = thread::spawn(move || {
+        reset_thread_state();
+        let dispatch = dispatcher::Dispatch::new(SoaTracingSubscriber::new(
+            Arc::clone(&pool_tx),
+            NoClock,
+            true,
+        ));
+        dispatcher::with_default(&dispatch, || {
+            for seq in 0..(2 * TILE_ROWS) as u64 {
+                tracing::info!(seq_id = seq);
+            }
+            // Wait until the live recorder has processed both sealed healthy tiles.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while pool_tx.ready_tile_count() > 0 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                pool_tx.available_write_tiles() >= 1,
+                "default Capped(2) recorder must keep at least 1 writable tile free after 2 healthy tiles"
+            );
+            tracing::error!(seq_id = 999_999_u64);
+        });
+        pool_tx.flush_all();
+        let _ = emit_done_tx.send(());
+    });
+
+    if emit_done_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+        pool.abort();
+        let _ = emitter.join();
+        let _ = worker.join();
+        panic!("Capped(2) Authoritative emitter deadlocked waiting for write credit");
+    }
+    emitter.join().expect("emitter thread panicked");
+
+    let mut exported = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        match rx.recv_timeout(remaining) {
+            Ok(batch) => {
+                let ids = extract_u64_column(std::slice::from_ref(&batch), "seq_id");
+                let has_err = ids.contains(&999_999);
+                exported.push(batch);
+                if has_err {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    pool.flush_and_close();
+    let stats = worker.join().expect("Column recorder thread panicked");
+    while let Ok(batch) = rx.try_recv() {
+        exported.push(batch);
+    }
+
+    let exported_ids = extract_u64_column(&exported, "seq_id");
+    assert!(
+        exported_ids.contains(&999_999),
+        "triggering ERROR must export unaided on default Capped(2) recorder"
+    );
+    drop(exported);
+    assert_eq!(stats.triggers_fired, 1);
+    assert_eq!(stats.manual_triggers, 0);
+    assert!(stats.history_headroom_evictions >= 1);
+    assert_eq!(pool.dropped_events(), 0);
+    assert!(!pool.is_aborted());
+    assert_eq!(pool.free_tiles(), 2);
+
+    // Explicit headroom control can raise the reserve or disable it (0).
+    let pool4 = SoaTilePool::with_columns(
+        &[SoaColumnSpec::u64("seq_id")],
+        1,
+        4,
+        CapacityMode::Capped(4),
+        ColumnDeliveryPolicy::Authoritative,
+    );
+    let rec_raise = ColumnFlightRecorder::new(
+        Arc::clone(&pool4),
+        ClockCalibration::identity(0),
+        ColumnFlightRecorderConfig::default(),
+        drop,
+    )
+    .with_pool_write_headroom(2);
+    assert_eq!(rec_raise.effective_pre_trigger_units(), 2);
+
+    let rec_disable = ColumnFlightRecorder::new(
+        Arc::clone(&pool4),
+        ClockCalibration::identity(0),
+        ColumnFlightRecorderConfig::default(),
+        drop,
+    )
+    .with_pool_write_headroom(0);
+    assert_eq!(rec_disable.effective_pre_trigger_units(), 4);
+}
+
+// ============================================================================
+// Test 11: Spawned Column recorder panic aborts pool & rejects new offers (I3)
+// ============================================================================
+#[test]
+fn spawned_column_recorder_panic_aborts_pool_and_rejects_new_offers() {
+    // Part 1: Panic in spawned export callback aborts pool, wakes blocked
+    // Authoritative writers, and refuses all post-panic offers.
+    {
+        reset_thread_state();
+        let pool = SoaTilePool::with_columns(
+            &[SoaColumnSpec::u64("seq_id")],
+            1,
+            2,
+            CapacityMode::Capped(2),
+            ColumnDeliveryPolicy::Authoritative,
+        );
+        let err_site = pool.register_direct_site("test::panic", "err", LEVEL_ERROR);
+        let ok_site = pool.register_direct_site("test::panic", "ok", LEVEL_INFO);
+
+        let (in_cb_tx, in_cb_rx) = mpsc::channel::<RecordBatch>();
+        let (panic_now_tx, panic_now_rx) = mpsc::channel::<()>();
+
+        let worker = ColumnFlightRecorder::new(
+            Arc::clone(&pool),
+            ClockCalibration::identity(0),
+            ColumnFlightRecorderConfig::default(),
+            move |batch| {
+                // Hand off the zero-copy batch so its tile remains pinned across
+                // the panic, ensuring `AbortPoolOnUnwind` (not tile release) is
+                // what wakes the blocked Authoritative writer.
+                let _ = in_cb_tx.send(batch);
+                let _ = panic_now_rx.recv();
+                panic!("simulated export callback panic");
+            },
+        )
+        .spawn();
+
+        // Trigger the callback on tile 1 (holds 1 of the 2 capped tiles).
+        pool.emit_row(1, next_stamp(), 0, Kind::Event, LEVEL_ERROR, err_site, false, |_| {})
+            .expect("trigger error emit");
+        pool.flush_all();
+        let held_batch = in_cb_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("recorder entered export callback");
+
+        // Saturate the remaining tile and park an Authoritative writer waiting for credit.
+        let pool_writer = Arc::clone(&pool);
+        let (writer_res_tx, writer_res_rx) = mpsc::channel::<Result<(), Refusal>>();
+        let blocked_writer = thread::spawn(move || {
+            let mut last = Ok(());
+            for i in 0..=(TILE_ROWS as u64) {
+                last = pool_writer.emit_row(
+                    2 + i,
+                    next_stamp(),
+                    0,
+                    Kind::Event,
+                    LEVEL_INFO,
+                    ok_site,
+                    false,
+                    |_| {},
+                );
+                if last.is_err() {
+                    break;
+                }
+            }
+            let _ = writer_res_tx.send(last);
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while pool.credit_waiter_count() == 0 && Instant::now() < wait_deadline {
+            thread::yield_now();
+        }
+        assert_eq!(
+            pool.credit_waiter_count(),
+            1,
+            "Authoritative writer should be parked waiting for a tile before panic"
+        );
+        assert!(writer_res_rx.try_recv().is_err());
+
+        // Unblock the callback so it panics and unwinds through AbortPoolOnUnwind.
+        panic_now_tx.send(()).expect("release callback panic");
+        assert!(
+            worker.join().is_err(),
+            "spawned ColumnFlightRecorder must surface callback panic on join"
+        );
+        assert!(pool.is_aborted(), "panic must abort the backing pool");
+        assert!(pool.is_closed(), "aborted pool must also be closed");
+
+        let blocked_res = writer_res_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocked Authoritative writer must wake immediately on abort");
+        assert_eq!(blocked_res, Err(Refusal::Aborted));
+        blocked_writer.join().expect("blocked writer thread panicked");
+
+        // Any new offer after join must be refused with Refusal::Aborted (0 accepted rows).
+        let post_panic = pool.emit_row(
+            999,
+            next_stamp(),
+            0,
+            Kind::Event,
+            LEVEL_INFO,
+            ok_site,
+            false,
+            |_| {},
+        );
+        assert_eq!(post_panic, Err(Refusal::Aborted));
+        drop(held_batch);
+        assert_eq!(pool.free_tiles(), 2);
+    }
+
+    // Part 2: Normal EOF drain leaves pool closed (not aborted) and preserves export.
+    {
+        reset_thread_state();
+        let pool = SoaTilePool::with_columns(
+            &[SoaColumnSpec::u64("seq_id")],
+            1,
+            4,
+            CapacityMode::Capped(4),
+            ColumnDeliveryPolicy::Authoritative,
+        );
+        let err_site = pool.register_direct_site("test::normal", "err", LEVEL_ERROR);
+        let ok_site = pool.register_direct_site("test::normal", "ok", LEVEL_INFO);
+
+        let exported_rows = Arc::new(AtomicUsize::new(0));
+        let exported_bg = Arc::clone(&exported_rows);
+        let worker = ColumnFlightRecorder::new(
+            Arc::clone(&pool),
+            ClockCalibration::identity(0),
+            ColumnFlightRecorderConfig::default(),
+            move |batch| {
+                exported_bg.fetch_add(batch.num_rows(), Ordering::Relaxed);
+            },
+        )
+        .spawn();
+
+        pool.emit_row(1, next_stamp(), 0, Kind::Event, LEVEL_ERROR, err_site, false, |_| {})
+            .expect("normal error emit");
+        pool.flush_and_close();
+
+        let stats = worker.join().expect("normal recorder drain must not panic");
+        assert!(!pool.is_aborted(), "normal drain must not abort pool");
+        assert!(pool.is_closed(), "flush_and_close marks pool closed");
+        assert_eq!(stats.triggers_fired, 1);
+        assert_eq!(stats.rows_exported, 1);
+        assert_eq!(exported_rows.load(Ordering::Relaxed), 1);
+
+        let post_close = pool.emit_row(
+            2,
+            next_stamp(),
+            0,
+            Kind::Event,
+            LEVEL_INFO,
+            ok_site,
+            false,
+            |_| {},
+        );
+        assert_eq!(post_close, Err(Refusal::Closed));
+    }
+}
+
+// ============================================================================
+// Test 12: Manual trigger wakes idle Column worker with and without max_age (I4)
+// ============================================================================
+#[test]
+fn column_manual_trigger_wakes_idle_worker_with_and_without_max_age() {
+    let run_case = |max_tile_age: Option<Duration>| {
+        reset_thread_state();
+        let pool = SoaTilePool::with_columns(
+            &[SoaColumnSpec::u64("seq_id")],
+            1,
+            8,
+            CapacityMode::Capped(8),
+            ColumnDeliveryPolicy::Authoritative,
+        );
+        let trigger_flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<RecordBatch>();
+        let cfg = ColumnFlightRecorderConfig::new(
+            TriggerPolicy::default(),
+            RetentionBudget::default().with_window(4, 1),
+        );
+        let mut rec = ColumnFlightRecorder::new(
+            Arc::clone(&pool),
+            ClockCalibration::identity(0),
+            cfg,
+            move |b| {
+                let _ = tx.send(b);
+            },
+        )
+        .with_manual_trigger(Arc::clone(&trigger_flag));
+        if let Some(age) = max_tile_age {
+            rec = rec.with_max_tile_age(age);
+        }
+        let worker = rec.spawn();
+
+        let dispatch =
+            dispatcher::Dispatch::new(SoaTracingSubscriber::new(Arc::clone(&pool), NoClock, true));
+        dispatcher::with_default(&dispatch, || {
+            for seq in 0..(2 * TILE_ROWS) as u64 {
+                tracing::info!(seq_id = seq);
+            }
+        });
+
+        // Wait until the spawned worker drains both healthy tiles into its retained window and is idle.
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while pool.ready_tile_count() > 0 && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(25));
+        assert!(
+            rx.try_recv().is_err(),
+            "max_tile_age={max_tile_age:?}: healthy history must not export before manual trigger"
+        );
+
+        // Flip manual trigger while idle with zero additional input and before flush_and_close().
+        let triggered_at = Instant::now();
+        trigger_flag.store(true, Ordering::Release);
+
+        let mut exported = Vec::new();
+        let mut total_rows = 0usize;
+        let expected_rows = 2 * TILE_ROWS;
+        while total_rows < expected_rows {
+            let remaining = Duration::from_millis(250)
+                .checked_sub(triggered_at.elapsed())
+                .expect("manual trigger did not export retained history within 250ms");
+            let batch = rx.recv_timeout(remaining).unwrap_or_else(|err| {
+                panic!(
+                    "max_tile_age={max_tile_age:?}: manual trigger failed to wake idle worker within 250ms: {err:?}"
+                )
+            });
+            total_rows += batch.num_rows();
+            exported.push(batch);
+        }
+        assert!(
+            triggered_at.elapsed() < Duration::from_millis(250),
+            "max_tile_age={max_tile_age:?}: retained history exported in {:?}",
+            triggered_at.elapsed()
+        );
+
+        let ids = extract_u64_column(&exported, "seq_id");
+        let expected_ids: Vec<u64> = (0..expected_rows as u64).collect();
+        assert_eq!(ids, expected_ids);
+
+        // Confirm it delivered exactly once while still idle (no repeat trigger before close).
+        thread::sleep(Duration::from_millis(30));
+        assert!(
+            rx.try_recv().is_err(),
+            "max_tile_age={max_tile_age:?}: manual trigger must fire once while idle"
+        );
+
+        drop(dispatch);
+        pool.flush_and_close();
+        let stats = worker.join().expect("Column recorder thread panicked");
+        assert!(
+            rx.try_recv().is_err(),
+            "max_tile_age={max_tile_age:?}: close must not duplicate manual trigger export"
+        );
+        assert_eq!(stats.triggers_fired, 1);
+        assert_eq!(stats.manual_triggers, 1);
+        assert_eq!(stats.rows_exported, expected_rows as u64);
+        assert!(!trigger_flag.load(Ordering::Acquire));
+    };
+
+    run_case(None);
+    run_case(Some(Duration::from_millis(20)));
 }

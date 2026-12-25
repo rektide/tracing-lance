@@ -34,7 +34,20 @@ use trace_column::{
 };
 use trace_event::{ClockCalibration, Kind};
 
-const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+struct AbortPoolOnUnwind {
+    pool: Arc<SoaTilePool>,
+    armed: bool,
+}
+
+impl Drop for AbortPoolOnUnwind {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pool.abort();
+        }
+    }
+}
 
 /// Configuration for [`ColumnFlightRecorder`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -81,21 +94,35 @@ pub struct ColumnFlightRecorder<F: FnMut(RecordBatch)> {
 }
 
 impl<F: FnMut(RecordBatch)> ColumnFlightRecorder<F> {
+    /// Create a [`ColumnFlightRecorder`] over `pool`.
+    ///
+    /// For [`CapacityMode::Capped`] pools, write headroom defaults to `1` free
+    /// writable tile so a live recorder retains pre-trigger history without
+    /// starving the pool of credit needed to emit a triggering anomaly. Call
+    /// [`Self::with_pool_write_headroom`] to raise that reserve or pass `0` to
+    /// disable headroom eviction explicitly.
     pub fn new(
         pool: Arc<SoaTilePool>,
         calibration: ClockCalibration,
         config: ColumnFlightRecorderConfig,
         on_batch: F,
     ) -> Self {
+        let (min_write_headroom, effective_pre_trigger_units) = match pool.capacity_mode() {
+            CapacityMode::Capped(cap) => (
+                Some(1),
+                config.budget.pre_trigger_units.min(cap.saturating_sub(1)),
+            ),
+            CapacityMode::Uncapped => (None, config.budget.pre_trigger_units),
+        };
         let converter = SoaTileArrowConverter::new(Arc::clone(&pool), calibration);
         Self {
             config,
-            effective_pre_trigger_units: config.budget.pre_trigger_units,
-            min_write_headroom: None,
+            effective_pre_trigger_units,
+            min_write_headroom,
             pool,
             converter,
             on_batch,
-            window: VecDeque::with_capacity(config.budget.pre_trigger_units + 1),
+            window: VecDeque::with_capacity(effective_pre_trigger_units + 1),
             post_remaining: 0,
             manual_trigger: None,
             max_tile_age: None,
@@ -125,7 +152,7 @@ impl<F: FnMut(RecordBatch)> ColumnFlightRecorder<F> {
     }
 
     /// Override the maximum idle poll interval used when [`Self::with_max_tile_age`]
-    /// is enabled (default `50ms`).
+    /// or [`Self::with_manual_trigger`] is enabled (default `5ms`).
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
         self
@@ -138,10 +165,13 @@ impl<F: FnMut(RecordBatch)> ColumnFlightRecorder<F> {
         self
     }
 
-    /// Opt in to live capped-pool write-headroom protection derived directly
-    /// from [`SoaTilePool::available_write_tiles`].
+    /// Adjust live capped-pool write-headroom protection derived directly from
+    /// [`SoaTilePool::available_write_tiles`].
+    ///
+    /// Capped pools default to `min_write_headroom = 1`; passing `0` disables
+    /// headroom eviction explicitly.
     pub fn with_pool_write_headroom(mut self, min_write_headroom: usize) -> Self {
-        self.min_write_headroom = Some(min_write_headroom);
+        self.min_write_headroom = (min_write_headroom > 0).then_some(min_write_headroom);
         self.effective_pre_trigger_units = match self.pool.capacity_mode() {
             CapacityMode::Capped(cap) => self
                 .config
@@ -212,8 +242,9 @@ impl<F: FnMut(RecordBatch)> ColumnFlightRecorder<F> {
     }
 
     #[inline]
-    fn poll_manual_trigger(&mut self) {
+    fn check_manual_trigger(&mut self) {
         if let Some(flag) = &self.manual_trigger
+            && flag.load(Ordering::Acquire)
             && flag.swap(false, Ordering::AcqRel)
         {
             self.trigger_now();
@@ -377,7 +408,7 @@ impl<F: FnMut(RecordBatch)> ColumnFlightRecorder<F> {
         let manual = self
             .manual_trigger
             .as_ref()
-            .is_some_and(|flag| flag.swap(false, Ordering::AcqRel));
+            .is_some_and(|flag| flag.load(Ordering::Acquire) && flag.swap(false, Ordering::AcqRel));
 
         if row_anomaly || manual {
             self.stats.triggers_fired += 1;
@@ -409,13 +440,19 @@ impl<F: FnMut(RecordBatch)> ColumnFlightRecorder<F> {
         }
 
         // Steady-state healthy path: 0 Arrow RecordBatches, 0 Arc<TileGuard>.
-        let max_w = self.config.budget.pre_trigger_units;
-        if max_w == 0 {
+        if self.config.budget.pre_trigger_units == 0 {
             self.pool.return_healthy_tile(tile);
             self.stats.units_recycled_healthy += 1;
             return;
         }
+        if self.effective_pre_trigger_units == 0 {
+            self.pool.return_healthy_tile(tile);
+            self.stats.units_recycled_healthy += 1;
+            self.stats.history_headroom_evictions += 1;
+            return;
+        }
 
+        let max_w = self.effective_pre_trigger_units;
         self.enforce_dynamic_write_headroom();
         self.window.push_back(tile);
         while self.window.len() > max_w {
@@ -429,26 +466,46 @@ impl<F: FnMut(RecordBatch)> ColumnFlightRecorder<F> {
 
     /// Drive this flight recorder synchronously until its backing [`SoaTilePool`]
     /// is closed and drained.
+    ///
+    /// If the export callback panics while running, the pool is aborted during
+    /// unwind via [`SoaTilePool::abort`] so blocked
+    /// [`trace_column::DeliveryPolicy::Authoritative`] writers wake immediately
+    /// and subsequent offers fail with [`trace_column::Refusal::Aborted`].
     pub fn run(mut self) -> IncidentStats {
-        if let Some(max_age) = self.max_tile_age {
-            let half_age = (max_age / 2).max(Duration::from_micros(500));
-            let wait_step = self.poll_interval.min(half_age);
+        let mut abort_guard = AbortPoolOnUnwind {
+            pool: Arc::clone(&self.pool),
+            armed: true,
+        };
+        if self.max_tile_age.is_some() || self.manual_trigger.is_some() {
+            let base_poll = self.poll_interval.max(Duration::from_micros(500));
+            let wait_step = match self.max_tile_age {
+                Some(max_age) => {
+                    let half_age = (max_age / 2).max(Duration::from_micros(500));
+                    base_poll.min(half_age)
+                }
+                None => base_poll,
+            };
             let mut last_age_check = Instant::now();
             loop {
+                self.check_manual_trigger();
                 match self.pool.recv_tile_timeout(wait_step) {
                     RecvTileResult::Tile(tile) => {
                         self.on_tile(tile);
-                        if last_age_check.elapsed() >= wait_step {
+                        if let Some(max_age) = self.max_tile_age
+                            && last_age_check.elapsed() >= wait_step
+                        {
                             self.pool.rotate_aged_tiles(max_age);
                             last_age_check = Instant::now();
                         }
                     }
                     RecvTileResult::Timeout => {
-                        self.poll_manual_trigger();
-                        self.pool.rotate_aged_tiles(max_age);
-                        last_age_check = Instant::now();
-                        while let Some(tile) = self.pool.try_recv_tile() {
-                            self.on_tile(tile);
+                        self.check_manual_trigger();
+                        if let Some(max_age) = self.max_tile_age {
+                            self.pool.rotate_aged_tiles(max_age);
+                            last_age_check = Instant::now();
+                            while let Some(tile) = self.pool.try_recv_tile() {
+                                self.on_tile(tile);
+                            }
                         }
                     }
                     RecvTileResult::Closed => break,
@@ -459,13 +516,15 @@ impl<F: FnMut(RecordBatch)> ColumnFlightRecorder<F> {
                 self.on_tile(tile);
             }
         }
-        self.finish()
+        let stats = self.finish();
+        abort_guard.armed = false;
+        stats
     }
 
     /// Recycle any unpinned healthy tiles remaining in the trailing window and
     /// return the final [`IncidentStats`].
     pub fn finish(mut self) -> IncidentStats {
-        self.poll_manual_trigger();
+        self.check_manual_trigger();
         while let Some(tile) = self.window.pop_front() {
             self.pool.return_healthy_tile(tile);
             self.stats.units_recycled_healthy += 1;
