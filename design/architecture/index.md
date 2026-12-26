@@ -5,8 +5,10 @@ description: Explore future uses, run the Lance example, find current repair cas
 resource: /design/architecture/index.md
 status: draft
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-22 }
-updated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-26, note: 'Link the Journallogue integration and two-run Lance table trial' }
+updated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-26, note: 'Connect the runnable examples, crate guides and Journallogue integration trial' }
 sources:
+  - { resource: 'opencode://ses_d53e97226ffewzqt4G4Nu3nLCd', title: 'Connect the crate guides and runnable Row and Column examples to the working assemblies' }
+  - { resource: /README.md, title: 'Getting started, crate guides and implementation walkthroughs' }
   - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Two waves, toolkit hardening, and the 3-step walk forward into synthesis, RingweaveSubscriber graduation, and durable WAL replay' }
   - { resource: 'agy://dc58d440-1b97-4aa8-8d2c-432d4fd24e73', title: 'Link post-graduation G8 benchmark report and closed defect register in architecture reading map' }
   - { resource: /design/architecture/bench-graduated0.gemini-4-neon.md, title: 'Post-graduation matched-byte mixed-schema benchmark results (G8) at 94936083' }
@@ -63,8 +65,11 @@ sources:
 
 ## Which parts ran together?
 
-The [root workspace](../../Cargo.toml) now has eleven members. [Lance](../../crates/lance/Cargo.toml)
-is maintained in a separate workspace. Start with these working combinations:
+The [crate guides](../../README.md#workspace-crates) cover the eleven members
+of the [root workspace](../../Cargo.toml) and the separate [Lance workspace](../../crates/lance/Cargo.toml).
+Run [two requests through two processors](../../README.md#two-requests-two-answers)
+or [hold one Column array across batch release](../../crates/column/README.md#who-owns-the-bytes).
+The tests below exercise the larger combinations:
 
 - [Row → metrics and Arrow](../../crates/arrow/tests/end_to_end.rs#L24-L93) from the same `tracing` capture, or [CPU-local Column → Arrow](../../crates/column/tests/column_suite.rs).
 - [Row or Column → incident selection](../../crates/flight-recorder/tests/flight_recorder_suite.rs), including quiet input and bounded history.
