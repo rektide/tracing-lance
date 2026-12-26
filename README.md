@@ -4,6 +4,33 @@ A modular **12-crate Rust toolkit** (11 root workspace crates + 1 isolated Lance
 
 Instead of forcing one monolithic collector, `tracing-lance` pairs a **Row flagship** (schema-agnostic live transport) with a **Column analytical specialist** (per-CPU SoA micro-tiles), sharing audited hardware leaves, decoupled optional taps, bounded incident flight recording, zonal/elastic/`compio` execution, and an isolated retained-WAL storage adapter.
 
+## Use Cases
+
+- **What happened just before this request failed?** Attach a subscriber or layer to an existing Rust `tracing` application. Keep a [bounded flight recording](crates/flight-recorder/src/lib.rs) around errors or slow requests, or continuously record the selected stream when you need to investigate healthy requests too.
+- **How busy is this service right now?** [Compute metrics and build Arrow batches from the same observations](crates/arrow/tests/end_to_end.rs). A counter can read borrowed rows directly. An optional dashboard can fall behind without holding up the required recording.
+- **Can I investigate after the process dies?** Write Row or Column batches to the [retained Lance write-ahead log (WAL)](crates/lance/src/lib.rs). Another process can verify a receipt, replay the observations, and save its own position after accepting them. [Both paths have process-kill tests](crates/lance/tests/row_and_column_qualification.rs).
+- **Why does this object have its current value?** [Replay stock changes into a history of balances](crates/lance/examples/wal_to_table.rs). For authoritative event sourcing, the application also needs to decide which commands committed and recognize retries. Recording the inputs to both accepted and rejected decisions lets you [compare how a different rule would have behaved](design/architecture/next-acts0.gpt63a.md#a-laboratory-for-changing-software).
+
+Two directions we're exploring are [checks that run both live and on saved incidents](design/architecture/next-acts0.gpt63a.md#a-monitor-you-can-send-to-someone) and [sharing work across many subscriptions](design/architecture/next-acts0.gpt63a.md#move-the-question-to-the-data). For example, a developer could detect a retry after an uncertain write, then turn the same check into a flight-recorder trigger.
+
+### From a Recording to a Queryable Lance Dataset
+
+Today `trace-lance` publishes replayable WAL entries. A separate consumer can turn them into a versioned Lance `Dataset` that ordinary Lance clients can open and filter. Try the [worked example](design/sinks/lance-tour0.gpt63a.md#try-it) from the repository root with a fresh output directory:
+
+```sh
+mkdir -p .test-agent
+cargo run --release --locked --manifest-path crates/lance/Cargo.toml \
+  --example wal_to_table -- .test-agent/stock-demo
+```
+
+The example records `+10, −4, −4` under `recording/`, builds `stock.lance/`, and queries `balance < 3`. The one matching row is revision 3, balance 2. The log can keep accepting events while the table catches up.
+
+### Running Journallogue
+
+We intend `tracing-lance` to run the collection and processing pipeline for [Journallogue](https://github.com/rektide/journallogue). Journallogue would select and read the systemd journal. The toolkit would record the input, drive processors, and maintain queryable tables. A [first experiment](doc/consumer/journallogue.md#the-first-query) found three cache errors across two capture runs using Journallogue's real emitter and synthetic records.
+
+The [next step](doc/consumer/journallogue.md#from-example-to-reusable-writer) is a reusable table writer that commits each group of rows with the input range it covers and can recover after an interrupted append. [Exact journal restart](doc/consumer/journallogue.md#what-it-takes-to-run-journallogue) also needs a native intake path that saves the journal cursor with the accepted batch. That lets intake resume even when the query table is behind.
+
 ## Architecture
 
 ```mermaid

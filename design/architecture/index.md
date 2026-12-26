@@ -5,7 +5,7 @@ description: Explore future uses, run the Lance example, find current repair cas
 resource: /design/architecture/index.md
 status: draft
 generated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-22 }
-updated: { by: 'model:google/gemini-4-neon', at: 2026-12-25, note: 'Add post-graduation G8 matched-byte benchmark report and reflect closed defect register' }
+updated: { by: 'model:openai/gpt-6.3-astra', at: 2026-12-26, note: 'Link the Journallogue integration and two-run Lance table trial' }
 sources:
   - { resource: 'agy://93066a9d-27db-40c8-ba01-7b5702285c03', title: 'Two waves, toolkit hardening, and the 3-step walk forward into synthesis, RingweaveSubscriber graduation, and durable WAL replay' }
   - { resource: 'agy://dc58d440-1b97-4aa8-8d2c-432d4fd24e73', title: 'Link post-graduation G8 benchmark report and closed defect register in architecture reading map' }
@@ -13,7 +13,8 @@ sources:
   - { resource: 'agy://ceca1498-5254-4280-a45c-24d2097fd1d9', title: 'Added toolkit-synthesis0.gemini-4-neon.md to the architecture reading map' }
   - { resource: /design/architecture/toolkit-synthesis0.gemini-4-neon.md, title: 'Flagship-plus-peer toolkit synthesis, seven-layer swappable decision stack, trade-off matrix, and graduation criteria' }
   - { resource: 'opencode://ses_d60670e10ffeGUw7Rv6aNNZ2pC', title: 'Connect the shared exercise and graduation reviews to the repair register, new boundary probes and forward design' }
-  - { resource: 'opencode://ses_d568a10d6ffeJvE8K8sbHWVKZ2', title: 'Connect the next-acts exploration, neighboring emitters and the runnable Lance tour to the post-graduation map' }
+  - { resource: 'opencode://ses_d568a10d6ffeJvE8K8sbHWVKZ2', title: 'Connect next acts, the Lance tour, neighboring emitters and the two-run Journallogue table trial' }
+  - { resource: /doc/consumer/journallogue.md, title: 'Intended Journallogue integration, first query and restart requirements' }
   - { resource: /design/architecture/next-acts0.gpt63a.md, title: 'Event-sourced objects, decision replay and shared stream processing' }
   - { resource: /design/sinks/lance-tour0.gpt63a.md, title: 'Current retained-WAL integration and separate stock table example' }
   - { resource: /design/architecture/after-graduation0.gpt63a.md, title: 'Readiness and limits of the maintained crates at b784ed44' }
@@ -35,6 +36,7 @@ sources:
 
 1. **[What else could we build?](next-acts0.gpt63a.md)** — objects that explain their state, replaying decisions under a different rule, [Kubeless and Journallogue recordings](next-acts0.gpt63a.md#what-other-programs-can-already-tell-us), and [running many computations close to the writers](next-acts0.gpt63a.md#move-the-question-to-the-data).
 2. **[Where Lance starts](../sinks/lance-tour0.gpt63a.md)** — [run the example](../sinks/lance-tour0.gpt63a.md#try-it) to see how a recording can be ahead of its queryable table, what a receipt covers and who saves the cursor.
+   - **[Running Journallogue](../../doc/consumer/journallogue.md)** — a query across two capture runs, why direct append lost run identity, and how to keep native journal restart independent of table progress.
 3. **[Record once, ask a better question tomorrow](recording-horizons0.gpt63a.md)** — a request across two starts, an analysis added after capture, and [an authoritative stream](recording-horizons0.gpt63a.md#the-authoritative-companion) that can answer a timed-out caller.
 4. **[After graduation at `b784ed44`](after-graduation0.gpt63a.md)** — the original writer and cross-run join failures. See [subsequent fixes](defects.md#closed) for local retained WAL at `c7887e6a`.
 5. **[Post-graduation matched-byte benchmarks (`G8`)](bench-graduated0.gemini-4-neon.md)** — mixed-schema Row vs. Column measurements at `~16 MiB` matched buffer caps across Layer vs. Subscriber, streaming vs. live `MemTable` (including sink `close()`), buffered vs. `fdatasync`, paced vs. unpaced `Observability`, and independent decode verification at `94936083`.
